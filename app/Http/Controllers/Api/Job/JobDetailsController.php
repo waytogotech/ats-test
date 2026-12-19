@@ -2310,6 +2310,7 @@ $mappedJobs = collect($mappedJobs)
 
     return $job;
 })->values()->toArray();
+          
 
         if ($selectedDepartmentIds->isNotEmpty()) {
             $mappedJobs = collect($mappedJobs)->filter(function ($job) use ($selectedDepartmentIds) {
@@ -4119,89 +4120,84 @@ private function resolveJobCompanyPipelineId(
 ): ?int {
 
     $pipelineError = null;
+    $companyId = (int) ($companyId ?? 0);
 
     /*
     |--------------------------------------------------------------------------
-    | Default Waytogo Pipeline
+    | Priority 1: Validate Requested Pipeline
     |--------------------------------------------------------------------------
     */
 
-    if ($requestedPipelineId === null || $requestedPipelineId === '') {
-
-        $defaultPipeline = Pipeline::query()
-            ->where('id', 19)
+    if (
+        $requestedPipelineId !== null
+        && $requestedPipelineId !== ''
+        && ! is_bool($requestedPipelineId)
+        && filter_var(
+            $requestedPipelineId,
+            FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 1]]
+        ) !== false
+    ) {
+        $selectedPipeline = Pipeline::query()
+            ->where('id', (int) $requestedPipelineId)
             ->where('organization_id', $organizationId)
-            ->where('company_id', 0)
+            ->where('company_id', $companyId)
             ->where('status', 'active')
             ->first();
 
-        if (! $defaultPipeline) {
-            $pipelineError =
-                'Default Waytogo pipeline is not available or inactive.';
-
-            return null;
+        if ($selectedPipeline) {
+            return (int) $selectedPipeline->id;
         }
+    }
 
+    /*
+    |--------------------------------------------------------------------------
+    | Priority 2: Selected Company Default Pipeline
+    |--------------------------------------------------------------------------
+    */
+
+    if ($companyId > 0) {
+
+        $companyDefaultPipeline = Pipeline::query()
+            ->where('organization_id', $organizationId)
+            ->where('company_id', $companyId)
+            ->where('is_default', true)
+            ->where('status', 'active')
+            ->orderBy('id')
+            ->first();
+
+        if ($companyDefaultPipeline) {
+            return (int) $companyDefaultPipeline->id;
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Priority 3: Default Waytogo Pipeline
+    |--------------------------------------------------------------------------
+    */
+
+    $defaultPipeline = Pipeline::query()
+        ->where('id', 19)
+        ->where('organization_id', $organizationId)
+        ->where('company_id', 0)
+        ->where('status', 'active')
+        ->first();
+
+    if ($defaultPipeline) {
         return (int) $defaultPipeline->id;
     }
 
     /*
     |--------------------------------------------------------------------------
-    | Validate Requested Pipeline ID
+    | No Valid Pipeline Available
     |--------------------------------------------------------------------------
     */
 
-    if (
-        filter_var(
-            $requestedPipelineId,
-            FILTER_VALIDATE_INT,
-            ['options' => ['min_range' => 1]]
-        ) === false
-        || is_bool($requestedPipelineId)
-    ) {
-        $pipelineError = 'Selected pipeline ID is invalid.';
+    $pipelineError =
+        'Default Waytogo pipeline is not available or inactive.';
 
-        return null;
-    }
-
-    $pipeline = Pipeline::query()
-        ->where('id', (int) $requestedPipelineId)
-        ->where('organization_id', $organizationId)
-        ->first();
-
-    if (! $pipeline) {
-        $pipelineError =
-            'Selected pipeline does not exist or is not available for your organization.';
-
-        return null;
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Validate Pipeline Company
-    |--------------------------------------------------------------------------
-    */
-
-    if ((int) $pipeline->company_id !== (int) $companyId) {
-        $pipelineError =
-            'Selected pipeline does not belong to the selected company.';
-
-        return null;
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Validate Active Pipeline
-    |--------------------------------------------------------------------------
-    */
-
-    if ($pipeline->status !== 'active') {
-        $pipelineError = 'Selected pipeline is not active.';
-
-        return null;
-    }
-
-    return (int) $pipeline->id;
+    return null;
 }
 
 public function job_create(Request $request)
@@ -8226,6 +8222,39 @@ public function job_detail(Request $request, $id)
         */
 
         $companyDetail = $job->companyDetail;
+
+        // Return the saved job pipeline for edit-form preselection.
+        // If the mapping is missing or invalid, reuse the company default resolver.
+        $organizationId = (int) ($request->user()->organization_id ?? 1);
+
+        $jobSource = $job->workassistMapping
+            ? 'ats_posted_workassist_job'
+            : 'ats_jobs_only';
+
+        $mappedPipelineId = JobPipelineMapping::query()
+            ->where('organization_id', $organizationId)
+            ->where('job_id', $job->id)
+            ->whereIn('job_source', [
+                'ats_jobs_only',
+                'ats_posted_workassist_job',
+            ])
+            ->where('status', 'active')
+            ->orderByRaw('CASE WHEN job_source = ? THEN 0 ELSE 1 END', [$jobSource])
+            ->orderByDesc('id')
+            ->value('pipeline_id');
+
+        $job->setAttribute(
+            'pipeline_id',
+            $this->resolveJobCompanyPipelineId(
+                $organizationId,
+                $companyDetail?->company_id !== null
+                    ? (int) $companyDetail->company_id
+                    : null,
+                $mappedPipelineId
+            )
+        );
+
+        $job->makeVisible('pipeline_id');
         $internalRecruiterPermissionFlags =
     $this->getInternalRecruiterPermissionFlags($job);
 

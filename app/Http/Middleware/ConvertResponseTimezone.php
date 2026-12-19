@@ -54,7 +54,6 @@ class ConvertResponseTimezone
         if (isset($data->data) && is_object($data->data)) {
             $this->normalizeJobApprovalListDates($data->data);
             $this->normalizeCvApprovalListDates($data->data);
-            $this->normalizeDirectApprovalDates($data->data, $request->route()?->getActionName() ?? '');
         }
 
         // Global fallback: only unambiguous non-UTC offsets. Legacy Z values
@@ -116,45 +115,6 @@ class ConvertResponseTimezone
                     }
                     $this->convertFields($node, ['pipeline_tagged_at'], 'UTC');
                     break;
-                    case 'EmailApprovalController':
-
-    // Email Approval Master Record
-    if (
-        property_exists($node, 'candidate_pipeline_mapping_id') &&
-        property_exists($node, 'required_approval_count')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'completed_at',
-            ],
-            'UTC'
-        );
-    }
-
-    // Email Approval Recipient Record
-    if (
-        property_exists($node, 'recipient_type') &&
-        property_exists($node, 'recipient_id')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'email_sent_at',
-                'last_sent_at',
-                'reviewed_at',
-                'token_expires_at',
-                'token_used_at',
-            ],
-            'UTC'
-        );
-    }
-
-    break;
                 case 'InterviewController':
                     if (property_exists($node, 'interview_date') && property_exists($node, 'start_time')) {
                         $this->convertFields($node, ['created_at', 'updated_at', 'decision_at'], 'UTC');
@@ -169,36 +129,6 @@ class ConvertResponseTimezone
                         $this->convertFields($node, ['reminder_at'], $this->timezone);
                     }
                     break;
-                    case 'ApprovalQueryController':
-    if (
-        property_exists($node, 'query_number') &&
-        property_exists($node, 'approval_type')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'last_replied_at',
-                'closed_at',
-            ],
-            'UTC'
-        );
-
-        foreach ($node->conversation ?? [] as $event) {
-            if (
-                is_object($event) &&
-                property_exists($event, 'event_id')
-            ) {
-                $this->convertFields(
-                    $event,
-                    ['datetime'],
-                    'UTC'
-                );
-            }
-        }
-    }
-    break;
                 case 'WorkManageController':
                     if (property_exists($node, 'work_manage_task_id') && property_exists($node, 'calling_status')) {
                         $this->convertFields($node, ['created_at', 'updated_at', 'date_time'], 'UTC');
@@ -459,10 +389,11 @@ class ConvertResponseTimezone
             }
 
             foreach ($items as $approval) {
-              if (!is_object($approval) ||
-    !isset($approval->cv_approval_id, $approval->approval_card)) {
-    continue;
-}
+                if (!is_object($approval) ||
+                    !isset($approval->cv_approval_id, $approval->approval_card) ||
+                    ($approval->audit_log->module ?? null) !== 'cv_approvals') {
+                    continue;
+                }
 
                 // Normalize reviewed_on from UTC to IST.
                 if (isset($approval->reviewed_on) &&
@@ -506,55 +437,6 @@ class ConvertResponseTimezone
                         // Preserve existing response.
                     }
                 }
-            }
-        }
-    }
-
-    // Approval cards are independent of audit-log visibility.
-    protected function normalizeDirectApprovalDates($node, string $action): void
-    {
-        if (!is_object($node) && !is_array($node)) {
-            return;
-        }
-
-        if (is_object($node) && isset($node->approval_card) && is_object($node->approval_card)) {
-            $card = $node->approval_card;
-            $controller = class_basename(explode('@', $action)[0]);
-            if (isset($node->cv_approval_id)) {
-                // Existing CV requested_at convention: legacy IST wall clock.
-                // CV/WorkManage module conversion may already have handled this card.
-                $alreadyHandled = ($controller === 'CvApprovalController' && property_exists($card, 'requested_at'))
-                    || ($controller === 'WorkManageController' && property_exists($card, 'requested_at') && property_exists($card, 'reviewed_at'));
-                if (!$alreadyHandled) {
-                    $this->convertFields($card, ['requested_at'], $this->timezone);
-                    $this->convertFields($card, ['reviewed_at'], 'UTC');
-                }
-            } elseif (($node->approval_type ?? null) === 'job_approval' &&
-                ($node->job_source ?? null) === 'ats_jobs_only') {
-                // Local job posting/creation uses the application clock (UTC).
-                // Review dates are explicitly written as IST by the approval controller.
-                $this->convertFields($card, ['requested_at'], 'UTC');
-                $this->convertFields($card, ['reviewed_at'], $this->timezone);
-                if (isset($node->requested_on) && is_object($node->requested_on) &&
-                    !empty($card->requested_at) && is_string($card->requested_at)) {
-                    try {
-                        $date = Carbon::parse($card->requested_at, $this->timezone)->setTimezone($this->timezone);
-                        if (property_exists($node->requested_on, 'date')) {
-                            $node->requested_on->date = $date->format('Y-m-d h:i:s A');
-                        }
-                    } catch (\Throwable $e) {
-                        // Preserve existing response.
-                    }
-                }
-            }
-        }
-
-        foreach ($node as $key => $child) {
-            if (in_array((string) $key, ['metadata', 'redirect_data', 'audit_history', 'activity_logs', 'changed_fields', 'audit_log'], true)) {
-                continue;
-            }
-            if (is_object($child) || is_array($child)) {
-                $this->normalizeDirectApprovalDates($child, $action);
             }
         }
     }

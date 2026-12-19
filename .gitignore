@@ -17,18 +17,7 @@ yarn-error.log
 /.fleet
 /.idea
 /.vscode
-.env.*
-!.env.example
 
-/storage/app/public/*
-!/storage/app/public/.gitignore
-
-/storage/app/private/
-/storage/logs/*
-!/storage/logs/.gitignore
-
-*.sql
-*.sql.gz
 .env.*
 !.env.example
 
@@ -36,8 +25,15 @@ yarn-error.log
 /InterviewController_backup.php
 /OfferController_backup.php
 /app/Http/Controllers/Api.zip
+/app/Http/Controllers/Api/Candidates.zip
+/app/Http/Controllers/Api/OldCandidates/
+/app/Models/Candidates (1).zip
+/app/Models/OldCandidates/
 
 /storage/app/public/*
 !/storage/app/public/.gitignore
-
 /storage/app/private/
+
+*.sql
+*.sql.gz
+*.bak

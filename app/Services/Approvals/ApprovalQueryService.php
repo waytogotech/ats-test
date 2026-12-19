@@ -50,155 +50,65 @@ class ApprovalQueryService
             ->pluck('id')->map(fn ($id) => (int) $id)->unique()->values()->all();
     }
 
-    private function formatIndiaDateTime($value): ?string
-{
-    if (! $value) {
-        return null;
-    }
-
-    return \Carbon\Carbon::parse($value, 'UTC')
-        ->setTimezone('Asia/Kolkata')
-        ->format('Y-m-d H:i:s');
-}
-
-    // public function raise(User $user, array $data): AtsApprovalQuery
-    // {
-    //     return DB::transaction(function () use ($user, $data) {
-    //         $type = $data['approval_type'];
-    //         $cv = null;
-    //         if ($type === 'cv') {
-    //             $candidateSource = $data['candidate_source'];
-    //             $candidateId = (int) $data['candidate_id'];
-    //             $jobId = (int) $data['job_id'];
-    //             abort_unless(in_array($candidateSource, ['ats_candidate', 'workassist_candidate'], true), 422, 'Invalid candidate source.');
-    //             $cv = AtsCandidateCvApproval::query()
-    //                 ->where('job_id', $jobId)
-    //                 ->where('candidate_source', $candidateSource)
-    //                 ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
-    //                 ->where('status', 'Pending')
-    //                 ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
-    //                 ->when(! $this->isAdmin($user), fn ($query) => $query->where('organization_id', $user->organization_id ?? 1))
-    //                 ->latest('updated_at')->latest('id')->lockForUpdate()->first();
-    //             abort_unless($cv, 404, 'Pending CV approval not found for this candidate and job.');
-    //         }
-    //         $job = JobBasicDetail::query()->whereKey($cv ? $cv->job_id : $data['job_id'])
-    //             ->lockForUpdate()->firstOrFail();
-    //         $owner = User::query()->findOrFail($job->recruiter_id);
-    //         $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
-    //         $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
-    //         $tagged = $this->participants($job->id, $type, $org);
-    //         abort_unless($this->isAdmin($user) || ((int) ($user->organization_id ?? 1) === $org
-    //             && in_array((int) $user->id, $tagged, true)
-    //             && (int) $user->id !== $requester && (int) $user->id !== (int) $job->recruiter_id), 403, 'Not authorized to raise this query.');
-    //         if ($cv) {
-    //             abort_unless(in_array($cv->job_source, ['ats_jobs_only','ats_posted_workassist_job'], true), 422, 'Unsupported job source.');
-    //             abort_unless($cv->status === 'Pending', 422, 'CV approval is not pending.');
-    //         } else {
-    //             abort_unless((int) $job->status_id === 25, 422, 'Job is not under review.');
-    //         }
-    //         $hasActiveQuery = AtsApprovalQuery::query()
-    //             ->where('organization_id', $org)
-    //             ->where('job_id', $job->id)
-    //             ->whereIn('status', ['Open', 'In Progress'])
-    //             ->lockForUpdate()->first(['id']);
-    //         abort_if($hasActiveQuery, 409, 'An active query already exists on this job. Please close it before raising a new query.');
-    //         $mapping = AtsJobMapping::query()->where('ats_job_id', $job->id)
-    //             ->where('organization_id', $org)->where('external_platform', 'workassist')
-    //             ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
-    //         $query = AtsApprovalQuery::create([
-    //             'organization_id' => $org, 'query_number' => 'AQ-'.Str::uuid(),
-    //             'approval_type' => $type, 'approval_id' => $cv?->id,
-    //             'job_id' => $job->id, 'job_source' => $cv ? $cv->job_source : ($mapping ? 'ats_posted_workassist_job' : 'ats_jobs_only'),
-    //             'external_job_id' => $cv ? $cv->external_job_id : $mapping?->external_job_id,
-    //             'candidate_source' => $cv?->candidate_source, 'candidate_id' => $cv?->candidate_id,
-    //             'external_candidate_id' => $cv?->external_candidate_id,
-    //             'requested_by' => $requester, 'raised_by' => $user->id, 'tagged_user_ids' => $tagged,
-    //             'subject' => $data['subject'], 'note' => $data['note'], 'status' => 'Open',
-    //             'conversation' => [$this->event($user, 'raised', $data['note'])],
-    //         ]);
-    //         $this->activity($query, $user, 'raised');
-    //         return $query;
-    //     });
-    // }
     public function raise(User $user, array $data): AtsApprovalQuery
-{
-    return DB::transaction(function () use ($user, $data) {
-        $type = $data['approval_type'];
-        $cv = null;
-
-        if ($type === 'cv') {
-            $candidateSource = $data['candidate_source'];
-            $candidateId = (int) $data['candidate_id'];
-            $jobId = (int) $data['job_id'];
-
-            abort_unless(in_array($candidateSource, ['ats_candidate', 'workassist_candidate'], true), 422, 'Invalid candidate source.');
-
-            $cv = AtsCandidateCvApproval::query()
-                ->where('job_id', $jobId)
-                ->where('candidate_source', $candidateSource)
-                ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
-                ->where('status', 'Pending')
-                ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
-                ->when(! $this->isAdmin($user), fn ($query) => $query->where('organization_id', $user->organization_id ?? 1))
-                ->latest('updated_at')->latest('id')->lockForUpdate()->first();
-
-            abort_unless($cv, 404, 'Pending CV approval not found for this candidate and job.');
-        }
-
-        $job = JobBasicDetail::query()->whereKey($cv ? $cv->job_id : $data['job_id'])
-            ->lockForUpdate()->firstOrFail();
-
-        $owner = User::query()->findOrFail($job->recruiter_id);
-
-        $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
-
-        $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
-
-        $tagged = $this->participants($job->id, $type, $org);
-
-        abort_unless($this->isAdmin($user) || ((int) ($user->organization_id ?? 1) === $org
-            && in_array((int) $user->id, $tagged, true)
-            && (int) $user->id !== $requester && (int) $user->id !== (int) $job->recruiter_id), 403, 'Not authorized to raise this query.');
-
-        if ($cv) {
-            abort_unless(in_array($cv->job_source, ['ats_jobs_only','ats_posted_workassist_job'], true), 422, 'Unsupported job source.');
-            abort_unless($cv->status === 'Pending', 422, 'CV approval is not pending.');
-        } else {
-            abort_unless((int) $job->status_id === 25, 422, 'Job is not under review.');
-        }
-
-        // Check active query for the same approval context only.
-        $hasActiveQuery = AtsApprovalQuery::query()
-            ->where('organization_id', $org)
-            ->where('job_id', $job->id)
-            ->where('approval_type', $type)
-            ->when($type === 'cv', fn ($query) => $query->where('approval_id', $cv->id))
-            ->whereIn('status', ['Open', 'In Progress'])
-            ->lockForUpdate()->first(['id']);
-
-        abort_if($hasActiveQuery, 409, 'An active query already exists on this job. Please close it before raising a new query.');
-
-        $mapping = AtsJobMapping::query()->where('ats_job_id', $job->id)
-            ->where('organization_id', $org)->where('external_platform', 'workassist')
-            ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
-
-        $query = AtsApprovalQuery::create([
-            'organization_id' => $org, 'query_number' => 'AQ-'.Str::uuid(),
-            'approval_type' => $type, 'approval_id' => $cv?->id,
-            'job_id' => $job->id, 'job_source' => $cv ? $cv->job_source : ($mapping ? 'ats_posted_workassist_job' : 'ats_jobs_only'),
-            'external_job_id' => $cv ? $cv->external_job_id : $mapping?->external_job_id,
-            'candidate_source' => $cv?->candidate_source, 'candidate_id' => $cv?->candidate_id,
-            'external_candidate_id' => $cv?->external_candidate_id,
-            'requested_by' => $requester, 'raised_by' => $user->id, 'tagged_user_ids' => $tagged,
-            'subject' => $data['subject'], 'note' => $data['note'], 'status' => 'Open',
-            'conversation' => [$this->event($user, 'raised', $data['note'])],
-        ]);
-
-        $this->activity($query, $user, 'raised');
-
-        return $query;
-    });
-}
+    {
+        return DB::transaction(function () use ($user, $data) {
+            $type = $data['approval_type'];
+            $cv = null;
+            if ($type === 'cv') {
+                $candidateSource = $data['candidate_source'];
+                $candidateId = (int) $data['candidate_id'];
+                $jobId = (int) $data['job_id'];
+                abort_unless(in_array($candidateSource, ['ats_candidate', 'workassist_candidate'], true), 422, 'Invalid candidate source.');
+                $cv = AtsCandidateCvApproval::query()
+                    ->where('job_id', $jobId)
+                    ->where('candidate_source', $candidateSource)
+                    ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
+                    ->where('status', 'Pending')
+                    ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
+                    ->when(! $this->isAdmin($user), fn ($query) => $query->where('organization_id', $user->organization_id ?? 1))
+                    ->latest('updated_at')->latest('id')->lockForUpdate()->first();
+                abort_unless($cv, 404, 'Pending CV approval not found for this candidate and job.');
+            }
+            $job = JobBasicDetail::query()->whereKey($cv ? $cv->job_id : $data['job_id'])
+                ->lockForUpdate()->firstOrFail();
+            $owner = User::query()->findOrFail($job->recruiter_id);
+            $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
+            $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
+            $tagged = $this->participants($job->id, $type, $org);
+            abort_unless($this->isAdmin($user) || ((int) ($user->organization_id ?? 1) === $org
+                && in_array((int) $user->id, $tagged, true)
+                && (int) $user->id !== $requester && (int) $user->id !== (int) $job->recruiter_id), 403, 'Not authorized to raise this query.');
+            if ($cv) {
+                abort_unless(in_array($cv->job_source, ['ats_jobs_only','ats_posted_workassist_job'], true), 422, 'Unsupported job source.');
+                abort_unless($cv->status === 'Pending', 422, 'CV approval is not pending.');
+            } else {
+                abort_unless((int) $job->status_id === 25, 422, 'Job is not under review.');
+            }
+            $hasActiveQuery = AtsApprovalQuery::query()
+                ->where('organization_id', $org)
+                ->where('job_id', $job->id)
+                ->whereIn('status', ['Open', 'In Progress'])
+                ->lockForUpdate()->first(['id']);
+            abort_if($hasActiveQuery, 409, 'An active query already exists on this job. Please close it before raising a new query.');
+            $mapping = AtsJobMapping::query()->where('ats_job_id', $job->id)
+                ->where('organization_id', $org)->where('external_platform', 'workassist')
+                ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
+            $query = AtsApprovalQuery::create([
+                'organization_id' => $org, 'query_number' => 'AQ-'.Str::uuid(),
+                'approval_type' => $type, 'approval_id' => $cv?->id,
+                'job_id' => $job->id, 'job_source' => $cv ? $cv->job_source : ($mapping ? 'ats_posted_workassist_job' : 'ats_jobs_only'),
+                'external_job_id' => $cv ? $cv->external_job_id : $mapping?->external_job_id,
+                'candidate_source' => $cv?->candidate_source, 'candidate_id' => $cv?->candidate_id,
+                'external_candidate_id' => $cv?->external_candidate_id,
+                'requested_by' => $requester, 'raised_by' => $user->id, 'tagged_user_ids' => $tagged,
+                'subject' => $data['subject'], 'note' => $data['note'], 'status' => 'Open',
+                'conversation' => [$this->event($user, 'raised', $data['note'])],
+            ]);
+            $this->activity($query, $user, 'raised');
+            return $query;
+        });
+    }
 
     private function event(User $user, string $action, ?string $message): array
     {
@@ -370,9 +280,13 @@ class ApprovalQueryService
 
                 'message' => $event['message'] ?? null,
 
-               'datetime' => $this->formatIndiaDateTime(
-    $event['datetime'] ?? null
-),
+                'datetime' => ! empty($event['datetime'])
+                    ? \Carbon\Carbon::parse(
+                        $event['datetime'],
+                        config('app.timezone', 'UTC')
+                    )->setTimezone('Asia/Kolkata')
+                        ->format('Y-m-d H:i:s')
+                    : null,
             ];
         })
         ->values()
@@ -776,8 +690,7 @@ public function listQueryFlags(
             if (! $id) return null;
             return ['id' => (int) $id, 'name' => $users->get($id)?->full_name ?? $fallback];
         };
-       $date = fn ($value) =>
-    $this->formatIndiaDateTime($value);
+        $date = fn ($value) => $value ? \Carbon\Carbon::parse($value, config('app.timezone', 'UTC'))->setTimezone('Asia/Kolkata')->format('Y-m-d H:i:s') : null;
         $jobTagged = $this->participants($job->id, 'job', $org);
         $cvTagged = $this->participants($job->id, 'cv', $org);
         $rows = $queries->map(function ($q) use ($person, $date, $admin, $uid, $job, $jobTagged, $cvTagged) {
@@ -817,102 +730,50 @@ public function listQueryFlags(
         ]);
     }
 
-    // public function canRaiseNewQuery(User $user, string $type, int $id): bool
-    // {
-    //     if ($id <= 0 || ! in_array($type, ['job', 'cv'], true)) {
-    //         return false;
-    //     }
-
-    //     $cv = null;
-    //     if ($type === 'cv') {
-    //         $cv = AtsCandidateCvApproval::query()->find($id);
-    //         if (! $cv || $cv->status !== 'Pending'
-    //             || ! in_array($cv->job_source, ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
-    //             return false;
-    //         }
-    //     }
-
-    //     $job = JobBasicDetail::query()->find($cv ? $cv->job_id : $id);
-    //     if (! $job || ($type === 'job' && (int) $job->status_id !== 25)) {
-    //         return false;
-    //     }
-
-    //     $owner = User::query()->find($job->recruiter_id);
-    //     if (! $owner) {
-    //         return false;
-    //     }
-
-    //     $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
-    //     $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
-
-    //     if (! $this->isAdmin($user)) {
-    //         $tagged = $this->participants((int) $job->id, $type, $org);
-    //         if ((int) ($user->organization_id ?? 1) !== $org
-    //             || ! in_array((int) $user->id, $tagged, true)
-    //             || (int) $user->id === $requester
-    //             || (int) $user->id === (int) $job->recruiter_id) {
-    //             return false;
-    //         }
-    //     }
-
-    //     return ! AtsApprovalQuery::query()
-    //         ->where('organization_id', $org)
-    //         ->where('job_id', $job->id)
-    //         ->whereIn('status', ['Open', 'In Progress'])
-    //         ->exists();
-    // }
     public function canRaiseNewQuery(User $user, string $type, int $id): bool
-{
-    if ($id <= 0 || ! in_array($type, ['job', 'cv'], true)) {
-        return false;
-    }
-
-    $cv = null;
-
-    if ($type === 'cv') {
-        $cv = AtsCandidateCvApproval::query()->find($id);
-
-        if (! $cv || $cv->status !== 'Pending'
-            || ! in_array($cv->job_source, ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
+    {
+        if ($id <= 0 || ! in_array($type, ['job', 'cv'], true)) {
             return false;
         }
-    }
 
-    $job = JobBasicDetail::query()->find($cv ? $cv->job_id : $id);
+        $cv = null;
+        if ($type === 'cv') {
+            $cv = AtsCandidateCvApproval::query()->find($id);
+            if (! $cv || $cv->status !== 'Pending'
+                || ! in_array($cv->job_source, ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
+                return false;
+            }
+        }
 
-    if (! $job || ($type === 'job' && (int) $job->status_id !== 25)) {
-        return false;
-    }
-
-    $owner = User::query()->find($job->recruiter_id);
-
-    if (! $owner) {
-        return false;
-    }
-
-    $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
-
-    $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
-
-    if (! $this->isAdmin($user)) {
-        $tagged = $this->participants((int) $job->id, $type, $org);
-
-        if ((int) ($user->organization_id ?? 1) !== $org
-            || ! in_array((int) $user->id, $tagged, true)
-            || (int) $user->id === $requester
-            || (int) $user->id === (int) $job->recruiter_id) {
+        $job = JobBasicDetail::query()->find($cv ? $cv->job_id : $id);
+        if (! $job || ($type === 'job' && (int) $job->status_id !== 25)) {
             return false;
         }
-    }
 
-    return ! AtsApprovalQuery::query()
-        ->where('organization_id', $org)
-        ->where('job_id', $job->id)
-        ->where('approval_type', $type)
-        ->when($type === 'cv', fn ($query) => $query->where('approval_id', $id))
-        ->whereIn('status', ['Open', 'In Progress'])
-        ->exists();
-}
+        $owner = User::query()->find($job->recruiter_id);
+        if (! $owner) {
+            return false;
+        }
+
+        $org = (int) ($cv ? $cv->organization_id : ($owner->organization_id ?? 1));
+        $requester = (int) ($cv ? $cv->requested_by : $job->recruiter_id);
+
+        if (! $this->isAdmin($user)) {
+            $tagged = $this->participants((int) $job->id, $type, $org);
+            if ((int) ($user->organization_id ?? 1) !== $org
+                || ! in_array((int) $user->id, $tagged, true)
+                || (int) $user->id === $requester
+                || (int) $user->id === (int) $job->recruiter_id) {
+                return false;
+            }
+        }
+
+        return ! AtsApprovalQuery::query()
+            ->where('organization_id', $org)
+            ->where('job_id', $job->id)
+            ->whereIn('status', ['Open', 'In Progress'])
+            ->exists();
+    }
 
 public function listQueryDetails(User $user, string $type, array $ids): array
     {
@@ -940,23 +801,10 @@ public function listQueryDetails(User $user, string $type, array $ids): array
                 $raiser = (int) $q->raised_by === (int) $user->id;
                 $requester = (int) $q->requested_by === (int) $user->id;
                 return array_merge($q->only(['id','query_number','approval_type','approval_id','job_id','job_source','external_job_id','candidate_id','external_candidate_id','subject','note','status','raised_by','requested_by','created_at','last_replied_at','closed_at','closed_by','closing_note']), [
-                    'created_at' => $this->formatIndiaDateTime(
-    $q->created_at
-),
+                    'is_active' => $active,
+                     'can_reply' => $active && $this->canReplyToQuery($user, $q),
 
-'last_replied_at' => $this->formatIndiaDateTime(
-    $q->last_replied_at
-),
-
-'closed_at' => $this->formatIndiaDateTime(
-    $q->closed_at
-),
-
-'is_active' => $active,
-
-'can_reply' => $active && $this->canReplyToQuery($user, $q),
-
-'can_close' => $active && ($admin || $raiser),
+                        'can_close' => $active && ($admin || $raiser),
                 ]);
             });
             $active = $all->contains(fn ($q) => $q->isActive());

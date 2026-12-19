@@ -27,11 +27,7 @@ public function index(Request $request)
     try {
         $source = $request->input('job_source');
         if (! $request->filled('job_source')) {
-            return response()->json([
-    'status' => 422,
-    'message' => 'Job source is missing.',
-    'data' => null
-], 422);
+            return response()->json(['status' => 422, 'message' => 'Job source is missing.', 'data' => null], 422);
         }
         if ($source === 'workassist_job') {
             $needsWorkassistApi = true;
@@ -42,20 +38,12 @@ public function index(Request $request)
             $filter = $request->input('job_source_filter');
             if ($filter !== null && $filter !== '' && ! in_array($filter, ['all', 'ats_all'], true)) {
                 if (! in_array($filter, $sources, true)) {
-                   return response()->json([
-    'status' => 422,
-    'message' => 'Invalid job source filter.',
-    'data' => null
-], 422);
+                    return response()->json(['status' => 422, 'message' => 'Invalid job source filter.', 'data' => null], 422);
                 }
                 $sources = [$filter];
             }
         } else {
-          return response()->json([
-    'status' => 422,
-    'message' => 'Invalid job source.',
-    'data' => null
-], 422);
+            return response()->json(['status' => 422, 'message' => 'Invalid job source.', 'data' => null], 422);
         }
         $includeAtsOnly = ! $needsWorkassistApi;
         $includeAtsCandidates = false;

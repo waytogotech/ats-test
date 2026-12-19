@@ -71,10 +71,7 @@ class CvApprovalController extends Controller
 
         $validator = Validator::make($request->all(), [
             'search' => ['nullable', 'string', 'max:255'],
-          'query_status' => [
-    'nullable',
-    'in:Open,In Progress,Closed'
-],
+            'query_raised' => ['nullable', 'boolean'],
             'job_search' => ['nullable', 'string', 'max:255'],
             'status' => ['nullable', 'in:Pending,Approved,Rejected'],
             'requested_by' => ['nullable', 'integer'],
@@ -90,17 +87,16 @@ class CvApprovalController extends Controller
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
 
-       if ($validator->fails()) {
-    return response()->json(
-        data_res(
-            422,
-            // Config::get('api_messages.invalid'),
-            $validator->errors()->first(),
-            $validator->errors()
-        ),
-        422
-    );
-}
+        if ($validator->fails()) {
+            return response()->json(
+                data_res(
+                    201,
+                    Config::get('api_messages.invalid'),
+                    $validator->errors()
+                ),
+                201
+            );
+        }
 
         $perPage = (int) $request->get(
             'per_page',
@@ -676,21 +672,14 @@ $allowedJobIds = array_values(
         */
 
         $masterData = [
-            'query_status' => [
+            'query_raised' => [
     [
-        'id' => 'Open',
-        'name' => 'Open',
-        'short_code' => 'open',
+        'id' => true,
+        'name' => 'Query Raised',
     ],
     [
-        'id' => 'In Progress',
-        'name' => 'In Progress',
-        'short_code' => 'in_progress',
-    ],
-    [
-        'id' => 'Closed',
-        'name' => 'Closed',
-        'short_code' => 'closed',
+        'id' => false,
+        'name' => 'Query Not Raised',
     ],
 ],
             'statuses' =>
@@ -757,7 +746,7 @@ $allowedJobIds = array_values(
 
         $query =
             clone $accessQuery;
-          // START: CV Approval Query Status Filter
+            // START: CV Approval Query Filter
 
 $queryViewer = $request->attributes->get(
     'internal_approval_query_viewer',
@@ -769,35 +758,35 @@ $visibleApprovalQueries = app(
 )->scope($queryViewer)
     ->where('approval_type', 'cv');
 
-if ($request->filled('query_status')) {
+if ($request->filled('query_raised')) {
 
-    $queryStatus = $request->input('query_status');
+    $queryFilter = function ($approvalQuery) use (
+        $visibleApprovalQueries
+    ) {
+        $approvalQuery->whereIn(
+            'ats_approval_queries.id',
+            (clone $visibleApprovalQueries)
+                ->select('ats_approval_queries.id')
+        );
+    };
 
-    $query->whereHas(
-        'approvalQueries',
-        function ($approvalQuery) use (
-            $visibleApprovalQueries,
-            $queryStatus
-        ) {
-            $approvalQuery
-                ->where(
-                    'ats_approval_queries.status',
-                    $queryStatus
-                )
-                ->whereIn(
-                    'ats_approval_queries.id',
-                    (clone $visibleApprovalQueries)
-                        ->where(
-                            'status',
-                            $queryStatus
-                        )
-                        ->select('ats_approval_queries.id')
-                );
-        }
-    );
+    if ($request->boolean('query_raised')) {
+
+        $query->whereHas(
+            'approvalQueries',
+            $queryFilter
+        );
+
+    } else {
+
+        $query->whereDoesntHave(
+            'approvalQueries',
+            $queryFilter
+        );
+    }
 }
 
-// END: CV Approval Query Status Filter
+// END: CV Approval Query Filter
 
         /*
         |--------------------------------------------------------------------------
@@ -2922,19 +2911,18 @@ $allowedJobIds = array_values(
             ],
         ]);
 
-       if ($validator->fails()) {
-    DB::rollBack();
+        if ($validator->fails()) {
+            DB::rollBack();
 
-    return response()->json(
-        data_res(
-            422,
-            // Config::get('api_messages.invalid'),
-            $validator->errors()->first(),
-            $validator->errors()
-        ),
-        422
-    );
-}
+            return response()->json(
+                data_res(
+                    201,
+                    Config::get('api_messages.invalid'),
+                    $validator->errors()
+                ),
+                201
+            );
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -4058,32 +4046,20 @@ public function requestApproval(Request $request)
             }
         );
 
-        // if ($validator->fails()) {
-        //     DB::rollBack();
+        if ($validator->fails()) {
+            DB::rollBack();
 
-        //     return response()->json(
-        //         data_res(
-        //             201,
-        //             Config::get(
-        //                 'api_messages.invalid'
-        //             ),
-        //             $validator->errors()
-        //         ),
-        //         201
-        //     );
-        // }
-       if ($validator->fails()) {
-    DB::rollBack();
-
-    return response()->json(
-        data_res(
-            422,
-            $validator->errors()->first(),
-            $validator->errors()
-        ),
-        422
-    );
-}
+            return response()->json(
+                data_res(
+                    201,
+                    Config::get(
+                        'api_messages.invalid'
+                    ),
+                    $validator->errors()
+                ),
+                201
+            );
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -4317,75 +4293,52 @@ public function requestApproval(Request $request)
                     ->external_job_id
                 : null;
 
-   /*
-|--------------------------------------------------------------------------
-| ATS Candidate Validation
-|--------------------------------------------------------------------------
-*/
+        /*
+        |--------------------------------------------------------------------------
+        | ATS Candidate Validation
+        |--------------------------------------------------------------------------
+        */
 
-$candidate = null;
+        $candidate = null;
 
-if (
-    $request->candidate_source ===
-    'ats_candidate'
-) {
-    $candidate =
-        Candidate::query()
-            ->where(
-                'id',
-                $request->candidate_id
-            )
-            ->where(
-                'organization_id',
-                $organizationId
-            )
-            ->first();
+        if (
+            $request->candidate_source ===
+            'ats_candidate'
+        ) {
+            $candidate =
+                Candidate::query()
+                    ->where(
+                        'id',
+                        $request->candidate_id
+                    )
+                    ->where(
+                        'organization_id',
+                        $organizationId
+                    )
+                    ->first();
 
-    if (! $candidate) {
-        DB::rollBack();
+            if (! $candidate) {
+                DB::rollBack();
 
-        return response()->json(
-            data_res(
-                404,
-                'ATS candidate not found.',
-                [
-                    'candidate_id' =>
-                        $request->candidate_id,
-                ]
-            ),
-            404
-        );
-    }
+                return response()->json(
+                    data_res(
+                        404,
+                        'ATS candidate not found.',
+                        [
+                            'candidate_id' =>
+                                $request->candidate_id,
+                        ]
+                    ),
+                    404
+                );
+            }
+        }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Candidate DOB Validation
-    |--------------------------------------------------------------------------
-    */
-
-  if (blank($candidate->date_of_birth)) {
-    DB::rollBack();
-
-    return response()->json(
-        data_res(
-            422,
-            'DOB is required before sending approval.',
-            [
-                'date_of_birth' => [
-                    'DOB is required before sending approval.'
-                ]
-            ]
-        ),
-        422
-    );
-}
-}
-
-/*
-|--------------------------------------------------------------------------
-| Workassist Candidate Validation
-|--------------------------------------------------------------------------
-*/
+        /*
+        |--------------------------------------------------------------------------
+        | Workassist Candidate Validation
+        |--------------------------------------------------------------------------
+        */
 
         if (
             $request->candidate_source ===

@@ -103,18 +103,18 @@ public function importCandidates(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                422
+                201
             );
         }
 
         if (! $request->hasFile('file')) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     'Candidate import file is required.',
                     [
                         'file' => [
@@ -122,7 +122,7 @@ public function importCandidates(Request $request)
                         ],
                     ]
                 ),
-                422
+                201
             );
         }
 
@@ -145,7 +145,7 @@ public function importCandidates(Request $request)
         if (! $file->isValid()) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     'Uploaded candidate import file is invalid.',
                     [
                         'file' => [
@@ -153,7 +153,7 @@ public function importCandidates(Request $request)
                         ],
                     ]
                 ),
-                422
+                201
             );
         }
 
@@ -193,7 +193,7 @@ public function importCandidates(Request $request)
         if ($existingProcess) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     'This candidate import file has already been uploaded.',
                     [
                         'process_id' => $existingProcess->id,
@@ -205,7 +205,7 @@ public function importCandidates(Request $request)
                         'failed_rows' => $existingProcess->failed_rows,
                     ]
                 ),
-                422
+                201
             );
         }
 
@@ -330,7 +330,7 @@ public function importCandidates(Request $request)
 
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     'This candidate import file has already been uploaded.',
                     $existingProcess ? [
                         'process_id' => $existingProcess->id,
@@ -338,7 +338,7 @@ public function importCandidates(Request $request)
                         'file_name' => $existingProcess->original_file_name,
                     ] : null
                 ),
-                422
+                201
             );
         }
 
@@ -476,11 +476,11 @@ public function exportCandidates(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                422
+                201
             );
         }
 
@@ -535,7 +535,7 @@ public function exportCandidates(Request $request)
         ) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     'Candidate source is required when exporting selected candidate IDs.',
                     [
                         'candidate_source' => [
@@ -543,7 +543,7 @@ public function exportCandidates(Request $request)
                         ],
                     ]
                 ),
-                422
+                201
             );
         }
 
@@ -574,14 +574,14 @@ public function exportCandidates(Request $request)
             if ($invalidCandidateIds->isNotEmpty()) {
                 return response()->json(
                     data_res(
-                        422,
+                        201,
                         'Some selected ATS candidates were not found or are not accessible.',
                         [
                             'invalid_candidate_ids' =>
                                 $invalidCandidateIds->all(),
                         ]
                     ),
-                    422
+                    201
                 );
             }
         }
@@ -1284,6 +1284,7 @@ private function candidateRelations(): array
 {
     return [
         'professionalDetail',
+        'previousExperiences',
         'skills',
         'tags',
         'resumes',
@@ -2227,11 +2228,11 @@ public function index(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    422,
+                    201,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                422
+                201
             );
         }
 
@@ -4585,6 +4586,70 @@ private function formatAtsCandidateListItem($candidate, $user, Request $request,
         }
     }
 
+private function saveAdditionalProfessionalDetails(
+    Request $request,
+    Candidate $candidate
+): void {
+
+    $additional = $request->only([
+        'variable_pay',
+        'compensation_benefits',
+        'other_benefits',
+        'performance_ratings',
+        'reason_for_job_change',
+    ]);
+
+    if ($additional !== []) {
+
+        CandidateProfessionalDetail::updateOrCreate(
+            ['candidate_id' => $candidate->id],
+            $additional
+        );
+    }
+
+    if ($request->has('previous_experiences')) {
+
+        $candidate->previousExperiences()->delete();
+
+        foreach (
+            $request->input('previous_experiences', [])
+            as $item
+        ) {
+
+            $experience = $item['experience'] ?? null;
+
+            if (isset($item['experience_year'])) {
+
+                $experience = round(
+                    (int) $item['experience_year']
+                    + (int) ($item['experience_month'] ?? 0) / 12,
+                    2
+                );
+
+            } elseif (
+                isset($item['experience_month'])
+                && (
+                    $experience === null
+                    || floor((float) $experience)
+                        === (float) $experience
+                )
+            ) {
+
+                $experience = round(
+                    (float) $experience
+                    + (int) $item['experience_month'] / 12,
+                    2
+                );
+            }
+
+            $candidate->previousExperiences()->create([
+                'company_name' => $item['company_name'],
+                'job_title' => $item['job_title'],
+                'experience' => $experience,
+            ]);
+        }
+    }
+}
 private function validationRules(Request $request): array
 {
     return [
@@ -4592,7 +4657,7 @@ private function validationRules(Request $request): array
 
         'full_name' => 'required|string|max:150|regex:/^[\p{L}\p{M} .\'\-]+$/u',
 
-        'email' => 'required|email:rfc,dns|max:255|regex:/@[^@\s]+\.[a-z]{2,63}$/iD',
+        'email' => 'required|email|max:255|regex:/@[^@\s]+\.(?!www$)[a-z]{2,63}$/iD',
 
         'mobile_country_code' => 'required|string|max:10',
         'mobile_number' => 'required|string|digits:10',
@@ -4605,7 +4670,7 @@ private function validationRules(Request $request): array
         'current_ctc_unit' => 'nullable|string|max:20',
 
         'gender' => 'required|string|max:50',
-        'date_of_birth' => 'nullable|date|before:today',
+      'date_of_birth' => 'required|date|before:today',
 
         'linkedin_profile' => 'nullable|string|max:500',
 
@@ -4628,6 +4693,53 @@ private function validationRules(Request $request): array
         'expected_ctc_unit' => 'nullable|string|max:20',
 
         'preferred_location' => 'nullable|string|max:255',
+        'variable_pay' => 'nullable|numeric|min:0',
+
+'compensation_benefits' => 'nullable|array',
+
+'compensation_benefits.*' => [
+    'required',
+    'integer',
+    'distinct',
+    \Illuminate\Validation\Rule::exists(
+        'ats_master_entities',
+        'id'
+    )->where('type', 'compensation_benefits'),
+],
+
+'other_benefits' => 'nullable|string',
+
+'performance_ratings' => 'nullable|array|max:3',
+
+'performance_ratings.*' => 'required|array:year,rating',
+
+'performance_ratings.*.year' =>
+    'required|integer|min:1900|max:' . now()->year . '|distinct',
+
+'performance_ratings.*.rating' =>
+    'required|numeric|min:0|max:5',
+
+'reason_for_job_change' => 'nullable|string',
+
+'previous_experiences' => 'sometimes|array',
+
+'previous_experiences.*' =>
+    'required|array:company_name,job_title,experience,experience_year,experience_month',
+
+'previous_experiences.*.company_name' =>
+    'required|string|max:255',
+
+'previous_experiences.*.job_title' =>
+    'required|string|max:255',
+
+'previous_experiences.*.experience' =>
+    'nullable|numeric|min:0|max:999.99',
+
+'previous_experiences.*.experience_year' =>
+    'nullable|integer|min:0|max:998',
+
+'previous_experiences.*.experience_month' =>
+    'nullable|integer|min:0|max:11',
 
         'skills' => 'required|array|min:5',
         'skills.*' => 'required|string|max:100|distinct:ignore_case',
@@ -4666,10 +4778,6 @@ private function validationMessages(): array
         'email.email' => 'Please enter a valid email address.',
         'email.regex' => 'Please enter a valid email address.',
         'email.max' => 'Email address must not exceed 255 characters.',
-        'email.required' => 'Email is required.',
-'email.email' => 'Please enter a valid email address with a valid domain.',
-'email.regex' => 'Please enter a valid email domain extension.',
-'email.max' => 'Email must not exceed 255 characters.',
 
         'mobile_country_code.required' => 'Mobile country code is required.',
 
@@ -4692,6 +4800,29 @@ private function validationMessages(): array
         'date_of_birth.required' => 'Date of birth is required.',
         'date_of_birth.date' => 'Please enter a valid date of birth.',
         'date_of_birth.before' => 'Date of birth must be before today.',
+        'performance_ratings.array' =>
+    'Performance ratings must be provided as an array.',
+
+'performance_ratings.max' =>
+    'Maximum 3 yearly performance ratings are allowed.',
+
+'performance_ratings.*.year.required' =>
+    'Performance rating year is required.',
+
+'performance_ratings.*.year.distinct' =>
+    'Duplicate performance rating years are not allowed.',
+
+'performance_ratings.*.rating.required' =>
+    'Performance rating is required.',
+
+'performance_ratings.*.rating.numeric' =>
+    'Performance rating must be a valid number.',
+
+'performance_ratings.*.rating.min' =>
+    'Performance rating cannot be less than 0.',
+
+'performance_ratings.*.rating.max' =>
+    'Performance rating cannot be greater than 5.',
 
         'current_job_title.required' => 'Current job title is required.',
         'current_job_title.max' => 'Current job title must not exceed 255 characters.',
@@ -5250,7 +5381,7 @@ public function store(Request $request)
 
         if ($validator->fails()) {
             DB::rollBack();
-            return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
         }
 
         $this->normalizeCandidateExperience($request, true);
@@ -5317,9 +5448,9 @@ public function store(Request $request)
         if ($request->filled('id')) {
             if (! preg_match('/^[1-9][0-9]*$/D', (string) $request->id)) {
                 DB::rollBack();
-                return response()->json(data_res(422, Config::get('api_messages.invalid'), [
+                return response()->json(data_res(201, Config::get('api_messages.invalid'), [
                     'id' => ['The candidate id must be a positive integer.'],
-                ]), 422);
+                ]), 201);
             }
 
             $requestedCandidate = Candidate::where('organization_id', $organizationId)
@@ -5377,6 +5508,7 @@ public function store(Request $request)
                     'preferred_location' => $request->preferred_location,
                 ]
             );
+            $this->saveAdditionalProfessionalDetails($request, $candidate);
             CandidateSkill::where('candidate_id', $candidate->id)->delete();
             foreach ($request->skills ?? [] as $skill) {
                 CandidateSkill::create(['candidate_id' => $candidate->id, 'skill_name' => $skill]);
@@ -5417,6 +5549,7 @@ public function store(Request $request)
                 [
                     'candidate' => $candidate->fresh()->load([
                     'professionalDetail',
+                    'previousExperiences',
                     'skills',
                     'tags',
                     'resumes',
@@ -5436,13 +5569,13 @@ if (! $request->hasFile('resume')) {
 
     return response()->json(
         data_res(
-            422,
+            201,
             Config::get('api_messages.invalid'),
             [
                 'resume' => ['Resume is required.'],
             ]
         ),
-        422
+        201
     );
 }
 
@@ -5480,6 +5613,7 @@ if (! $request->hasFile('resume')) {
             'expected_ctc_unit' => $request->expected_ctc_unit ?? 'LPA',
             'preferred_location' => $request->preferred_location,
         ]);
+        $this->saveAdditionalProfessionalDetails($request, $candidate);
 
         foreach ($request->skills ?? [] as $skill) {
             CandidateSkill::create([
@@ -5526,6 +5660,7 @@ if (! $request->hasFile('resume')) {
                 [
                     'candidate' => $candidate->fresh()->load([
                 'professionalDetail',
+                'previousExperiences',
                 'skills',
                 'tags',
                 'resumes',
@@ -5544,15 +5679,15 @@ if (! $request->hasFile('resume')) {
         Log::error('Candidate create DB error: ' . $e->getMessage());
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_email_unique')) {
-            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
                 'email' => ['This email already exists for this organization.'],
-            ]), 422);
+            ]), 201);
         }
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_mobile_unique')) {
-            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
                 'mobile_number' => ['This mobile number already exists for this organization.'],
-            ]), 422);
+            ]), 201);
         }
 
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
@@ -5592,7 +5727,7 @@ public function update(Request $request, $id)
 
         if ($validator->fails()) {
             DB::rollBack();
-           return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
         }
 
         $this->normalizeCandidateExperience($request, true);
@@ -5663,6 +5798,7 @@ public function update(Request $request, $id)
                 'preferred_location' => $request->preferred_location,
             ]
         );
+        $this->saveAdditionalProfessionalDetails($request, $candidate);
 
         CandidateSkill::where('candidate_id', $candidate->id)->delete();
 
@@ -5736,15 +5872,15 @@ public function update(Request $request, $id)
         Log::error('Candidate update DB error: ' . $e->getMessage());
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_email_unique')) {
-            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
                 'email' => ['This email already exists for this organization.'],
-            ]), 422);
+            ]), 201);
         }
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_mobile_unique')) {
-            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
                 'mobile_number' => ['This mobile number already exists for this organization.'],
-            ]), 422);
+            ]), 201);
         }
 
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
@@ -6631,8 +6767,8 @@ public function show(Request $request, $id)
 
         if ($validator->fails()) {
             return response()->json(
-                data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
-                422
+                data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
+                201
             );
         }
 
@@ -6803,11 +6939,11 @@ if (! $hasPermission && ! $isJobCreator) {
 
         if ($candidateSource === 'workassist_candidate' && $atsCandidateExists) {
             return response()->json(
-                data_res(422, 'Candidate not belong to requested candidate source.', [
+                data_res(201, 'Candidate not belong to requested candidate source.', [
                     'requested_candidate_source' => 'workassist_candidate',
                     'actual_candidate_source' => 'ats_candidate',
                 ]),
-                422
+                201
             );
         }
 
@@ -7176,6 +7312,32 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
         }
 
         $professional = $candidate->professionalDetail;
+        $candidate->loadMissing('previousExperiences');
+
+$previousExperiences = $candidate->previousExperiences
+    ->map(function ($item) {
+
+        $totalMonths = $item->experience !== null
+            ? (int) round((float) $item->experience * 12)
+            : null;
+
+        return [
+            'id' => $item->id,
+            'company_name' => $item->company_name,
+            'job_title' => $item->job_title,
+            'experience' => $item->experience,
+
+            'experience_year' => $totalMonths !== null
+                ? intdiv($totalMonths, 12)
+                : null,
+
+            'experience_month' => $totalMonths !== null
+                ? $totalMonths % 12
+                : null,
+        ];
+    })
+    ->values()
+    ->toArray();
         $latestResume = $candidate->resumes?->sortByDesc('id')->first();
         $skills = $candidate->skills?->pluck('skill_name')->filter()->unique()->values()->toArray() ?? [];
         $isOwner = (int) $candidate->created_by === (int) $user->id;
@@ -7334,9 +7496,9 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
                 'mobile_number' => trim(($candidate->mobile_country_code ?? '') . ' ' . ($candidate->mobile_number ?? '')) ?: null,
                 'location' => ['city' => $candidate->current_location, 'state' => null, 'country' => null, 'display_value' => $candidate->current_location],
                 'total_experience' => $experience,
-                'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
-                'current_ctc' => $currentCtc,
-                'key_skills' => $skills,
+'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
+'current_ctc' => $currentCtc,
+'key_skills' => $skills,
                 'profile_completion' => ['percentage' => $completion, 'label' => $completion . '% Complete'],
                 'match' => ['percentage' => null, 'label' => null, 'status' => null, 'matched_job_id' => null],
             ],
@@ -7382,19 +7544,28 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
                 'relocation_preference' => $candidate->relocation_preference,
             ],
             'professional_details' => [
-                'employment_status' => ['code' => $slugify($candidate->current_job_status), 'label' => $candidate->current_job_status],
-                'current_job_title' => $professional?->current_job_title,
-                'current_company' => $professional?->current_company,
-                'total_experience' => $experience,
-                'industry' => null,
-                'functional_area' => null,
-                'work_mode' => Schema::hasColumn('ats_candidates', 'work_mode') ? ($candidate->work_mode ?? null) : null,
-                'job_type' => null,
-                'current_ctc' => $currentCtc,
-                'expected_ctc' => $expectedCtc,
-                'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
-                'key_skills' => $skills,
-            ],
+    'employment_status' => ['code' => $slugify($candidate->current_job_status), 'label' => $candidate->current_job_status],
+    'current_job_title' => $professional?->current_job_title,
+    'current_company' => $professional?->current_company,
+    'total_experience' => $experience,
+    'relevant_experience' => $parseExperience($professional?->relevant_experience),
+    'industry' => null,
+    'functional_area' => null,
+    'work_mode' => Schema::hasColumn('ats_candidates', 'work_mode') ? ($candidate->work_mode ?? null) : null,
+    'job_type' => null,
+    'current_ctc' => $currentCtc,
+
+    // Additional professional details
+    'variable_pay' => $professional?->variable_pay,
+    'compensation_benefits' => $professional?->compensation_benefit_details ?? [],
+    'other_benefits' => $professional?->other_benefits,
+    'performance_ratings' => $professional?->performance_ratings ?? [],
+    'reason_for_job_change' => $professional?->reason_for_job_change,
+
+    'expected_ctc' => $expectedCtc,
+    'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
+    'key_skills' => $skills,
+],
             'competencies' => [
                 'work_level' => null,
                 'core_strengths' => [],
@@ -7412,6 +7583,7 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
                 'course_type' => null,
             ]] : [],
             'certifications' => [],
+            'previous_experiences' => $previousExperiences,
             'employment_history' => ($professional?->current_job_title || $professional?->current_company) ? [[
                 'id' => null,
                 'job_title' => $professional?->current_job_title,
@@ -7758,7 +7930,7 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
             ]);
 
             if ($validator->fails()) {
-               return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
+                return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
             }
 
             $user = $request->user();
@@ -7810,8 +7982,8 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
 
         if ($validator->fails()) {
             return response()->json(
-               data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
-                422
+                data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
+                201
             );
         }
 
@@ -7821,7 +7993,7 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
             ->first();
 
         if (! $stage) {
-           return response()->json(data_res(422, 'Invalid pipeline stage.', null), 422);
+            return response()->json(data_res(201, 'Invalid pipeline stage.', null), 201);
         }
 
         $atsCandidate = Candidate::where('organization_id', $user->organization_id ?? 1)
@@ -7832,14 +8004,14 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
         $actualCandidateSource = $atsCandidate ? 'ats_candidate' : 'workassist_candidate';
 
         if ($candidateSource !== $actualCandidateSource) {
-          return response()->json(data_res(422, 'Candidate not belong to requested candidate source.', [
+            return response()->json(data_res(201, 'Candidate not belong to requested candidate source.', [
                 'requested_candidate_source' => $candidateSource,
                 'actual_candidate_source' => $actualCandidateSource,
-            ]), 422);
+            ]), 201);
         }
 
         if ($atsCandidate && $atsCandidate->status === 'inactive') {
-           return response()->json(data_res(422, 'Inactive candidate stage cannot be updated.', null), 422);
+            return response()->json(data_res(201, 'Inactive candidate stage cannot be updated.', null), 201);
         }
 
         $requestedJobSource = $request->job_source;
@@ -7854,19 +8026,19 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
                 ->first();
 
             if ($jobMapping) {
-                return response()->json(data_res(422, 'Job not belong to requested job source.', [
+                return response()->json(data_res(201, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_jobs_only',
                     'actual_job_source' => 'ats_posted_workassist_job',
-                ]), 422);
+                ]), 201);
             }
 
             $atsJob = JobBasicDetail::where('id', $request->job_id)->first();
 
             if (! $atsJob) {
-               return response()->json(data_res(422, 'Job not belong to requested job source.', [
+                return response()->json(data_res(201, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_jobs_only',
                     'actual_job_source' => 'workassist_job',
-                ]), 422);
+                ]), 201);
             }
 
             $resolvedJobSource = 'ats_jobs_only';
@@ -7887,9 +8059,9 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
                 ->first();
 
             if (! $jobMapping) {
-                return response()->json(data_res(422, 'Job not belong to requested job source.', [
+                return response()->json(data_res(201, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_posted_workassist_job',
-                ]), 422);
+                ]), 201);
             }
 
             $resolvedJobSource = 'ats_posted_workassist_job';
@@ -7906,10 +8078,10 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
                 ->first();
 
             if ($jobMapping) {
-               return response()->json(data_res(422, 'Job not belong to requested job source.', [
+                return response()->json(data_res(201, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'workassist_job',
                     'actual_job_source' => 'ats_posted_workassist_job',
-                ]), 422);
+                ]), 201);
             }
 
             $resolvedJobSource = 'workassist_job';

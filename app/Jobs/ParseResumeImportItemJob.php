@@ -1,10 +1,6 @@
 <?php
 
-
-
 namespace App\Jobs;
-
-
 
 use App\Models\Candidates\Candidate;
 
@@ -38,21 +34,15 @@ use Illuminate\Support\Facades\Storage;
 
 use Throwable;
 
-
-
 class ParseResumeImportItemJob implements ShouldQueue
 
 {
 
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-
-
     public int $tries = 1;
 
     public int $timeout = 300;
-
-
 
     public function __construct(public int $itemId)
 
@@ -62,417 +52,153 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
-    // public function handle(ResumeParserService $resumeParserService): void
-
-    // {
-
-    //     $item = ResumeImportItem::query()->find($this->itemId);
-
-
-
-    //     if (! $item) {
-
-    //         return;
-
-    //     }
-
-
-
-    //     if (
-
-    //         in_array(
-
-    //             $item->parse_status,
-
-    //             [
-
-    //                 'ready',
-
-    //                 'existing',
-
-    //                 'duplicate',
-
-    //                 'saved',
-
-    //                 'skipped',
-
-    //             ],
-
-    //             true
-
-    //         )
-
-    //     ) {
-
-    //         $this->refreshBatch($item->batch_id);
-
-
-
-    //         return;
-
-    //     }
-
-
-
-    //     try {
-
-    //         $item->update([
-
-    //             'parse_status' => 'processing',
-
-    //             'error_message' => null,
-
-    //         ]);
-
-
-
-    //         $absolutePath = Storage::disk('public')->path(
-
-    //             $item->stored_file_path
-
-    //         );
-
-
-
-    //         if (! is_file($absolutePath)) {
-
-    //             throw new \RuntimeException(
-
-    //                 'Stored resume file was not found.'
-
-    //             );
-
-    //         }
-
-
-
-    //         $uploadedFile = new UploadedFile(
-
-    //             $absolutePath,
-
-    //             $item->original_file_name,
-
-    //             mime_content_type($absolutePath) ?: null,
-
-    //             null,
-
-    //             true
-
-    //         );
-
-
-
-    //         /*
-
-    //          * Existing parser integration remains unchanged. The parser extracts
-
-    //          * and normalizes the data that is returned to the frontend for prefill.
-
-    //          */
-
-    //         $parsed = $resumeParserService->parse($uploadedFile);
-
-
-
-    //         if (
-
-    //             isset($parsed['data'])
-
-    //             && is_array($parsed['data'])
-
-    //         ) {
-
-    //             $parsed = $parsed['data'];
-
-    //         }
-
-
-
-    //         $parsed = $this->normalizeParsedData(
-
-    //             is_array($parsed) ? $parsed : []
-
-    //         );
-
-
-
-    //         $candidate = $parsed['candidate'];
-
-
-
-    //         $email = $this->normalizeEmail(
-
-    //             $candidate['email'] ?? null
-
-    //         );
-
-
-
-    //         $mobile = $this->normalizeMobile(
-
-    //             $candidate['mobile_number'] ?? null
-
-    //         );
-
-
-
-    //         $existingCandidate = Candidate::query()
-
-    //             ->where(
-
-    //                 'organization_id',
-
-    //                 $item->organization_id
-
-    //             )
-
-    //             ->where(function ($query) use ($email, $mobile) {
-
-    //                 if ($email) {
-
-    //                     $query->whereRaw(
-
-    //                         'LOWER(email) = ?',
-
-    //                         [$email]
-
-    //                     );
-
-    //                 }
-
-
-
-    //                 if ($mobile) {
-
-    //                     $email
-
-    //                         ? $query->orWhere(
-
-    //                             'mobile_number',
-
-    //                             $mobile
-
-    //                         )
-
-    //                         : $query->where(
-
-    //                             'mobile_number',
-
-    //                             $mobile
-
-    //                         );
-
-    //                 }
-
-    //             })
-
-    //             ->first();
-
-
-
-    //         /*
-
-    //          * Check earlier items from the same batch. This keeps the first valid
-
-    //          * item and classifies later items with the same email/mobile as duplicate.
-
-    //          */
-
-    //         $duplicateItem = ResumeImportItem::query()
-
-    //             ->where('batch_id', $item->batch_id)
-
-    //             ->where('id', '<', $item->id)
-
-    //             ->whereIn(
-
-    //                 'parse_status',
-
-    //                 [
-
-    //                     'ready',
-
-    //                     'existing',
-
-    //                     'duplicate',
-
-    //                     'saved',
-
-    //                 ]
-
-    //             )
-
-    //             ->where(function ($query) use ($email, $mobile) {
-
-    //                 if ($email) {
-
-    //                     $query->where(
-
-    //                         'candidate_email',
-
-    //                         $email
-
-    //                     );
-
-    //                 }
-
-
-
-    //                 if ($mobile) {
-
-    //                     $email
-
-    //                         ? $query->orWhere(
-
-    //                             'candidate_mobile',
-
-    //                             $mobile
-
-    //                         )
-
-    //                         : $query->where(
-
-    //                             'candidate_mobile',
-
-    //                             $mobile
-
-    //                         );
-
-    //                 }
-
-    //             })
-
-    //             ->oldest('id')
-
-    //             ->first();
-
-
-
-    //         $requiredErrors = $this->requiredFieldErrors($parsed);
-
-
-
-    //         $classification = 'new';
-
-    //         $parseStatus = 'ready';
-
-    //         $errorMessage = null;
-
-
-
-    //         if ($existingCandidate) {
-
-    //             $classification = 'existing';
-
-    //             $parseStatus = 'existing';
-
-    //             $errorMessage =
-
-    //                 'Candidate already exists in ATS with the same email or mobile number.';
-
-    //         } elseif ($duplicateItem) {
-
-    //             $classification = 'duplicate';
-
-    //             $parseStatus = 'duplicate';
-
-    //             $errorMessage =
-
-    //                 'Another resume in this batch has the same email or mobile number.';
-
-    //         } elseif ($requiredErrors !== []) {
-
-    //             $classification = 'error';
-
-    //             $parseStatus = 'error';
-
-    //             $errorMessage = implode(' ', $requiredErrors);
-
-    //         }
-
-
-
-    //         $item->update([
-
-    //             'parse_status' => $parseStatus,
-
-    //             'classification' => $classification,
-
-    //             'parsed_data' => $parsed,
-
-    //             'accuracy_matched' => (int) (
-
-    //                 $parsed['accuracy_matched'] ?? 0
-
-    //             ),
-
-    //             'candidate_email' => $email,
-
-    //             'candidate_mobile' => $mobile,
-
-    //             'existing_candidate_id' => $existingCandidate?->id,
-
-    //             'duplicate_item_id' => $duplicateItem?->id,
-
-    //             'error_message' => $errorMessage,
-
-    //             'parsed_at' => now(),
-
-    //         ]);
-
-    //     } catch (Throwable $e) {
-
-    //         $item->update([
-
-    //             'parse_status' => 'error',
-
-    //             'classification' => 'error',
-
-    //             'error_message' => $e->getMessage(),
-
-    //             'parsed_at' => now(),
-
-    //         ]);
-
-
-
-    //         Log::error('Bulk resume parse failed.', [
-
-    //             'batch_id' => $item->batch_id,
-
-    //             'item_id' => $item->id,
-
-    //             'message' => $e->getMessage(),
-
-    //             'line' => $e->getLine(),
-
-    //             'file' => $e->getFile(),
-
-    //         ]);
-
-
-
-    //         throw $e;
-
-    //     } finally {
-
-    //         /*
-
-    //          * This runs after every completed attempt. Therefore the status API
-
-    //          * can show 11.11%, 22.22%, etc. as individual resumes finish.
-
-    //          */
-
-    //         $this->refreshBatch($item->batch_id);
-
-    //     }
-
-    // }
-
-
+    private function normalizePreviousExperiences(
+        mixed $previousExperiences,
+        array $employmentHistory
+    ): array {
+
+        $result = [];
+
+        if (is_array($previousExperiences) && $previousExperiences !== []) {
+
+            foreach ($previousExperiences as $row) {
+
+                if (! is_array($row)) {
+                    continue;
+                }
+
+                if (filter_var($row['is_current'] ?? false, FILTER_VALIDATE_BOOLEAN)
+                || (is_string($row['end_date'] ?? null)
+                    && preg_match('/^(?:present|current|till\s+date|ongoing|now)$/i', trim($row['end_date'])))) {
+                    continue;
+                }
+
+                $company = $this->sanitizeCompanyName(
+                    $row['company_name'] ?? null
+                );
+
+                $title = $this->sanitizeJobTitle(
+                    $row['job_title'] ?? null
+                );
+
+                if (! $company || ! $title) {
+                    continue;
+                }
+
+                $years = $this->sanitizeExperienceYears(
+                    $row['experience_year'] ?? null
+                );
+
+                $months = $this->sanitizeExperienceMonths(
+                    $row['experience_month'] ?? null
+                );
+
+                $experience = $this->experienceAsDecimal(
+                    $years,
+                    $months
+                );
+
+                if (
+                    $experience === null
+                    && is_numeric($row['experience'] ?? null)
+                    && (float) $row['experience'] >= 0
+                    && (float) $row['experience'] <= 999.99
+                ) {
+                    $experience = round(
+                        (float) $row['experience'],
+                        2
+                    );
+                }
+
+                $result[] = [
+                    'company_name' => $company,
+                    'job_title' => $title,
+                    'experience' => $experience,
+                ];
+            }
+
+            if ($result !== []) {
+                return $result;
+            }
+        }
+
+        foreach ($employmentHistory as $row) {
+
+            if (filter_var($row['is_current'] ?? false, FILTER_VALIDATE_BOOLEAN)
+                || (is_string($row['end_date'] ?? null)
+                    && preg_match('/^(?:present|current|till\s+date|ongoing|now)$/i', trim($row['end_date'])))) {
+                continue;
+            }
+
+            $company = $this->sanitizeCompanyName(
+                $row['company_name'] ?? null
+            );
+
+            $title = $this->sanitizeJobTitle(
+                $row['job_title'] ?? null
+            );
+
+            if (! $company || ! $title) {
+                continue;
+            }
+
+            $experience = null;
+
+            $startDate = $row['start_date'] ?? null;
+            $endDate = $row['end_date'] ?? null;
+
+            if (
+                is_string($startDate)
+                && is_string($endDate)
+                && ! preg_match('/^\d{4}$/', $startDate)
+                && ! preg_match('/^\d{4}$/', $endDate)
+            ) {
+                try {
+
+                    $start = $this->parsePreviousExperienceMonth($startDate);
+
+                    $end = $this->parsePreviousExperienceMonth($endDate);
+
+                    if ($start && $end && $end->greaterThanOrEqualTo($start)) {
+
+                        $totalMonths = (int) $start->diffInMonths($end);
+
+                        $experience = $this->experienceAsDecimal(
+                            intdiv($totalMonths, 12),
+                            $totalMonths % 12
+                        );
+                    }
+
+                } catch (\Throwable) {
+                    $experience = null;
+                }
+            }
+
+            $result[] = [
+                'company_name' => $company,
+                'job_title' => $title,
+                'experience' => $experience,
+            ];
+        }
+
+        return $result;
+    }
+
+    private function parsePreviousExperienceMonth(string $value): ?\Carbon\Carbon
+    {
+        $value = trim($value);
+        if (preg_match('/^(\d{1,2})[\/\-]((?:19|20)\d{2})$/', $value, $matches)) {
+            $month = (int) $matches[1];
+            if ($month < 1 || $month > 12) {
+                return null;
+            }
+            return \Carbon\Carbon::create((int) $matches[2], $month, 1, 0, 0, 0);
+        }
+        if (preg_match('/^[A-Za-z]+\s+(?:19|20)\d{2}$/', $value)) {
+            return \Carbon\Carbon::parse('1 ' . $value)->startOfMonth();
+        }
+        return null;
+    }
 
     public function handle(
 
@@ -482,23 +208,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         $item = ResumeImportItem::query()->find($this->itemId);
 
-
-
         if (! $item) {
 
             return;
 
         }
 
-
-
         if (Cache::get('resume-import-cancelled:' . $item->batch_id)) {
 
             return;
 
         }
-
-
 
         // Already finalized item must never be counted twice.
 
@@ -520,8 +240,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         try {
 
             $item->update([
@@ -532,15 +250,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             ]);
 
-
-
             $absolutePath = Storage::disk('public')->path(
 
                 $item->stored_file_path
 
             );
-
-
 
             if (! is_file($absolutePath)) {
 
@@ -551,8 +265,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 );
 
             }
-
-
 
             $uploadedFile = new UploadedFile(
 
@@ -568,11 +280,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
             $parsed = $resumeParserService->parse($uploadedFile);
-
-
 
             // Parsing may have been in progress when the recruiter discarded the batch.
 
@@ -583,8 +291,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 return;
 
             }
-
-
 
             if (
 
@@ -597,8 +303,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 $parsed = $parsed['data'];
 
             }
-
-
 
             /*
 
@@ -628,19 +332,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             }
 
-
-
             $parsed = $this->normalizeParsedData(
 
                 is_array($parsed) ? $parsed : []
 
             );
 
-
-
             $candidate = $parsed['candidate'] ?? [];
-
-
 
             $email = $this->normalizeEmail(
 
@@ -648,15 +346,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
             $mobile = $this->normalizeMobile(
 
                 $candidate['mobile_number'] ?? null
 
             );
-
-
 
             /*
 
@@ -668,52 +362,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             */
 
-            // if ($email && $mobile) {
-            //     try {
-            //         $workassistCheck = \Illuminate\Support\Facades\Http::withHeaders([
-            //             'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
-            //             'Accept' => 'application/json',
-            //         ])->connectTimeout(5)->timeout(10)->post(
-            //             rtrim((string) env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/candidate-check',
-            //             ['email' => $email, 'mobile_number' => $mobile]
-            //         );
-            //     } catch (\Exception $e) {
-            //         throw new \RuntimeException('Unable to verify candidate on Workassist. Please try again.');
-            //     }
-
-            //     $workassistExists = $workassistCheck->status() === 409
-            //         && data_get($workassistCheck->json(), 'data.exists') === true;
-
-            //     if (! $workassistExists && ($workassistCheck->status() !== 200
-            //         || data_get($workassistCheck->json(), 'data.exists') !== false
-            //         || data_get($workassistCheck->json(), 'data.can_create_candidate') !== true)) {
-            //         throw new \RuntimeException('Unable to verify candidate on Workassist. Please try again.');
-            //     }
-            //     if ($workassistExists) {
-            //         if (Cache::get('resume-import-cancelled:' . $item->batch_id)
-            //             || !ResumeImportBatch::query()->whereKey($item->batch_id)->exists()) {
-            //             return;
-            //         }
-            //         $item->update([
-            //             'parse_status' => 'skipped',
-            //             'classification' => 'skipped',
-            //             'parsed_data' => null,
-            //             'accuracy_matched' => 0,
-            //             'candidate_email' => null,
-            //             'candidate_mobile' => null,
-            //             'existing_candidate_id' => null,
-            //             'duplicate_item_id' => null,
-            //             'error_message' => 'This candidate already exists on Workassist.',
-            //             'parsed_at' => now(),
-            //         ]);
-            //         $this->incrementBatchProgress($item->batch_id, 'skipped');
-            //         return;
-            //     }
-            // }
-
             $existingCandidate = null;
-
-
 
             if ($email || $mobile) {
 
@@ -728,8 +377,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                             $query->whereRaw('LOWER(email) = ?', [$email]);
 
                         }
-
-
 
                         if ($mobile) {
 
@@ -746,8 +393,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                     ->first();
 
             }
-
-
 
             if ($existingCandidate) {
                 $importUser = \App\Models\User::find($item->created_by);
@@ -800,15 +445,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             $requiredErrors = $this->requiredFieldErrors($parsed);
 
-
-
             $classification = $requiredErrors === []
 
                 ? 'new'
 
                 : 'needs_attention';
-
-
 
             if (Cache::get('resume-import-cancelled:' . $item->batch_id)
 
@@ -817,8 +458,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 return;
 
             }
-
-
 
             $item->update([
 
@@ -851,8 +490,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 'parsed_at' => now(),
 
             ]);
-
-
 
             $this->incrementBatchProgress(
 
@@ -896,8 +533,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 );
 
-
-
                 $item->update([
 
                     'parse_status' => 'skipped',
@@ -922,8 +557,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ]);
 
-
-
                 if (! $alreadyFinal) {
 
                     $this->incrementBatchProgress(
@@ -935,8 +568,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                     );
 
                 }
-
-
 
                 Log::warning('Unreadable resume skipped during bulk parsing.', [
 
@@ -954,13 +585,9 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ]);
 
-
-
                 return;
 
             }
-
-
 
             /*
 
@@ -984,23 +611,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             ]);
 
-
-
             throw $e;
 
         }
 
     }
 
-
-
     public function failed(Throwable $e): void
 
     {
 
         $item = ResumeImportItem::query()->find($this->itemId);
-
-
 
         if ($item) {
 
@@ -1014,8 +635,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
             $item->update([
 
                 'parse_status' => 'error',
@@ -1027,8 +646,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 'parsed_at' => now(),
 
             ]);
-
-
 
             if (! $alreadyFinal) {
 
@@ -1043,8 +660,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             }
 
         }
-
-
 
         Log::error('Bulk resume parse permanently failed.', [
 
@@ -1066,8 +681,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             : [];
 
-
-
         $professional = is_array(
 
             $parsed['professional_details'] ?? null
@@ -1077,8 +690,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             ? $parsed['professional_details']
 
             : [];
-
-
 
         /*
 
@@ -1098,8 +709,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $candidate['email'] = $this->normalizeEmail(
 
             isset($candidate['email'])
@@ -1109,8 +718,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 : null
 
         );
-
-
 
         $candidate['mobile_number'] = $this->normalizeMobile(
 
@@ -1122,8 +729,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $candidate['mobile_country_code'] =
 
             $candidate['mobile_number']
@@ -1132,15 +737,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 : null;
 
-
-
         $candidate['current_location'] = $this->sanitizeCandidateLocation(
 
             $candidate['current_location'] ?? null
 
         );
-
-
 
         $candidate['notice_period'] = $this->sanitizeNoticePeriod(
 
@@ -1148,15 +749,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $candidate['gender'] = $this->sanitizeGender(
 
             $candidate['gender'] ?? null
 
         );
-
-
 
         $candidate['date_of_birth'] = $this->sanitizeDateOfBirth(
 
@@ -1164,23 +761,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $candidate['linkedin_profile'] = $this->sanitizeLinkedIn(
 
             $candidate['linkedin_profile'] ?? null
 
         );
 
-
-
         $candidate['current_ctc'] = $this->sanitizeMoneyAmount(
 
             $candidate['current_ctc'] ?? null
 
         );
-
-
 
         $candidate['current_ctc_currency'] =
 
@@ -1194,8 +785,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 : null;
 
-
-
         $candidate['current_ctc_unit'] =
 
             $candidate['current_ctc'] !== null
@@ -1208,15 +797,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 : null;
 
-
-
         $candidate['current_job_status'] = $this->sanitizeJobStatus(
 
             $candidate['current_job_status'] ?? null
 
         );
-
-
 
         $candidate['relocation_preference'] =
 
@@ -1226,15 +811,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
         /* System fields are not resume-derived and remain unchanged. */
 
         $candidate['source'] = $candidate['source'] ?? 'Resume Import';
 
         $candidate['status'] = $candidate['status'] ?? 'active';
-
-
 
         $professional['current_job_title'] = $this->sanitizeJobTitle(
 
@@ -1242,15 +823,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $professional['current_company'] = $this->sanitizeCompanyName(
 
             $professional['current_company'] ?? null
 
         );
-
-
 
         $professional['total_experience_year'] = $this->sanitizeExperienceYears(
 
@@ -1258,15 +835,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $professional['total_experience_month'] = $this->sanitizeExperienceMonths(
 
             $professional['total_experience_month'] ?? 0
 
         );
-
-
 
         $professional['relevant_experience_year'] = $this->sanitizeExperienceYears(
 
@@ -1274,15 +847,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $professional['relevant_experience_month'] = $this->sanitizeExperienceMonths(
 
             $professional['relevant_experience_month'] ?? null
 
         );
-
-
 
         $professional['total_experience'] = $this->experienceAsDecimal(
 
@@ -1292,8 +861,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $professional['relevant_experience'] = $this->experienceAsDecimal(
 
             $professional['relevant_experience_year'],
@@ -1302,23 +869,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $professional['highest_education'] = $this->sanitizeEducation(
 
             $professional['highest_education'] ?? null
 
         );
 
-
-
         $professional['expected_ctc'] = $this->sanitizeMoneyAmount(
 
             $professional['expected_ctc'] ?? null
 
         );
-
-
 
         $professional['expected_ctc_currency'] =
 
@@ -1332,8 +893,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 : null;
 
-
-
         $professional['expected_ctc_unit'] =
 
             $professional['expected_ctc'] !== null
@@ -1346,15 +905,37 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 : null;
 
+        // Additional professional details
 
+        $variablePay = $professional['variable_pay'] ?? null;
 
+        $professional['variable_pay'] =
+            is_numeric($variablePay)
+            && (float) $variablePay >= 0
+            && (float) $variablePay <= 9999999999.99
+                ? round((float) $variablePay, 2)
+                : null;
+
+        $professional['compensation_benefits'] =
+            $professional['compensation_benefits'] ?? [];
+
+        $professional['other_benefits'] =
+            $this->sanitizeAdditionalText(
+                $professional['other_benefits'] ?? null
+            );
+
+        $professional['performance_ratings'] =
+            $professional['performance_ratings'] ?? [];
+
+        $professional['reason_for_job_change'] =
+            $this->sanitizeAdditionalText(
+                $professional['reason_for_job_change'] ?? null
+            );
         $preferredLocations = $this->sanitizeLocationList(
 
             $parsed['preferred_locations'] ?? []
 
         );
-
-
 
         $professional['preferred_location'] =
 
@@ -1363,8 +944,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 ? implode(', ', $preferredLocations)
 
                 : null;
-
-
 
         $summary = $this->sanitizeSummary(
 
@@ -1376,23 +955,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         $skills = $this->sanitizeSkills(
 
             $parsed['skills'] ?? []
 
         );
 
-
-
         $employmentHistory = $this->sanitizeEmploymentHistory(
 
             $parsed['employment_history'] ?? []
 
         );
-
-
 
         /*
 
@@ -1412,51 +985,23 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
         if (is_array($currentEmployment)) {
+            $professional['current_job_title'] = $this->sanitizeJobTitle(
+                $currentEmployment['job_title'] ?? null
+            ) ?? $professional['current_job_title'];
 
-            $professional['current_job_title'] =
-
-                $this->sanitizeJobTitle(
-
-                    $currentEmployment['job_title'] ?? null
-
-                );
-
-
-
-            $professional['current_company'] =
-
-                $this->sanitizeCompanyName(
-
-                    $currentEmployment['company_name'] ?? null
-
-                );
-
+            $professional['current_company'] = $this->sanitizeCompanyName(
+                $currentEmployment['company_name'] ?? null
+            ) ?? $professional['current_company'];
         } else {
-
-            $professional['current_job_title'] = null;
-
-            $professional['current_company'] = null;
-
-
-
             if (
-
-                ($candidate['current_job_status'] ?? null)
-
-                === 'Employed'
-
+                ($candidate['current_job_status'] ?? null) === 'Employed'
+                && empty($professional['current_job_title'])
+                && empty($professional['current_company'])
             ) {
-
                 $candidate['current_job_status'] = null;
-
             }
-
         }
-
-
 
         $education = is_array($parsed['education'] ?? null)
 
@@ -1464,15 +1009,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             : [];
 
-
-
         $certifications = is_array($parsed['certifications'] ?? null)
 
             ? $parsed['certifications']
 
             : [];
-
-
 
         $normalized = [
 
@@ -1499,14 +1040,16 @@ class ParseResumeImportItemJob implements ShouldQueue
             'education' => $education,
 
             'employment_history' => $employmentHistory,
+            'previous_experiences' => $this->normalizePreviousExperiences(
+                $parsed['previous_experiences'] ?? null,
+                $employmentHistory
+            ),
 
             'certifications' => $certifications,
 
             'preferred_locations' => $preferredLocations,
 
         ];
-
-
 
         /*
 
@@ -1524,25 +1067,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             );
 
-
-
         $normalized['needs_attention'] =
 
             $attentionFields !== [];
-
-
 
         $normalized['attention_fields'] =
 
             $attentionFields;
 
-
-
         $normalized['accuracy_matched'] =
 
             $this->calculateSanitizedAccuracy($normalized);
-
-
 
         return $normalized;
 
@@ -1558,15 +1093,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $name = trim(
 
             preg_replace('/\s+/u', ' ', (string) $value) ?? (string) $value
 
         );
-
-
 
         $name = preg_replace(
 
@@ -1578,19 +1109,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ) ?? $name;
 
-
-
         $name = trim($name, " \t\n\r\0\x0B,;|:-");
-
-
 
         if ($name === '' || mb_strlen($name) > 60) {
 
             return null;
 
         }
-
-
 
         if (
 
@@ -1613,8 +1138,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             return null;
 
         }
-
-
 
         /*
 
@@ -1672,19 +1195,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $words = preg_split('/\s+/u', $name) ?: [];
-
-
 
         if (count($words) < 2 || count($words) > 5) {
 
             return null;
 
         }
-
-
 
         if (! preg_match(
 
@@ -1697,8 +1214,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             return null;
 
         }
-
-
 
         $connectorCount = 0;
 
@@ -1718,8 +1233,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             }
 
-
-
             if (mb_strlen($word) > 20) {
 
                 return null;
@@ -1728,15 +1241,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if ($connectorCount >= 2) {
 
             return null;
 
         }
-
-
 
         return mb_convert_case($name, MB_CASE_TITLE, 'UTF-8');
 
@@ -1752,8 +1261,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $location = trim(
 
             preg_replace('/\s+/u', ' ', (string) $value) ?? (string) $value,
@@ -1762,15 +1269,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         if ($location === '' || mb_strlen($location) > 80) {
 
             return null;
 
         }
-
-
 
         if (
 
@@ -1788,8 +1291,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         /* Full postal addresses/pincodes are not current_location values. */
 
         if (
@@ -1804,19 +1305,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $words = preg_split('/\s+/u', $location) ?: [];
-
-
 
         if (count($words) > 6) {
 
             return null;
 
         }
-
-
 
         if (preg_match(
 
@@ -1830,8 +1325,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if (! preg_match(
 
             "/^[\\p{L}][\\p{L}\\s,.'()\/\\\\&-]*$/u",
@@ -1844,15 +1337,9 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         return $location;
 
     }
-
-
-
-
 
     private function sanitizeNoticePeriod(mixed $value): ?string
 
@@ -1864,11 +1351,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if ($value === '') {
 
@@ -1876,21 +1359,15 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if (preg_match('/\bimmediate(?:ly)?\b/i', $value)) {
 
             return 'Immediate';
 
         }
 
-
-
         if (preg_match('/^(\d{1,3})\s*(days?|weeks?|months?)$/i', $value, $matches)) {
 
             $number = (int) $matches[1];
-
-
 
             if ($number <= 0 || $number > 365) {
 
@@ -1898,19 +1375,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             }
 
-
-
             return $number . ' ' . ucfirst(strtolower($matches[2]));
 
         }
 
-
-
         return null;
 
     }
-
-
 
     private function sanitizeGender(mixed $value): ?string
 
@@ -1921,8 +1392,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             return null;
 
         }
-
-
 
         return match (strtolower(trim((string) $value))) {
 
@@ -1938,8 +1407,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
     private function sanitizeDateOfBirth(mixed $value): ?string
 
     {
@@ -1950,19 +1417,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if ($value === '') {
 
             return null;
 
         }
-
-
 
         try {
 
@@ -1972,15 +1433,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             $currentYear = (int) now()->format('Y');
 
-
-
             if ($year < 1940 || $year > ($currentYear - 15)) {
 
                 return null;
 
             }
-
-
 
             return $date->format('Y-m-d');
 
@@ -1992,8 +1449,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
     private function sanitizeLinkedIn(mixed $value): ?string
 
     {
@@ -2004,11 +1459,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if (! preg_match('/^(?:https?:\/\/)?(?:www\\.)?linkedin\\.com\/in\/[a-zA-Z0-9_%\\-]+\/?$/i', $value)) {
 
@@ -2016,17 +1467,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         return str_starts_with(strtolower($value), 'http')
 
             ? $value
 
-            : 'https\://' . $value;
+            : 'https://' . $value;
 
     }
-
-
 
     private function sanitizeMoneyAmount(mixed $value): ?float
 
@@ -2038,11 +1485,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $amount = (float) $value;
-
-
 
         return $amount > 0 && $amount <= 100000000
 
@@ -2051,8 +1494,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             : null;
 
     }
-
-
 
     private function sanitizeCurrency(mixed $value): ?string
 
@@ -2064,11 +1505,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = strtoupper(trim((string) $value));
-
-
 
         return in_array($value, ['INR', 'USD', 'AED', 'GBP', 'EUR'], true)
 
@@ -2077,8 +1514,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             : null;
 
     }
-
-
 
     private function sanitizeCtcUnit(mixed $value): ?string
 
@@ -2090,11 +1525,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = strtoupper(trim((string) $value));
-
-
 
         return in_array($value, ['LPA', 'MONTHLY', 'ANNUAL'], true)
 
@@ -2103,8 +1534,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             : null;
 
     }
-
-
 
     private function sanitizeJobStatus(mixed $value): ?string
 
@@ -2116,11 +1545,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $normalized = strtolower(trim((string) $value));
-
-
 
         return match ($normalized) {
 
@@ -2140,8 +1565,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
     private function sanitizeRelocationPreference(mixed $value): ?string
 
     {
@@ -2152,11 +1575,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if (preg_match('/\b(?:open|willing)\s+to\s+relocate\b/i', $value)) {
 
@@ -2164,15 +1583,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if (preg_match('/\bnot\s+(?:open|willing)\s+to\s+relocate\b/i', $value)) {
 
             return 'Not Open to Relocate';
 
         }
-
-
 
         return null;
 
@@ -2188,8 +1603,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim(
 
             preg_replace('/\s+/u', ' ', (string) $value) ?? (string) $value,
@@ -2198,19 +1611,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         if ($value === '' || mb_strlen($value) > 100) {
 
             return null;
 
         }
 
-
-
         $words = preg_split('/\s+/u', $value) ?: [];
-
-
 
         if (
 
@@ -2236,8 +1643,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         /* A pure organization line should not become a role. */
 
         $hasOrganizationSignal = preg_match(
@@ -2248,8 +1653,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ) === 1;
 
-
-
         $hasRoleSignal = preg_match(
 
             '/\b(?:manager|deputy|developer|engineer|analyst|executive|officer|head|consultant|specialist|associate|director|lead|architect|administrator|coordinator|representative|recruiter|intern|trainee|president|assistant|supervisor|relationship|branch|cluster|regional|sales|marketing|operations|accountant)\b/i',
@@ -2258,15 +1661,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ) === 1;
 
-
-
         if ($hasOrganizationSignal && ! $hasRoleSignal) {
 
             return null;
 
         }
-
-
 
         return $value;
 
@@ -2282,8 +1681,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim(
 
             preg_replace('/\s+/u', ' ', (string) $value) ?? (string) $value,
@@ -2292,19 +1689,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         );
 
-
-
         if ($value === '' || mb_strlen($value) > 140) {
 
             return null;
 
         }
 
-
-
         $words = preg_split('/\s+/u', $value) ?: [];
-
-
 
         if (
 
@@ -2330,8 +1721,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $hasDesignationSignal = preg_match(
 
             '/\b(?:manager|deputy|executive|officer|engineer|developer|analyst|consultant|specialist|associate|director|lead|head|president|recruiter|coordinator|administrator|sales|marketing|relationship|supervisor|assistant|branch|cluster|regional)\b/i',
@@ -2340,8 +1729,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ) === 1;
 
-
-
         $hasOrganizationSignal = preg_match(
 
             '/\b(?:bank|limited|ltd|pvt|private|company|corp|corporation|technologies|technology|solutions|services|industries|enterprise|group|insurance|finance|financial|consulting|consultancy|infotech|software|systems|university|college|institute)\b/i',
@@ -2349,8 +1736,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             $value
 
         ) === 1;
-
-
 
         /* Known brands are also valid organization signals without a suffix. */
 
@@ -2362,23 +1747,15 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ) === 1;
 
-
-
         if ($hasDesignationSignal && ! $hasOrganizationSignal && ! $hasKnownBrand) {
 
             return null;
 
         }
 
-
-
         return $value;
 
     }
-
-
-
-
 
     private function sanitizeExperienceYears(mixed $value): ?int
 
@@ -2390,11 +1767,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $years = (int) $value;
-
-
 
         return $years >= 0 && $years <= 60
 
@@ -2403,8 +1776,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             : null;
 
     }
-
-
 
     private function sanitizeExperienceMonths(mixed $value): ?int
 
@@ -2416,11 +1787,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $months = (int) $value;
-
-
 
         return $months >= 0 && $months <= 11
 
@@ -2429,8 +1796,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             : null;
 
     }
-
-
 
     private function sanitizeEducation(mixed $value): ?string
 
@@ -2442,19 +1807,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if ($value === '') {
 
             return null;
 
         }
-
-
 
         /*
 
@@ -2508,8 +1867,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ];
 
-
-
         foreach ($degrees as $pattern => $canonical) {
 
             if (preg_match($pattern, $value)) {
@@ -2520,13 +1877,9 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         return null;
 
     }
-
-
 
     private function sanitizeSummary(
 
@@ -2544,19 +1897,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim(preg_replace('/\s+/', ' ', (string) $value) ?? (string) $value);
-
-
 
         if (mb_strlen($value) < 30 || mb_strlen($value) > 2500) {
 
             return null;
 
         }
-
-
 
         $comparisonValues = array_filter([
 
@@ -2572,8 +1919,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ]);
 
-
-
         foreach ($comparisonValues as $comparison) {
 
             if (strcasecmp(trim((string) $comparison), $value) === 0) {
@@ -2584,15 +1929,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if (preg_match('/^(?:summary|profile|objective|skills|experience|education)$/i', $value)) {
 
             return null;
 
         }
-
-
 
         return $value;
 
@@ -2607,8 +1948,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             return [];
 
         }
-
-
 
         return collect($values)
 
@@ -2652,8 +1991,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 }
 
-
-
                 $words = preg_split('/\s+/u', $value) ?: [];
 
                 if (count($words) > 6) {
@@ -2661,8 +1998,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                     return false;
 
                 }
-
-
 
                 if (preg_match(
 
@@ -2676,8 +2011,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 }
 
-
-
                 if (preg_match(
 
                     '/\b(?:bank|limited|ltd|pvt|private|company|corporation|corp|industries|enterprise|insurance)\b/i',
@@ -2689,8 +2022,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                     return false;
 
                 }
-
-
 
                 return preg_match('/\p{L}/u', $value) === 1;
 
@@ -2704,10 +2035,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
-
-
     private function sanitizeLocationList(mixed $values): array
 
     {
@@ -2717,8 +2044,6 @@ class ParseResumeImportItemJob implements ShouldQueue
             return [];
 
         }
-
-
 
         return collect($values)
 
@@ -2734,7 +2059,16 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
+    private function sanitizeAdditionalText(mixed $value): ?string
+    {
+        if (! is_string($value)) {
+            return null;
+        }
 
+        $value = trim($value);
+
+        return $value !== '' ? $value : null;
+    }
 
     private function sanitizeEmploymentHistory(mixed $history): array
 
@@ -2746,11 +2080,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $result = [];
-
-
 
         foreach ($history as $row) {
 
@@ -2760,8 +2090,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             }
 
-
-
             $company = $this->sanitizeCompanyName($row['company_name'] ?? null);
 
             $title = $this->sanitizeJobTitle($row['job_title'] ?? null);
@@ -2770,19 +2098,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             $end = $this->sanitizeEmploymentDate($row['end_date'] ?? null, true);
 
-
-
             if (! $company || ! $title || ! $start || ! $end) {
 
                 continue;
 
             }
 
-
-
             $description = null;
-
-
 
             if (is_scalar($row['description'] ?? null)) {
 
@@ -2793,8 +2115,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                     ?? (string) $row['description']
 
                 );
-
-
 
                 if (
 
@@ -2809,8 +2129,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 }
 
             }
-
-
 
             $result[] = [
 
@@ -2832,13 +2150,9 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         return $result;
 
     }
-
-
 
     private function sanitizeEmploymentDate(mixed $value, bool $allowCurrent): ?string
 
@@ -2850,19 +2164,13 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         $value = trim((string) $value);
-
-
 
         if ($value === '') {
 
             return null;
 
         }
-
-
 
         if (
 
@@ -2876,21 +2184,15 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         if (preg_match('/^(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?:19|20)\d{2}|\d{1,2}[\/\\-](?:19|20)\d{2}|(?:19|20)\d{2})$/i', $value)) {
 
             return $value;
 
         }
 
-
-
         return null;
 
     }
-
-
 
     private function attentionFields(array $parsed): array
 
@@ -2902,15 +2204,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
             ?? [];
 
-
-
         $professional =
 
             $parsed['professional_details']
 
             ?? [];
-
-
 
         $fields = [
 
@@ -2920,15 +2218,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'email' =>
 
                 $candidate['email']
 
                 ?? null,
-
-
 
             'mobile_number' =>
 
@@ -2936,15 +2230,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'current_location' =>
 
                 $candidate['current_location']
 
                 ?? null,
-
-
 
             'notice_period' =>
 
@@ -2952,15 +2242,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'gender' =>
 
                 $candidate['gender']
 
                 ?? null,
-
-
 
             'date_of_birth' =>
 
@@ -2968,15 +2254,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'linkedin_profile' =>
 
                 $candidate['linkedin_profile']
 
                 ?? null,
-
-
 
             'current_ctc' =>
 
@@ -2984,15 +2266,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'current_job_title' =>
 
                 $professional['current_job_title']
 
                 ?? null,
-
-
 
             'current_company' =>
 
@@ -3000,15 +2278,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'total_experience' =>
 
                 $professional['total_experience']
 
                 ?? null,
-
-
 
             'relevant_experience' =>
 
@@ -3016,23 +2290,17 @@ class ParseResumeImportItemJob implements ShouldQueue
 
                 ?? null,
 
-
-
             'highest_education' =>
 
                 $professional['highest_education']
 
                 ?? null,
 
-
-
             'expected_ctc' =>
 
                 $professional['expected_ctc']
 
                 ?? null,
-
-
 
             'preferred_location' =>
 
@@ -3041,8 +2309,6 @@ class ParseResumeImportItemJob implements ShouldQueue
                 ?? null,
 
         ];
-
-
 
         return collect($fields)
 
@@ -3070,10 +2336,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
-
-
     private function requiredAttentionFields(array $parsed): array
 
     {
@@ -3082,8 +2344,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
     private function calculateSanitizedAccuracy(array $data): int
 
     {
@@ -3091,8 +2351,6 @@ class ParseResumeImportItemJob implements ShouldQueue
         $candidate = $data['candidate'] ?? [];
 
         $professional = $data['professional_details'] ?? [];
-
-
 
         $fields = [
 
@@ -3138,21 +2396,15 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         ];
 
-
-
         $matched = collect($fields)
 
             ->filter(fn ($value) => $value !== null && $value !== '' && $value !== [] && $value !== false)
 
             ->count();
 
-
-
         return (int) round(($matched / count($fields)) * 100);
 
     }
-
-
 
     private function requiredFieldErrors(array $parsed): array
 
@@ -3168,8 +2420,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
     }
 
-
-
     private function normalizeEmail(?string $email): ?string
 
     {
@@ -3179,8 +2429,6 @@ class ParseResumeImportItemJob implements ShouldQueue
         $email = preg_replace('/^[^a-z0-9]+/i', '', $email) ?? $email;
 
         $email = rtrim($email, ".,;:|)]}> ");
-
-
 
         if (
 
@@ -3197,11 +2445,7 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         [$local, $domain] = array_pad(explode('@', $email, 2), 2, null);
-
-
 
         if (
 
@@ -3227,8 +2471,6 @@ class ParseResumeImportItemJob implements ShouldQueue
 
         }
 
-
-
         return $email;
 
     }
@@ -3243,15 +2485,11 @@ class ParseResumeImportItemJob implements ShouldQueue
 
 $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
-
-
         if (! is_string($mobile) || $mobile === '') {
 
             return null;
 
         }
-
-
 
         if (strlen($mobile) === 13 && str_starts_with($mobile, '0091')) {
 
@@ -3267,8 +2505,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         return preg_match('/^[6-9][0-9]{9}$/', $mobile)
 
             ? $mobile
@@ -3276,10 +2512,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             : null;
 
     }
-
-
-
-
 
     private function experienceAsDecimal(
 
@@ -3295,8 +2527,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         return round(
 
             ((int) $years) + (((int) $months) / 12),
@@ -3306,8 +2536,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
         );
 
     }
-
-
 
     private function hasUsableParsedResumeData(array $parsed): bool
 
@@ -3323,8 +2551,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
             : [];
 
-
-
         $professional = is_array(
 
             $parsed['professional_details'] ?? null
@@ -3334,8 +2560,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             ? $parsed['professional_details']
 
             : [];
-
-
 
         $values = [
 
@@ -3357,8 +2581,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         ];
 
-
-
         foreach ($values as $value) {
 
             if (
@@ -3375,8 +2597,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         if (
 
             ! empty($parsed['skills'])
@@ -3388,8 +2608,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             return true;
 
         }
-
-
 
         if (
 
@@ -3403,8 +2621,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         if (
 
             ! empty($parsed['education'])
@@ -3417,13 +2633,9 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         return false;
 
     }
-
-
 
     private function isSkippableResumeFailure(Throwable $e): bool
 
@@ -3436,8 +2648,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             str_replace('\\\\', '/', $e->getFile())
 
         );
-
-
 
         /*
 
@@ -3487,8 +2697,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         ];
 
-
-
         foreach ($messagePatterns as $pattern) {
 
             if (str_contains($message, $pattern)) {
@@ -3498,8 +2706,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             }
 
         }
-
-
 
         /*
 
@@ -3525,8 +2731,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         ];
 
-
-
         foreach ($parserPaths as $parserPath) {
 
             if (str_contains($file, $parserPath)) {
@@ -3537,13 +2741,9 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         return false;
 
     }
-
-
 
     private function incrementBatchProgress(
 
@@ -3562,8 +2762,6 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
             ),
 
         ];
-
-
 
         if ($finalStatus === 'ready') {
 
@@ -3591,15 +2789,11 @@ $mobile = preg_replace('/\D+/', '', (string) $mobile);
 
         }
 
-
-
         ResumeImportBatch::query()
 
             ->whereKey($batchId)
 
             ->update($updates);
-
-
 
         /*
 

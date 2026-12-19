@@ -17,10 +17,7 @@ return [
     */
 
     'name' => env('APP_NAME', 'Laravel'),
-    'timezone' => env(
-    'APP_TIMEZONE',
-    'Asia/Kolkata'
-    ),
+
     /*
     |--------------------------------------------------------------------------
     | Application Environment
@@ -33,6 +30,10 @@ return [
     */
 
     'env' => env('APP_ENV', 'production'),
+    'timezone' => env(
+    'APP_TIMEZONE',
+    'Asia/Kolkata'
+),
 
     /*
     |--------------------------------------------------------------------------

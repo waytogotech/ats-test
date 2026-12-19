@@ -20,8 +20,38 @@ return [
         'endpoint' => env('MAILGUN_ENDPOINT', 'api.mailgun.net'),
         'scheme' => 'https',
     ],
+    'corphive' => [
+    'base_url' => env('CORPHIVE_API_URL'),
+    'auth_key' => env('CORPHIVE_ATS_AUTH_KEY'),
+],
+'edumarc' => [
+    'api_key' => env('EDUMARC_SMS_API_KEY'),
+],
+'openai' => [
+    'api_key' => env('OPENAI_API_KEY'),
+    'model' => env('OPENAI_MODEL', 'gpt-4.1-mini'),
+    'base_url' => env(
+        'OPENAI_BASE_URL',
+        'https://api.openai.com/v1'
+    ),
+    'resume_parsing_enabled' => env(
+        'OPENAI_RESUME_PARSING_ENABLED',
+        false
+    ),
+    'resume_fallback' => env(
+        'OPENAI_RESUME_FALLBACK',
+        true
+    ),
+    'resume_timeout' => env(
+        'OPENAI_RESUME_TIMEOUT',
+        90
+    ),
+],
+    
 
-
+    'postmark' => [
+        'token' => env('POSTMARK_TOKEN'),
+    ],
        'google_calendar' => [
     'client_id' => env('GOOGLE_CLIENT_ID'),
     'client_secret' => env('GOOGLE_CLIENT_SECRET'),
@@ -36,10 +66,6 @@ return [
         'https://ats.workassist.tech/interviews'
     ),
 ],
-
-    'postmark' => [
-        'token' => env('POSTMARK_TOKEN'),
-    ],
 
     'ses' => [
         'key' => env('AWS_ACCESS_KEY_ID'),

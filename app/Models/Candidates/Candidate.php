@@ -47,6 +47,13 @@ class Candidate extends Model
     {
         return $this->hasOne(CandidateProfessionalDetail::class, 'candidate_id');
     }
+    public function previousExperiences()
+{
+    return $this->hasMany(
+        CandidatePreviousExperience::class,
+        'candidate_id'
+    );
+}
 
     public function skills()
     {

@@ -12,113 +12,6 @@ use Illuminate\Support\Facades\Validator;
 
 class AuditLogController extends Controller
 {
-
-    private function formatChangedFields($changedFields): ?array
-    {
-        $decode = static function ($value) {
-            if (is_string($value)) {
-                $text = ltrim($value);
-                if (str_starts_with($text, '{') || str_starts_with($text, '[')) {
-                    $decoded = json_decode($text, true);
-                    if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
-                        return $decoded;
-                    }
-                }
-            }
-            return $value;
-        };
-
-        $changedFields = $decode($changedFields);
-        if (! is_array($changedFields)) {
-            return null;
-        }
-
-        $result = [];
-        $ignored = ['created_at', 'updated_at'];
-        $isHidden = static function (string $field) use ($ignored): bool {
-            $field = strtolower($field);
-            return in_array($field, $ignored, true)
-                || preg_match('/password|token|secret|auth_key|api_key|credential/', $field) === 1;
-        };
-
-        $label = static function (string $field): string {
-            return str_replace(['Ctc', 'Id', 'Url'], ['CTC', 'ID', 'URL'],
-                ucwords(str_replace(['_', '-'], ' ', $field)));
-        };
-
-        $display = function ($value, string $field = '') use (&$display, $decode, $isHidden, $label): string {
-            $value = $decode($value);
-            if ($value === null || $value === '') {
-                return 'Not provided';
-            }
-            if (is_bool($value)) {
-                return $value ? 'Yes' : 'No';
-            }
-            if (is_array($value)) {
-                $parts = [];
-                $list = array_is_list($value);
-                foreach ($value as $key => $item) {
-                    if ($isHidden((string) $key)) {
-                        continue;
-                    }
-                    $parts[] = ($list ? '' : $label((string) $key) . ': ')
-                        . $display($item, (string) $key);
-                }
-                return $parts ? implode('; ', $parts) : 'None';
-            }
-            if (is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $value)) {
-                $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
-                if ($date && $date->format('Y-m-d') === $value) {
-                    return $date->format('d M Y');
-                }
-            }
-            return (string) $value;
-        };
-
-        $compare = function (string $field, $old, $new) use (&$compare, &$result, $decode, $isHidden, $label, $display) {
-            $segments = explode('.', $field);
-            $name = end($segments);
-            foreach ($segments as $segment) {
-                if ($isHidden($segment)) {
-                    return;
-                }
-            }
-            $old = $decode($old);
-            $new = $decode($new);
-            if ($old === $new) {
-                return;
-            }
-            $oldObject = is_array($old) && ! array_is_list($old);
-            $newObject = is_array($new) && ! array_is_list($new);
-            if (($oldObject || $newObject)
-                && ($old === null || is_array($old))
-                && ($new === null || is_array($new))) {
-                foreach (array_unique(array_merge(array_keys($old ?? []), array_keys($new ?? []))) as $key) {
-                    $compare($field . '.' . $key, $old[$key] ?? null, $new[$key] ?? null);
-                }
-                return;
-            }
-            $title = $label($name);
-            if (isset($result[$title])) {
-                $title = implode(' / ', array_map($label, $segments));
-            }
-            $result[$title] = [
-                'old' => $display($old, $name),
-                'new' => $display($new, $name),
-            ];
-        };
-
-        foreach ($changedFields as $field => $change) {
-            $change = $decode($change);
-            if (is_array($change) && (array_key_exists('old', $change) || array_key_exists('new', $change))) {
-                $compare((string) $field, $change['old'] ?? null, $change['new'] ?? null);
-            } else {
-                $compare((string) $field, null, $change);
-            }
-        }
-        return $result;
-    }
-
     public function show(
         Request $request
     ) {
@@ -164,15 +57,19 @@ class AuditLogController extends Controller
                 ]
             );
 
-      if ($validator->fails()) {
-    return response()->json([
-        'status' => 422,
-        'message' => $validator->errors()->first(),
-        'data' => [
-            'errors' => $validator->errors(),
-        ],
-    ], 422);
-}
+        if (
+            $validator->fails()
+        ) {
+            return response()->json([
+                'status' => 422,
+                'message' =>
+                    'Validation failed.',
+                'data' => [
+                    'errors' =>
+                        $validator->errors(),
+                ],
+            ], 422);
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -349,15 +246,19 @@ class AuditLogController extends Controller
                 ]
             );
 
-        if ($validator->fails()) {
-    return response()->json([
-        'status' => 422,
-        'message' => $validator->errors()->first(),
-        'data' => [
-            'errors' => $validator->errors(),
-        ],
-    ], 422);
-}
+        if (
+            $validator->fails()
+        ) {
+            return response()->json([
+                'status' => 422,
+                'message' =>
+                    'Validation failed.',
+                'data' => [
+                    'errors' =>
+                        $validator->errors(),
+                ],
+            ], 422);
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -1499,13 +1400,11 @@ class AuditLogController extends Controller
                     ?? 'success'
                 ),
 
-         'change_details' =>
-    $this->formatChangedFields(
-        data_get(
-            $activity,
-            'data.changed_fields'
-        )
-    ),
+            'change_details' =>
+                data_get(
+                    $activity,
+                    'data.changed_fields'
+                ),
         ];
     }
 

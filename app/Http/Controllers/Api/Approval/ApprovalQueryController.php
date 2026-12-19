@@ -21,19 +21,10 @@ class ApprovalQueryController extends Controller
         return response()->json(data_res($status, $message, $data), $status);
     }
 
-   private function invalid($validator, bool $showActualMessage = true)
-{
-    return response()->json(
-        data_res(
-            422,
-            $showActualMessage
-                ? $validator->errors()->first()
-                : Config::get('api_messages.invalid'),
-            $validator->errors()
-        ),
-        422
-    );
-}
+    private function invalid($validator)
+    {
+        return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
+    }
 
     private function filterValidator(Request $request)
     {
@@ -67,8 +58,8 @@ private function myQueryDate($date): ?array
         return null;
     }
 
-    $date = \Carbon\Carbon::parse($date, 'UTC')
-        ->setTimezone('Asia/Kolkata');
+    $date = \Carbon\Carbon::parse($date)
+        ->timezone('Asia/Kolkata');
 
     return [
         'date' => $date->format('d-m-Y'),
@@ -266,8 +257,8 @@ private function myQueryWorkassistCandidates(
             'subject.required' => 'Subject is required.',
             'note.required' => 'Note is required.',
         ]);
-        if ($validator->fails()) return $this->invalid($validator, false);
-       return $this->result($this->service->raise($request->user(), $validator->validated()), 'Query raised successfully.', 200);
+        if ($validator->fails()) return $this->invalid($validator);
+        return $this->result($this->service->raise($request->user(), $validator->validated()), 'Query raised successfully.', 201);
     }
     public function myQueries(Request $request)
 {
@@ -426,31 +417,21 @@ if ($selectedUserId !== null) {
     |--------------------------------------------------------------------------
     */
 
-if (! empty($data['from_date'])) {
-    $fromDate = \Carbon\Carbon::parse(
-        $data['from_date'],
-        'Asia/Kolkata'
-    )->startOfDay()->setTimezone('UTC');
+    if (! empty($data['from_date'])) {
+        $query->whereDate(
+            'created_at',
+            '>=',
+            $data['from_date']
+        );
+    }
 
-    $query->where(
-        'created_at',
-        '>=',
-        $fromDate->toDateTimeString()
-    );
-}
-
-if (! empty($data['to_date'])) {
-    $toDate = \Carbon\Carbon::parse(
-        $data['to_date'],
-        'Asia/Kolkata'
-    )->startOfDay()->addDay()->setTimezone('UTC');
-
-    $query->where(
-        'created_at',
-        '<',
-        $toDate->toDateTimeString()
-    );
-}
+    if (! empty($data['to_date'])) {
+        $query->whereDate(
+            'created_at',
+            '<=',
+            $data['to_date']
+        );
+    }
 
     /*
     |--------------------------------------------------------------------------

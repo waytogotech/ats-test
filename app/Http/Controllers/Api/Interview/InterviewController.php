@@ -111,11 +111,11 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        422,
+                        201,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    422
+                    201
                 );
             }
 
@@ -1048,13 +1048,13 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        422,
+                        201,
                         Config::get(
                             'api_messages.invalid'
                         ),
                         $validator->errors()
                     ),
-                    422
+                    201
                 );
             }
 
@@ -2023,11 +2023,11 @@ class InterviewController extends Controller
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        422,
+                        201,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    422
+                    201
                 );
             }
 
@@ -3285,16 +3285,26 @@ class InterviewController extends Controller
         try {
             $validator = Validator::make($request->all(), [
                 'status' => 'required|in:scheduled,in_progress,completed,cancelled,no_show',
-                'result' => 'nullable|in:selected,rejected,on_hold,next_round',
+                'result' => 'nullable|in:pending,selected,rejected,on_hold,next_round',
                 'decision_note' => 'nullable|string|max:2000',
             ]);
+
+            if (! $validator->fails() && $request->status !== 'completed'
+                && $request->filled('result') && $request->result !== 'pending') {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(201, 'Interview result can only be updated when interview status is completed.', null),
+                    201
+                );
+            }
 
             if ($validator->fails()) {
                 DB::rollBack();
 
                 return response()->json(
-                    data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
-                    422
+                    data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
+                    201
                 );
             }
 
@@ -3348,7 +3358,7 @@ class InterviewController extends Controller
                 );
             }
 
-            if ($request->status === 'completed' && ! $request->filled('result')) {
+            if ($request->status === 'completed' && (! $request->filled('result') || $request->result === 'pending')) {
                 DB::rollBack();
 
                 return response()->json(
@@ -3699,11 +3709,11 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        422,
+                        201,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    422
+                    201
                 );
             }
 
@@ -4103,8 +4113,8 @@ class InterviewController extends Controller
                 DB::rollBack();
 
                 return response()->json(
-                    data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
-                    422
+                    data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
+                    201
                 );
             }
 

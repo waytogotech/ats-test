@@ -87,10 +87,7 @@ public function myApprovalStatus(
                         'string',
                     ],
                     'from_date' => ['nullable', 'date_format:Y-m-d'],
-                  'query_status' => [
-    'nullable',
-    'in:Open,In Progress,Closed'
-],
+                    'query_raised' => ['nullable', 'boolean'],
                     'to_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:from_date'],
                 ]
             );
@@ -99,13 +96,15 @@ public function myApprovalStatus(
             $validator->fails()
         ) {
             return response()->json(
-    data_res(
-        422,
-        $validator->errors()->first(),
-        $validator->errors()
-    ),
-    422
-);
+                data_res(
+                    201,
+                    Config::get(
+                        'api_messages.invalid'
+                    ),
+                    $validator->errors()
+                ),
+                201
+            );
         }
 
         /*
@@ -571,39 +570,42 @@ public function myApprovalStatus(
             | Search
             |--------------------------------------------------------------------------
             */
-           // START: My Job Approval Query Status Filter
+            // START: My Job Approval Query Filter
 
 $visibleJobQueries = app(
     \App\Services\Approvals\ApprovalQueryService::class
 )->scope($user)
     ->where('approval_type', 'job');
 
-if ($request->filled('query_status')) {
+if ($request->filled('query_raised')) {
 
-    $queryStatus = $request->input('query_status');
+    $queryFilter = function ($approvalQuery) use (
+        $visibleJobQueries
+    ) {
+        $approvalQuery->whereIn(
+            'ats_approval_queries.id',
+            (clone $visibleJobQueries)
+                ->select('ats_approval_queries.id')
+        );
+    };
 
-    $dailyJobQuery->whereHas(
-        'approvalQueries',
-        function ($approvalQuery) use (
-            $visibleJobQueries,
-            $queryStatus
-        ) {
-            $approvalQuery
-                ->where(
-                    'ats_approval_queries.status',
-                    $queryStatus
-                )
-                ->whereIn(
-                    'ats_approval_queries.id',
-                    (clone $visibleJobQueries)
-                        ->where('status', $queryStatus)
-                        ->select('ats_approval_queries.id')
-                );
-        }
-    );
+    if ($request->boolean('query_raised')) {
+
+        $dailyJobQuery->whereHas(
+            'approvalQueries',
+            $queryFilter
+        );
+
+    } else {
+
+        $dailyJobQuery->whereDoesntHave(
+            'approvalQueries',
+            $queryFilter
+        );
+    }
 }
 
-// END: My Job Approval Query Status Filter
+// END: My Job Approval Query Filter
 
             if (
                 $request->filled('job_search')
@@ -1363,39 +1365,43 @@ if ($request->filled('query_status')) {
                 );
         }
 
-// START: My CV Approval Query Status Filter
+// START: My CV Approval Query Filter
 
 $visibleCvQueries = app(
     \App\Services\Approvals\ApprovalQueryService::class
 )->scope($user)
     ->where('approval_type', 'cv');
 
-if ($request->filled('query_status')) {
+if ($request->filled('query_raised')) {
 
-    $queryStatus = $request->input('query_status');
+    $queryFilter = function ($approvalQuery) use (
+        $visibleCvQueries
+    ) {
+        $approvalQuery->whereIn(
+            'ats_approval_queries.id',
+            (clone $visibleCvQueries)
+                ->select('ats_approval_queries.id')
+        );
+    };
 
-    $dailyCvQuery->whereHas(
-        'approvalQueries',
-        function ($approvalQuery) use (
-            $visibleCvQueries,
-            $queryStatus
-        ) {
-            $approvalQuery
-                ->where(
-                    'ats_approval_queries.status',
-                    $queryStatus
-                )
-                ->whereIn(
-                    'ats_approval_queries.id',
-                    (clone $visibleCvQueries)
-                        ->where('status', $queryStatus)
-                        ->select('ats_approval_queries.id')
-                );
-        }
-    );
+    if ($request->boolean('query_raised')) {
+
+        $dailyCvQuery->whereHas(
+            'approvalQueries',
+            $queryFilter
+        );
+
+    } else {
+
+        $dailyCvQuery->whereDoesntHave(
+            'approvalQueries',
+            $queryFilter
+        );
+    }
 }
 
-// END: My CV Approval Query Status Filter
+// END: My CV Approval Query Filter
+       
 if ($request->filled('search')) {
 
     $search = trim((string) $request->search);
@@ -1891,15 +1897,14 @@ public function myJobSourcing(Request $request)
         );
 
         if ($validator->fails()) {
-           return response()->json(
-    data_res(
-        422,
-        // config('api_messages.invalid'),
-        $validator->errors()->first(),
-        $validator->errors()
-    ),
-    422
-);
+            return response()->json(
+                data_res(
+                    201,
+                    config('api_messages.invalid'),
+                    $validator->errors()
+                ),
+                201
+            );
         }
 
         $data = $validator->validated();
@@ -5206,9 +5211,11 @@ public function jobApprovals(Request $request)
                 ''
             )
         );
-      // START: Approval Query Status Filter
+        // START: Approval Query Filter
 
-$queryStatus = $request->input('query_status');
+$hasQueryFilter = $request->filled('query_raised');
+
+$queryRaised = $request->boolean('query_raised');
 
 $queryViewer = $request->attributes->get(
     'internal_approval_query_viewer',
@@ -5220,7 +5227,7 @@ $visibleApprovalQueries = app(
 )->scope($queryViewer)
     ->where('approval_type', 'job');
 
-// END: Approval Query Status Filter
+// END: Approval Query Filter
 
         $statusId =
             $request->filled('status_id')
@@ -5296,17 +5303,8 @@ $visibleApprovalQueries = app(
         | keep existing full-dataset filtering behaviour unchanged.
         |--------------------------------------------------------------------------
         */
-
-   $hasAdditionalFilters =
-    (
-        ! empty($queryStatus)
-        && in_array(
-            $queryStatus,
-            ['Open', 'In Progress', 'Closed'],
-            true
-        )
-    )
-   
+$hasAdditionalFilters =
+    $hasQueryFilter
     ||
     $search !== ''
             ||
@@ -5513,39 +5511,37 @@ $visibleApprovalQueries = app(
         | Display company name
         |--------------------------------------------------------------------------
         */
-        // START: Query Status Filter
+        // START: Query Raised Filter
 
-if (
-    ! empty($queryStatus)
-    && in_array(
-        $queryStatus,
-        ['Open', 'In Progress', 'Closed'],
-        true
-    )
-) {
+if ($hasQueryFilter) {
 
-  $baseQuery->whereHas(
-    'approvalQueries',
-    function ($approvalQuery) use (
-        $visibleApprovalQueries,
-        $queryStatus
+    $queryFilter = function ($approvalQuery) use (
+        $visibleApprovalQueries
     ) {
-        $approvalQuery
-            ->where(
-                'ats_approval_queries.status',
-                $queryStatus
-            )
-            ->whereIn(
-                'ats_approval_queries.id',
-                (clone $visibleApprovalQueries)
-                    ->where('status', $queryStatus)
-                    ->select('ats_approval_queries.id')
-            );
+        $approvalQuery->whereIn(
+            'ats_approval_queries.id',
+            (clone $visibleApprovalQueries)
+                ->select('ats_approval_queries.id')
+        );
+    };
+
+    if ($queryRaised) {
+
+        $baseQuery->whereHas(
+            'approvalQueries',
+            $queryFilter
+        );
+
+    } else {
+
+        $baseQuery->whereDoesntHave(
+            'approvalQueries',
+            $queryFilter
+        );
     }
-);
 }
 
-// END: Query Status Filter
+// END: Query Raised Filter
 if ($search !== '') {
 
     $baseQuery->where(
@@ -7131,21 +7127,14 @@ if ($search !== '') {
         */
 
         $masterData = [
-            'query_status' => [
+            'query_raised' => [
     [
-        'id' => 'Open',
-        'name' => 'Open',
-        'short_code' => 'open',
+        'id' => true,
+        'name' => 'Query Raised',
     ],
     [
-        'id' => 'In Progress',
-        'name' => 'In Progress',
-        'short_code' => 'in_progress',
-    ],
-    [
-        'id' => 'Closed',
-        'name' => 'Closed',
-        'short_code' => 'closed',
+        'id' => false,
+        'name' => 'Query Not Raised',
     ],
 ],
 
@@ -7732,11 +7721,13 @@ public function changeJobApprovalStatus(
 
             return response()->json(
                 data_res(
-                    422,
-                   $validator->errors()->first(),
+                    201,
+                    Config::get(
+                        'api_messages.invalid'
+                    ),
                     $validator->errors()
                 ),
-                422
+                201
             );
         }
 
