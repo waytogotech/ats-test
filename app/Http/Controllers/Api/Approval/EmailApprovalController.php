@@ -36,7 +36,7 @@ class EmailApprovalController extends Controller
         abort_unless(
             $mapping->candidate_source === 'ats_candidate',
             422,
-            'Resume attachment source is not configured for this candidate.'
+            'Resume attachment source is not configured for this candidate alok.'
         );
 
         $resume = CandidateResume::query()
