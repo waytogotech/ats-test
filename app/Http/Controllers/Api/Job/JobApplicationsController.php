@@ -16,6 +16,9 @@ use Illuminate\Support\Facades\Log;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
+use App\Models\Job\AtsJobApplication;
+use App\Models\Common\Status;
+use App\Services\CandidateApplicationService;
 
 class JobApplicationsController extends Controller
 {
@@ -27,7 +30,11 @@ public function index(Request $request)
     try {
         $source = $request->input('job_source');
         if (! $request->filled('job_source')) {
-            return response()->json(['status' => 422, 'message' => 'Job source is missing.', 'data' => null], 422);
+            return response()->json([
+    'status' => 422,
+    'message' => 'Job source is missing.',
+    'data' => null
+], 422);
         }
         if ($source === 'workassist_job') {
             $needsWorkassistApi = true;
@@ -38,12 +45,20 @@ public function index(Request $request)
             $filter = $request->input('job_source_filter');
             if ($filter !== null && $filter !== '' && ! in_array($filter, ['all', 'ats_all'], true)) {
                 if (! in_array($filter, $sources, true)) {
-                    return response()->json(['status' => 422, 'message' => 'Invalid job source filter.', 'data' => null], 422);
+                   return response()->json([
+    'status' => 422,
+    'message' => 'Invalid job source filter.',
+    'data' => null
+], 422);
                 }
                 $sources = [$filter];
             }
         } else {
-            return response()->json(['status' => 422, 'message' => 'Invalid job source.', 'data' => null], 422);
+          return response()->json([
+    'status' => 422,
+    'message' => 'Invalid job source.',
+    'data' => null
+], 422);
         }
         $includeAtsOnly = ! $needsWorkassistApi;
         $includeAtsCandidates = false;
@@ -52,76 +67,148 @@ public function index(Request $request)
             $request = clone $request;
             $request->merge(['candidate_source' => 'all']);
         }
-        $user = $request->user();
+     $user = $request->user();
 
-        $recruiterMapping = $user->workassistRecruiterMapping()->first();
+$isSuperAdmin = (int) $user->id === 1
+    || $user->hasRole('super-admin');
 
-        if ($needsWorkassistApi && (! $recruiterMapping || ! $recruiterMapping->external_auth_key)) {
-            return response()->json([
-                'status' => 404,
-                'message' => 'Workassist auth key not found.',
-                'data' => null,
-            ], 404);
-        }
+$visibleUserIds = $isSuperAdmin
+    ? \App\Models\User::query()
+        ->pluck('id')
+        ->map(fn ($id) => (int) $id)
+        ->toArray()
+    : [(int) $user->id];
 
-        $isSuperAdmin = (int) $user->id === 1 || $user->hasRole('super-admin');
+$recruiterMapping = $user
+    ->workassistRecruiterMapping()
+    ->first();
 
-        $visibleUserIds = $isSuperAdmin
-            ? \App\Models\User::query()->pluck('id')->map(fn ($id) => (int) $id)->toArray()
-            : [(int) $user->id];
+$workassistRecruiters = [];
+$skipWorkassistApi = false;
 
-        $externalRecruiterIds = AtsUserRecruiterMapping::whereIn('ats_user_id', $visibleUserIds)
-            ->where('external_platform', 'workassist')
-            ->where('is_active', true)
-            ->pluck('external_recruiter_id')
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
+if ($needsWorkassistApi) {
+
+    $selectedAtsUserIds = [(int) $user->id];
+
+    $canSelectRecruiter = $isSuperAdmin
+        && (int) $user->organization_id === 1;
+
+    if ($canSelectRecruiter) {
+
+        $organizationUsers = \App\Models\User::query()
+            ->where('organization_id', 1)
+            ->orderBy('first_name')
+            ->get([
+                'id',
+                'first_name',
+                'last_name',
+                'email',
+                'mobile_number',
+            ]);
+            $selectedAtsUserIds = $organizationUsers
+    ->pluck('id')
+    ->map(fn ($id) => (int) $id)
+    ->values()
+    ->toArray();
+
+        $workassistRecruiters = $organizationUsers
+            ->map(fn ($recruiter) => [
+                'id' => $recruiter->id,
+
+                'name' => trim(
+                    ($recruiter->first_name ?? '') . ' ' .
+                    ($recruiter->last_name ?? '')
+                ),
+
+                'email' => $recruiter->email,
+                'country_code' => null,
+                'mobile_number' => $recruiter->mobile_number,
+                'profile_image' => null,
+                'company_name' => null,
+                'company_logo' => null,
+            ])
             ->values()
             ->toArray();
 
-        if ($needsWorkassistApi && (empty($externalRecruiterIds) || $request->candidate_source === 'ats_candidate')) {
-            return response()->json([
-                'status' => 200,
-                'message' => 'Applications fetched successfully.',
-                'data' => [
-                    'counts' => [
-                        'total_applications' => 0,
-                        'in_progress' => 0,
-                        'under_review' => 0,
-                        'interview' => 0,
-                        'offered' => 0,
-                        'rejected' => 0,
-                    ],
-                    'master_data' => [
-                        'sort_by' => [
-                            ['id' => 'new_to_old', 'name' => 'New to Old'],
-                            ['id' => 'old_to_new', 'name' => 'Old to New'],
-                            ['id' => 'a_to_z', 'name' => 'A to Z'],
-                            ['id' => 'z_to_a', 'name' => 'Z to A'],
-                        ],
-                        'job_source' => $this->applicationJobSourceMaster($source),
-                        'candidate_source' => [
-                            ['id' => 'all', 'name' => 'All Candidates'],
-                            ['id' => 'ats_candidate', 'name' => 'ATS Candidates'],
-                            ['id' => 'workassist_candidate', 'name' => 'Workassist Candidates'],
-                        ],
-                    ],
-                    'applications' => [],
-                ],
-            ], 200);
-        }
+        if (
+            $request->filled('recruiter_id')
+            && $request->recruiter_id !== 'all'
+        ) {
 
-        $atsMappedExternalJobIds = $this->atsWorkassistJobMappingQuery()
-            ->whereIn('published_by', $visibleUserIds)
-            ->where('sync_status', 'published')
-            ->whereNotNull('external_job_id')
-            ->pluck('external_job_id')
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->values()
-            ->toArray();
+            $selectedId = $request->input('recruiter_id');
+
+            if (
+                ! is_scalar($selectedId)
+                || ! ctype_digit((string) $selectedId)
+                || ! $organizationUsers->contains(
+                    'id',
+                    (int) $selectedId
+                )
+            ) {
+                return response()->json([
+                    'status' => 422,
+                    'message' => 'Invalid recruiter selection.',
+                    'data' => null,
+                ], 422);
+            }
+
+            $selectedAtsUserIds = [(int) $selectedId];
+        }
+    }
+
+    $externalRecruiterIds = AtsUserRecruiterMapping::query()
+    ->whereIn('ats_user_id', $selectedAtsUserIds)
+        ->where('external_platform', 'workassist')
+        ->where('is_active', true)
+        ->pluck('external_recruiter_id')
+        ->map(fn ($id) => (int) $id)
+        ->filter(fn ($id) => $id > 0)
+        ->unique()
+        ->values()
+        ->toArray();
+
+    $skipWorkassistApi = empty($externalRecruiterIds)
+        || (
+            $request->filled('candidate_source')
+            && ! in_array(
+                $request->candidate_source,
+                ['all', 'workassist_candidate'],
+                true
+            )
+        );
+
+    if (
+        ! $skipWorkassistApi
+        && (
+            ! $recruiterMapping
+            || ! $recruiterMapping->external_auth_key
+        )
+    ) {
+        return response()->json([
+            'status' => 404,
+            'message' => 'Workassist auth key not found.',
+            'data' => null,
+        ], 404);
+    }
+
+} else {
+
+    // Existing ATS logic unchanged.
+
+    $externalRecruiterIds = AtsUserRecruiterMapping::whereIn(
+        'ats_user_id',
+        $visibleUserIds
+    )
+        ->where('external_platform', 'workassist')
+        ->where('is_active', true)
+        ->pluck('external_recruiter_id')
+        ->filter()
+        ->map(fn ($id) => (int) $id)
+        ->unique()
+        ->values()
+        ->toArray();
+}
+     
 
         $externalJobIdsFilter = null;
         $excludeExternalJobIdsFilter = null;
@@ -138,25 +225,67 @@ public function index(Request $request)
             $externalJobIdsFilter = [-1];
         }
 
-        $payload = [
-            'external_recruiter_ids' => $externalRecruiterIds,
-            'is_ats_posted' => in_array($source, ['ats_all', 'ats_posted_workassist_job'], true) ? 1 : (in_array($source, ['workassist_job', 'workassist_all'], true) ? 0 : null),
-            'external_job_ids' => $externalJobIdsFilter,
-            'exclude_external_job_ids' => $excludeExternalJobIdsFilter,
-            'search' => $request->search,
-            'job_id' => $request->job_id,
-            'stage' => $request->stage,
-            'status' => $request->status,
-            'location' => $request->location,
-            'tab' => $request->tab,
-            'sort_by' => $request->sort_by,
-            'recruiter_id' => $isSuperAdmin ? $request->recruiter_id : null,
-            'from_date' => $request->from_date,
-            'to_date' => $request->to_date,
-            'candidate_source' => $request->candidate_source,
-            'per_page' => $request->get('per_page', 10),
-            'page' => $request->get('page', 1),
-        ];
+       $payload = [
+
+    'external_recruiter_ids' => $externalRecruiterIds,
+
+    'is_ats_posted' => in_array(
+        $source,
+        ['ats_all', 'ats_posted_workassist_job'],
+        true
+    ) ? 1 : (
+        in_array(
+            $source,
+            ['workassist_job', 'workassist_all'],
+            true
+        ) ? 0 : null
+    ),
+
+    'external_job_ids' => $externalJobIdsFilter,
+
+    'exclude_external_job_ids' =>
+        $excludeExternalJobIdsFilter,
+
+    'search' => $request->search,
+
+    'job_id' => $request->job_id,
+    'job_title' => $request->job_title,
+
+    'company_id' => $request->company_id,
+    'company_name' => $request->company_name,
+
+    'industry_id' => $request->industry_id,
+    'industry' => $request->industry,
+    'skill' => $request->skill,
+
+    'candidate_id' => $request->candidate_id,
+    'candidate_name' => $request->candidate_name,
+    'email' => $request->email,
+
+    'tab' => $request->tab,
+
+    'status' => $request->filled('status')
+        ? (string) $request->status
+        : null,
+
+    'location' => $request->filled('location')
+        ? (string) $request->location
+        : null,
+
+    'sort_by' => $request->sort_by,
+
+    'recruiter_id' => $needsWorkassistApi
+        ? null
+        : ($isSuperAdmin ? $request->recruiter_id : null),
+
+    'from_date' => $request->from_date,
+    'to_date' => $request->to_date,
+
+    'candidate_source' => $request->candidate_source,
+
+    'per_page' => $request->get('per_page', 10),
+    'page' => $request->get('page', 1),
+];
 
         /*
         |--------------------------------------------------------------------------
@@ -181,8 +310,62 @@ public function index(Request $request)
                     'master_data' => [],
                 ],
             ];
-        } else {
-            $response = Http::withHeaders([
+       } elseif ($skipWorkassistApi) {
+
+    $page = max((int) $request->get('page', 1), 1);
+    $perPage = max((int) $request->get('per_page', 10), 1);
+
+    $paginator = new \Illuminate\Pagination\LengthAwarePaginator(
+        [],
+        0,
+        $perPage,
+        $page,
+        ['path' => $request->url()]
+    );
+
+    $responseData = [
+        'status' => 200,
+        'message' => 'Applications fetched successfully.',
+        'data' => [
+
+            'summary' => [
+    'total_applications' => 0,
+    'in_progress' => 0,
+    'under_review' => 0,
+    'interview' => 0,
+    'offered' => 0,
+    'rejected' => 0,
+
+    'applied' => 0,
+    'shortlisted' => 0,
+    'offer_accepted' => 0,
+    'hired' => 0,
+    'on_hold' => 0,
+    'withdrawn' => 0,
+    'closed' => 0,
+],
+            'master_data' => [
+
+                'sort_by' => [
+                    ['id' => 'new_to_old', 'name' => 'New to Old'],
+                    ['id' => 'old_to_new', 'name' => 'Old to New'],
+                    ['id' => 'a_to_z', 'name' => 'A to Z'],
+                    ['id' => 'z_to_a', 'name' => 'Z to A'],
+                ],
+
+                'tabs' => [],
+                'statuses' => [],
+                'jobs' => [],
+                'recruiters' => $workassistRecruiters,
+                'locations' => [],
+            ],
+
+            'applications' => $paginator->toArray(),
+        ],
+    ];
+
+} else {
+    $response = Http::withHeaders([
                 'authkey' => $recruiterMapping->external_auth_key,
                 'Accept' => 'application/json',
             ])->post(rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job-applications', $payload);
@@ -211,148 +394,104 @@ public function index(Request $request)
             ['id' => 'workassist_candidate', 'name' => 'Workassist Candidates'],
         ];
 
-        $applications = data_get($responseData, 'data.applications.data', []);
+       $applications = data_get(
+    $responseData,
+    'data.applications.data',
+    []
+);
 
-        $externalJobIds = collect($applications)
-            ->map(function ($application) {
-                return $this->getExternalJobIdFromApplication($application);
-            })
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->values()
-            ->toArray();
+$mappedApplications = [];
 
-        $externalCandidateIds = collect($applications)
-            ->pluck('job_seeker_id')
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->values()
-            ->toArray();
+if ($needsWorkassistApi) {
 
-        $mappingsByExternalJobId = $this->getAtsWorkassistMappingsByExternalJobId($externalJobIds);
+    $mappedApplications = collect($applications)
+        ->map(function ($application) {
 
-        $pipelineMappings = $this->getApplicationPipelineMappings(
-            $applications,
-            $mappingsByExternalJobId
-        );
+            $externalJobId =
+                $this->getExternalJobIdFromApplication(
+                    $application
+                );
 
-        $candidatePipelineMappings = $this->getApplicationCandidatePipelineMappings(
-            $externalCandidateIds,
-            $externalJobIds,
-            $mappingsByExternalJobId
-        );
+            // Existing candidate account status.
+            $application['candidate_status'] =
+                $application['status'] ?? null;
 
-        $mappedApplications = collect($applications)
-            ->unique(function ($application) {
-                return ($application['application_id'] ?? 'app-null') . '-' .
-                    ($application['job_seeker_id'] ?? 'candidate-null') . '-' .
-                    ($this->getExternalJobIdFromApplication($application) ?? 'job-null');
-            })
-            ->map(function ($application) use (
-                $mappingsByExternalJobId,
-                $pipelineMappings,
-                $candidatePipelineMappings,
-                $request
+            // Actual Workassist job application status.
+            $application['status'] =
+                $application['stage'] ?? [
+                    'id' => $application['application_status_id'] ?? null,
+                    'name' => null,
+                    'short_code' => null,
+                ];
+
+            // No ATS pipeline stage.
+            $application['stage'] = [
+                'id' => null,
+                'name' => null,
+                'short_code' => null,
+            ];
+
+            $application['candidate_source'] =
+                'workassist_candidate';
+
+            $application['job_source'] =
+                'workassist_job';
+
+            $application['workassist_job_id'] =
+                $externalJobId;
+
+            $application['ats_job_id'] = null;
+
+            if (
+                isset($application['candidate'])
+                && is_array($application['candidate'])
             ) {
-                $externalJobId = $this->getExternalJobIdFromApplication($application);
-                $externalCandidateId = $application['job_seeker_id'] ?? null;
+                $application['candidate']['candidate_source'] =
+                    'workassist_candidate';
+            }
 
-                $mapping = $externalJobId
-                    ? ($mappingsByExternalJobId[(int) $externalJobId] ?? null)
-                    : null;
+            if (
+                isset($application['job'])
+                && is_array($application['job'])
+            ) {
+                $application['job']['id'] =
+                    $externalJobId;
 
-                $isAtsPostedJob = in_array($request->job_source, ['ats_all', 'ats_posted_workassist_job'], true) ? true : (in_array($request->job_source, ['workassist_job', 'workassist_all'], true) ? false : ($mapping ? true : false));
-                $isWorkassistOnlyJob = ! $isAtsPostedJob;
+                $application['job']['ats_job_id'] = null;
 
-                $jobSource = $isAtsPostedJob
-                    ? 'ats_posted_workassist_job'
-                    : 'workassist_job';
+                $application['job']['workassist_job_id'] =
+                    $externalJobId;
 
-                $atsJobId = $mapping ? (int) $mapping->ats_job_id : null;
+                $application['job']['job_source'] =
+                    'workassist_job';
 
-                $pipelineKey = $this->makeApplicationPipelineKey(
-                    $jobSource,
-                    $atsJobId,
-                    $externalJobId
-                );
+                $application['job']['is_workassist_job'] =
+                    true;
 
-                $pipelineMapping = $pipelineMappings[$pipelineKey] ?? null;
+                $application['job']['is_ats_posted_job'] =
+                    false;
 
-                $candidatePipelineKey = $this->makeApplicationCandidatePipelineKey(
-                    $externalCandidateId,
-                    $jobSource,
-                    $atsJobId,
-                    $externalJobId
-                );
+                $application['job']['is_pipeline_aligned'] =
+                    false;
 
-                $candidatePipelineMapping = $candidatePipelineMappings[$candidatePipelineKey] ?? null;
+                $application['job']['pipeline_details'] =
+                    null;
+            }
 
-                $application['candidate_source'] = 'workassist_candidate';
+            unset(
+                $application['location'],
+                $application['is_pipeline_aligned'],
+                $application['pipeline_details'],
+                $application['is_workassist_job'],
+                $application['is_ats_posted_job']
+            );
 
-                if (isset($application['candidate']) && is_array($application['candidate'])) {
-                    $application['candidate']['candidate_source'] = 'workassist_candidate';
-                }
-
-                $application['workassist_job_id'] = $externalJobId;
-                $application['ats_job_id'] = $atsJobId;
-                $application['job_source'] = $jobSource;
-                $application['is_workassist_job'] = $isWorkassistOnlyJob;
-                $application['is_ats_posted_job'] = $isAtsPostedJob;
-
-                $isPipelineAligned = $pipelineMapping ? true : false;
-
-                $pipelineDetails = $pipelineMapping ? [
-                    'mapping_id' => $pipelineMapping->id,
-                    'pipeline_id' => $pipelineMapping->pipeline_id,
-                    'pipeline_name' => $pipelineMapping->pipeline?->name,
-                    'pipeline_status' => $pipelineMapping->pipeline?->status,
-                    'stages_count' => $pipelineMapping->pipeline
-                        ? $pipelineMapping->pipeline->stages->where('status', 'active')->count()
-                        : 0,
-                ] : null;
-
-                if ($isPipelineAligned === true) {
-                    $pipelineStage = $candidatePipelineMapping?->pipelineStage;
-
-                    $application['stage'] = [
-                        'id' => $pipelineStage?->id,
-                        'name' => $pipelineStage?->name ?? 'No Stage Found',
-                        'short_code' => $pipelineStage?->slug ?? 'no_stage_found',
-                    ];
-                } else {
-                    $application['stage'] = [
-                        'id' => null,
-                        'name' => 'No Stage Found',
-                        'short_code' => 'no_stage_found',
-                    ];
-                }
-
-                if (isset($application['job']) && is_array($application['job'])) {
-                    $application['job']['id'] = $isAtsPostedJob ? $atsJobId : $externalJobId;
-                    $application['job']['ats_job_id'] = $atsJobId;
-                    $application['job']['workassist_job_id'] = $externalJobId;
-                    $application['job']['job_source'] = $jobSource;
-                    $application['job']['is_workassist_job'] = $isWorkassistOnlyJob;
-                    $application['job']['is_ats_posted_job'] = $isAtsPostedJob;
-                    $application['job']['is_pipeline_aligned'] = $isPipelineAligned;
-                    $application['job']['pipeline_details'] = $pipelineDetails;
-                }
-
-                unset($application['location']);
-                unset($application['is_pipeline_aligned']);
-                unset($application['pipeline_details']);
-                unset($application['is_workassist_job']);
-                unset($application['is_ats_posted_job']);
-
-                return $application;
-            })
-            ->values()
-            ->toArray();
-
-        $atsOnlyApplications = [];
-
+            return $application;
+        })
+        ->values()
+        ->toArray();
+}
+$atsOnlyApplications = [];
         if ($includeAtsOnly || $includeAtsCandidates) {
 
             /*
@@ -362,87 +501,341 @@ public function index(Request $request)
             | Filters are applied on complete DB query first.
             | Only requested page records are fetched afterwards.
             */
-            $atsOnlyBaseQuery = CandidatePipelineMapping::with([
-                    'candidate',
-                    'job:id,job_title,slug,recruiter_id',
-                    'job.jobLocation:id,state_id,city_name',
-                    'job.jobLocation.state:id,state_name',
-                    'pipeline:id,name,description,is_default,status',
-                    'pipeline.stages:id,pipeline_id,name,slug,status',
-                    'pipelineStage:id,pipeline_id,name,slug,status',
-                    'creator:id,first_name,last_name,email,mobile_number',
-                ])
-                ->whereIn('job_source', $sources)
-                ->where(function ($q) {
-                    $published = $this->atsWorkassistJobMappingQuery()->where('sync_status', 'published')->whereNotNull('external_job_id')->whereNotNull('ats_job_id')->select('ats_job_id');
-                    $q->where(fn ($sub) => $sub->where('job_source', 'ats_jobs_only')->whereNotIn('job_id', clone $published))
-                      ->orWhere(fn ($sub) => $sub->where('job_source', 'ats_posted_workassist_job')->whereIn('job_id', clone $published));
-                })
-                ->whereHas('job', fn ($job) => $job->whereIn('recruiter_id', $visibleUserIds))
-                ->where(function ($q) {
-                    $q->where(fn ($sub) => $sub->whereIn('candidate_source', ['ats_registered', 'ats_candidate'])->whereNotNull('candidate_id'))
-                      ->orWhere(fn ($sub) => $sub->whereIn('candidate_source', ['workassist_registered', 'workassist_candidate'])->whereNotNull('external_candidate_id'));
-                })
-                ->when($request->candidate_source === 'ats_candidate', fn ($q) => $q->whereIn('candidate_source', ['ats_registered', 'ats_candidate']))
-                ->when($request->candidate_source === 'workassist_candidate', fn ($q) => $q->whereIn('candidate_source', ['workassist_registered', 'workassist_candidate']))
-                ->when($request->filled('job_search'), function ($q) use ($request) {
-                    $q->whereHas('job', fn ($job) => $job->where('job_title', 'like', '%'.$request->job_search.'%')->orWhere('slug', 'like', '%'.$request->job_search.'%'));
-                })
-                ->when($request->filled('job_id'), function ($q) use ($request) {
-                    $q->where(function ($jobQuery) use ($request) {
-                        $jobQuery->where('job_id', $request->job_id);
-                    });
-                })
-                ->when($request->filled('recruiter_id'), function ($q) use ($request) {
-                    $q->whereHas('job', fn ($job) => $job->where('recruiter_id', $request->recruiter_id));
-                })
-                ->when($request->filled('from_date'), function ($q) use ($request) {
-                    $q->whereDate('created_at', '>=', $request->from_date);
-                })
-                ->when($request->filled('to_date'), function ($q) use ($request) {
-                    $q->whereDate('created_at', '<=', $request->to_date);
-                })
-                ->when($request->filled('stage'), function ($q) use ($request) {
-                    $stage = $request->stage;
+       $atsOnlyBaseQuery = $this->atsApplicationScope(
+    $sources,
+    $request,
+    $visibleUserIds,
+    $isSuperAdmin
+)
 
-                    $q->whereHas('pipelineStage', function ($stageQuery) use ($stage) {
-                        $stageQuery->where('name', 'like', "%{$stage}%")
-                            ->orWhere('slug', 'like', "%{$stage}%");
-                    });
-                })
-                ->when($request->filled('pipeline_id'), function ($q) use ($request) {
-                    $q->where('pipeline_id', $request->pipeline_id);
-                })
-                ->when($request->filled('stage_id'), function ($q) use ($request) {
-                    $q->whereHas('pipelineStage', function ($stageQuery) use ($request) {
-                        $stageQuery->where('id', $request->stage_id);
-                    });
-                })
-                ->when($request->filled('location'), function ($q) use ($request) {
-                    $location = $request->location;
+    ->with([
 
-                    $q->whereHas('job.jobLocation', function ($locationQuery) use ($location) {
-                        $locationQuery->where('city_name', 'like', "%{$location}%");
-                    });
-                })
-                ->when(
-                    $request->filled('tab') && $request->tab !== 'all',
-                    function ($q) use ($request) {
-                        $q->whereHas('pipelineStage', function ($stageQuery) use ($request) {
-                            $stageQuery->where('slug', $request->tab);
-                        });
-                    }
-                )
-                ->when($request->sort_by === 'old_to_new', fn ($q) => $q->orderBy('id'))
-                ->when($request->sort_by !== 'old_to_new', fn ($q) => $q->orderByDesc('id'));
+    'candidate',
 
-            $allMappings = $atsOnlyBaseQuery->get();
-            $jobOwners = \App\Models\User::whereIn('id', $allMappings->pluck('job.recruiter_id')->filter()->unique()->values())->get()->keyBy('id');
-            $publishedJobMappings = $this->atsWorkassistJobMappingQuery()
-                ->where('sync_status', 'published')
-                ->whereNotNull('external_job_id')
-                ->whereIn('ats_job_id', $allMappings->pluck('job_id')->unique()->values())
-                ->orderByDesc('id')->get()->unique('ats_job_id')->keyBy('ats_job_id');
+    'job:id,job_title,slug,recruiter_id',
+
+    'job.companyDetail:id,job_basic_detail_id,company_id',
+
+    'job.companyDetail.company:id,company_name',
+
+    'job.jobLocation:id,state_id,city_name',
+
+    'job.jobLocation.state:id,state_name',
+
+    'pipeline:id,name,status',
+
+    'pipelineStage:id,pipeline_id,name,slug,status',
+
+    'applicationStatus:id,name,short_code',
+
+    'cvApproval:id,status',
+
+    'sourcedBy',
+])
+
+    /*
+    |--------------------------------------------------------------------------
+    | Job Filter
+    |--------------------------------------------------------------------------
+    */
+
+  ->when(
+
+    $request->filled('job_id') &&
+    strtolower((string) $request->job_id) !== 'all',
+
+    function ($q) use ($request) {
+
+        $q->where(
+            'job_id',
+            $request->job_id
+        );
+    }
+)
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Date Filters
+    |--------------------------------------------------------------------------
+    */
+
+    ->when(
+        $request->filled('from_date'),
+        function ($q) use ($request) {
+
+            $q->whereDate(
+                'applied_at',
+                '>=',
+                $request->from_date
+            );
+        }
+    )
+
+    ->when(
+        $request->filled('to_date'),
+        function ($q) use ($request) {
+
+            $q->whereDate(
+                'applied_at',
+                '<=',
+                $request->to_date
+            );
+        }
+    )
+
+    ->when(
+        $request->filled('date'),
+        function ($q) use ($request) {
+
+            $q->whereDate(
+                'applied_at',
+                $request->date
+            );
+        }
+    )
+
+   /*
+|--------------------------------------------------------------------------
+| Company Filter
+|--------------------------------------------------------------------------
+*/
+
+->when(
+
+    $request->filled('company_id') &&
+    strtolower(trim((string) $request->company_id)) !== 'all',
+
+    function ($q) use ($request) {
+
+        $q->whereHas(
+            'job.companyDetail',
+
+            function ($company) use ($request) {
+
+                $company->where(
+                    'company_id',
+                    $request->company_id
+                );
+            }
+        );
+    }
+)
+
+/*
+|--------------------------------------------------------------------------
+| Location Filter
+|--------------------------------------------------------------------------
+*/
+
+->when(
+
+    $request->filled('location') &&
+    strtolower(trim((string) $request->location)) !== 'all',
+
+    function ($q) use ($request) {
+
+        $location = trim(
+            (string) $request->location
+        );
+
+        $q->whereHas(
+
+            'job.jobLocation',
+
+            function ($city) use ($location) {
+
+                if (ctype_digit($location)) {
+
+                    $city->where(
+                        $city->getModel()->qualifyColumn('id'),
+                        (int) $location
+                    );
+
+                } else {
+
+                    $city->whereRaw(
+                        'LOWER(TRIM(city_name)) = ?',
+                        [mb_strtolower($location)]
+                    );
+                }
+            }
+        );
+    }
+);
+
+/*
+|--------------------------------------------------------------------------
+| Application Status Filter
+|--------------------------------------------------------------------------
+*/
+
+$status = trim(
+    (string) $request->input('status', '')
+);
+
+if (
+    $status !== '' &&
+    strtolower($status) !== 'all'
+) {
+
+    if (ctype_digit($status)) {
+
+        $atsOnlyBaseQuery->where(
+            'application_status_id',
+            (int) $status
+        );
+
+    } else {
+
+        $atsOnlyBaseQuery->whereHas(
+            'applicationStatus',
+            function ($q) use ($status) {
+
+                $q->where(function ($sub) use ($status) {
+
+                    $sub->where(
+                        'name',
+                        $status
+                    )->orWhere(
+                        'short_code',
+                        $status
+                    );
+                });
+            }
+        );
+    }
+}
+
+/*
+|--------------------------------------------------------------------------
+| Application Tab Mapping
+|--------------------------------------------------------------------------
+*/
+
+$tab = strtolower(
+    trim((string) $request->input('tab', 'all'))
+);
+
+$tabStatusMap =
+    CandidateApplicationService::TAB_STATUS_MAP;
+
+/*
+|--------------------------------------------------------------------------
+| Sorting And Pagination
+|--------------------------------------------------------------------------
+*/
+
+$page = max(
+    (int) $request->get('page', 1),
+    1
+);
+
+$perPage = max(
+    (int) $request->get('per_page', 10),
+    1
+);
+
+$direction = $request->sort_by === 'old_to_new'
+    ? 'asc'
+    : 'desc';
+
+$atsOnlyBaseQuery
+    ->orderBy('applied_at', $direction)
+    ->orderBy('id', $direction);
+
+/*
+|--------------------------------------------------------------------------
+| Search And Alphabetical Sorting
+|--------------------------------------------------------------------------
+|
+| Workassist candidate details come from external API.
+| Therefore search and alphabetical sorting must operate
+| on all eligible matching records before pagination.
+|
+*/
+
+$needsCollection =
+    $request->filled('search') ||
+    in_array(
+        $request->sort_by,
+        ['a_to_z', 'z_to_a'],
+        true
+    );
+
+if ($needsCollection) {
+
+    $allMappings = $atsOnlyBaseQuery->get();
+
+} else {
+
+    /*
+    |--------------------------------------------------------------------------
+    | Summary Counts Before Tab Filter
+    |--------------------------------------------------------------------------
+    */
+
+   $summaryRows = (clone $atsOnlyBaseQuery)
+
+    ->reorder()
+
+    ->setEagerLoads([])
+
+    ->select('application_status_id')
+
+    ->selectRaw('COUNT(*) as aggregate')
+
+    ->groupBy('application_status_id')
+
+    ->get();
+
+$summary = $this->buildAtsApplicationSummary(
+
+    $summaryRows->map(fn ($row) => [
+
+        'application_status_id' =>
+            $row->application_status_id,
+
+        'total' =>
+            (int) $row->aggregate,
+    ])
+);
+
+/*
+|--------------------------------------------------------------------------
+| Apply Selected Tab
+|--------------------------------------------------------------------------
+*/
+
+$listQuery = clone $atsOnlyBaseQuery;
+
+if ($tab !== '' && $tab !== 'all') {
+
+    $listQuery->whereIn(
+
+        'application_status_id',
+
+        $tabStatusMap[$tab] ?? []
+    );
+}
+
+    /*
+    |--------------------------------------------------------------------------
+    | Count Complete Filtered Dataset
+    |--------------------------------------------------------------------------
+    */
+
+    $atsOnlyTotal = $listQuery->count();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Fetch Only Requested Page
+    |--------------------------------------------------------------------------
+    */
+
+    $allMappings = $listQuery
+        ->forPage($page, $perPage)
+        ->get();
+}
             $externalCandidates = collect();
             $externalIds = $allMappings->filter(fn ($m) => in_array($m->candidate_source, ['workassist_registered', 'workassist_candidate'], true))->pluck('external_candidate_id')->filter()->unique()->values();
             foreach ($externalIds->chunk(200) as $ids) {
@@ -462,7 +855,7 @@ public function index(Request $request)
                     Log::warning('Application candidate details fetch failed: ' . $e->getMessage());
                 }
             }
-            $allApplications = $allMappings->map(function ($mapping) use ($externalCandidates, $jobOwners, $publishedJobMappings) {
+            $allApplications = $allMappings->map(function ($mapping) use ($externalCandidates) {
                 $isExternal = in_array($mapping->candidate_source, ['workassist_registered', 'workassist_candidate'], true);
                 $candidateSource = $isExternal ? 'workassist_candidate' : 'ats_candidate';
                 $candidate = $isExternal ? (object) ($externalCandidates->get((int) $mapping->external_candidate_id) ?? []) : $mapping->candidate;
@@ -474,9 +867,18 @@ public function index(Request $request)
                 if ($candidateName === '') {
                     $candidateName = trim(($candidate?->first_name ?? '') . ' ' . ($candidate?->middle_name ?? '') . ' ' . ($candidate?->last_name ?? ''));
                 }
-                $candidateStatus = $candidate?->status ?? null;
-                if (is_array($candidateStatus)) $candidateStatus = $candidateStatus['short_code'] ?? $candidateStatus['name'] ?? null;
-                if (! is_scalar($candidateStatus)) $candidateStatus = null;
+           $applicationStatus = $mapping->applicationStatus;
+           $isUnderReview =
+    (int) $mapping->application_status_id
+        === CandidateApplicationService::UNDER_REVIEW;
+
+$isRejected =
+    (int) $mapping->application_status_id
+        === CandidateApplicationService::REJECTED
+
+    || strtolower(
+        (string) $mapping->cvApproval?->status
+    ) === 'rejected';
 
                 $location = $job && $job->jobLocation
                     ? $job->jobLocation->map(function ($city) {
@@ -484,17 +886,24 @@ public function index(Request $request)
                     })->implode(', ')
                     : null;
 
-                $creator = $jobOwners->get($job?->recruiter_id);
-                $externalJobId = $mapping->job_source === 'ats_posted_workassist_job'
-                    ? $publishedJobMappings->get($mapping->job_id)?->external_job_id
-                    : null;
+              $creator = $mapping->sourcedBy;
+              $externalJobId = $mapping->job_source === 'ats_posted_workassist_job'
+    ? $mapping->external_job_id
+    : null;
 
                 $creatorName = $creator
                     ? trim(($creator->first_name ?? '') . ' ' . ($creator->last_name ?? ''))
                     : null;
 
                 return [
-                    'application_id' => $mapping->id,
+                 'application_id' => $mapping->candidate_pipeline_mapping_id,
+                 'job_application_id' => $mapping->id,
+
+'_search_company_id' =>
+    $job?->companyDetail?->company_id,
+
+'_search_company_name' =>
+    $job?->companyDetail?->company?->company_name,
                     'external_job_id' => $externalJobId,
                     'job_seeker_id' => $candidateId,
                     'candidate_source' => $candidateSource,
@@ -527,15 +936,12 @@ public function index(Request $request)
                         'is_ats_posted_job' => $mapping->job_source === 'ats_posted_workassist_job',
                         'is_ats_job_only' => $mapping->job_source === 'ats_jobs_only',
                         'is_pipeline_aligned' => $pipeline ? true : false,
-                        'pipeline_details' => $pipeline ? [
-                            'mapping_id' => $mapping->id,
-                            'pipeline_id' => $mapping->pipeline_id,
-                            'pipeline_name' => $pipeline->name,
-                            'pipeline_status' => $pipeline->status,
-                            'stages_count' => $pipeline->stages
-                                ? $pipeline->stages->where('status', 'active')->count()
-                                : 0,
-                        ] : null,
+                   'pipeline_details' => $pipeline ? [
+    'mapping_id' => $mapping->candidate_pipeline_mapping_id,
+    'pipeline_id' => $mapping->pipeline_id,
+    'pipeline_name' => $pipeline->name,
+    'pipeline_status' => $pipeline->status,
+] : null,
                     ],
 
                     'stage' => [
@@ -544,14 +950,36 @@ public function index(Request $request)
                         'short_code' => $pipelineStage?->slug ?? 'no_stage_found',
                     ],
 
-                    'status' => [
-                        'id' => $candidateStatus,
-                        'name' => $candidateStatus ? ucfirst((string) $candidateStatus) : null,
-                        'short_code' => $candidateStatus,
-                    ],
+                 'status' => [
 
-                    'application_status_id' => null,
-                    'applied_on' => optional($mapping->created_at)->format('j M Y'),
+    'id' => (int) $mapping->application_status_id,
+
+    'name' => $isUnderReview
+
+        ? 'Under Review'
+
+        : (
+            $isRejected
+                ? 'Rejected'
+                : 'Approved'
+        ),
+
+    'short_code' => $isUnderReview
+
+        ? 'under-review'
+
+        : (
+            $isRejected
+                ? 'rejected'
+                : 'approved'
+        ),
+],
+
+'application_status_id' =>
+    $mapping->application_status_id,
+
+'applied_on' =>
+    optional($mapping->applied_at)->format('j M Y'),
                     'read_at_by_recruiter' => null,
 
                     'recruiter' => [
@@ -560,7 +988,7 @@ public function index(Request $request)
                         'email' => $creator?->email,
                         'country_code' => null,
                         'mobile_number' => $creator?->mobile_number,
-                        'profile_image' => null,
+                        'profile_image' => $creator?->avatar_url,
                         'company_name' => null,
                         'company_logo' => null,
                     ],
@@ -570,26 +998,167 @@ public function index(Request $request)
                     'job_source' => $mapping->job_source,
                 ];
             })->values();
-            $allApplications = $allApplications->filter(function ($row) use ($request) {
-                if ($request->filled('status') && ! str_contains(strtolower((string) data_get($row, 'status.short_code')), strtolower($request->status))) return false;
-                if ($request->filled('search')) {
-                    $haystack = implode(' ', [data_get($row, 'candidate.name'), data_get($row, 'candidate.email'), data_get($row, 'candidate.mobile_number'), data_get($row, 'job.job_title'), data_get($row, 'job.slug')]);
-                    if (stripos($haystack, $request->search) === false) return false;
+         if ($needsCollection) {
+
+    /*
+    |--------------------------------------------------------------------------
+    | Search Complete Eligible Applications
+    |--------------------------------------------------------------------------
+    */
+
+    $allApplications = $allApplications
+        ->filter(function ($row) use ($request) {
+
+            if ($request->filled('search')) {
+
+                $haystack = implode(' ', [
+
+    data_get($row, 'candidate.id'),
+
+    data_get($row, 'candidate.name'),
+
+    data_get($row, 'candidate.email'),
+
+    data_get($row, 'candidate.mobile_number'),
+
+    data_get($row, 'job.id'),
+
+    data_get($row, 'job.job_title'),
+
+    data_get($row, 'job.slug'),
+
+    data_get($row, 'job.location'),
+
+    data_get($row, 'workassist_job_id'),
+
+    data_get($row, '_search_company_id'),
+
+    data_get($row, '_search_company_name'),
+
+]);
+
+                if (
+                    stripos(
+                        $haystack,
+                        $request->search
+                    ) === false
+                ) {
+                    return false;
                 }
-                return true;
-            })->values();
-            if (in_array($request->sort_by, ['a_to_z', 'z_to_a'], true)) {
-                $allApplications = $allApplications->sortBy(fn ($row) => strtolower((string) data_get($row, 'candidate.name')), SORT_NATURAL, $request->sort_by === 'z_to_a')->values();
             }
-            $atsOnlyTotal = $allApplications->count();
-            $summary = array_fill_keys(['in_progress', 'under_review', 'interview', 'offered', 'rejected'], 0);
-            $summary['total_applications'] = $atsOnlyTotal;
-            foreach ($allApplications as $row) {
-                $slug = data_get($row, 'stage.short_code');
-                if ($slug && $slug !== 'no_stage_found' && $slug !== 'total_applications') $summary[$slug] = ($summary[$slug] ?? 0) + 1;
-            }
-            data_set($responseData, 'data.summary', $summary);
-            $atsOnlyApplications = $allApplications->forPage(max((int) $request->get('page', 1), 1), max((int) $request->get('per_page', 10), 1))->values()->all();
+
+            return true;
+        })
+        ->values();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Summary Before Selected Tab
+    |--------------------------------------------------------------------------
+    */
+
+   
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Tab Filter
+    |--------------------------------------------------------------------------
+    */
+
+   $summary = $this->buildAtsApplicationSummary(
+
+    $allApplications->map(fn ($row) => [
+
+        'application_status_id' =>
+            data_get($row, 'application_status_id'),
+
+        'total' => 1,
+    ])
+);
+
+if ($tab !== '' && $tab !== 'all') {
+
+    $statusIds = $tabStatusMap[$tab] ?? [];
+
+    $allApplications = $allApplications
+
+        ->filter(fn ($row) => in_array(
+
+            (int) data_get(
+                $row,
+                'application_status_id'
+            ),
+
+            $statusIds,
+
+            true
+        ))
+
+        ->values();
+}
+
+    /*
+    |--------------------------------------------------------------------------
+    | Existing Candidate Name Sorting
+    |--------------------------------------------------------------------------
+    */
+
+    if (
+        in_array(
+            $request->sort_by,
+            ['a_to_z', 'z_to_a'],
+            true
+        )
+    ) {
+
+        $allApplications = $allApplications
+            ->sortBy(
+
+                fn ($row) => strtolower(
+                    (string) data_get(
+                        $row,
+                        'candidate.name'
+                    )
+                ),
+
+                SORT_NATURAL,
+
+                $request->sort_by === 'z_to_a'
+            )
+            ->values();
+    }
+
+    $atsOnlyTotal = $allApplications->count();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Pagination After Search And Filters
+    |--------------------------------------------------------------------------
+    */
+
+    $atsOnlyApplications = $allApplications
+        ->forPage($page, $perPage)
+        ->values()
+        ->all();
+
+} else {
+
+    /*
+    |--------------------------------------------------------------------------
+    | Already Paginated At Database Level
+    |--------------------------------------------------------------------------
+    */
+
+    $atsOnlyApplications = $allApplications
+        ->values()
+        ->all();
+}
+
+data_set(
+    $responseData,
+    'data.summary',
+    $summary
+);
         }
 
         if (! $needsWorkassistApi) {
@@ -610,46 +1179,407 @@ public function index(Request $request)
                 ->toArray();
         }
 
-        if (! $needsWorkassistApi) {
-            $masterMappings = CandidatePipelineMapping::with(['job.jobLocation.state', 'pipeline.stages', 'pipelineStage'])
-                ->whereIn('job_source', $sources)
-                ->where(function ($q) {
-                    $published = $this->atsWorkassistJobMappingQuery()->where('sync_status', 'published')->whereNotNull('external_job_id')->whereNotNull('ats_job_id')->select('ats_job_id');
-                    $q->where(fn ($sub) => $sub->where('job_source', 'ats_jobs_only')->whereNotIn('job_id', clone $published))
-                      ->orWhere(fn ($sub) => $sub->where('job_source', 'ats_posted_workassist_job')->whereIn('job_id', clone $published));
-                })
-                ->whereHas('job', fn ($q) => $q->whereIn('recruiter_id', $visibleUserIds))
-                ->where(function ($q) {
-                    $q->where(fn ($sub) => $sub->whereIn('candidate_source', ['ats_registered', 'ats_candidate'])->whereNotNull('candidate_id'))
-                      ->orWhere(fn ($sub) => $sub->whereIn('candidate_source', ['workassist_registered', 'workassist_candidate'])->whereNotNull('external_candidate_id'));
-                })
-                ->when($request->candidate_source === 'ats_candidate', fn ($q) => $q->whereIn('candidate_source', ['ats_registered', 'ats_candidate']))
-                ->when($request->candidate_source === 'workassist_candidate', fn ($q) => $q->whereIn('candidate_source', ['workassist_registered', 'workassist_candidate']))
-                ->when($request->filled('job_search'), fn ($q) => $q->whereHas('job', fn ($job) => $job->where('job_title', 'like', '%'.$request->job_search.'%')->orWhere('slug', 'like', '%'.$request->job_search.'%')))
-                ->get();
-            $jobs = $masterMappings->pluck('job')->filter()->unique('id');
-            $pipelines = $masterMappings->pluck('pipeline')->filter()->unique('id');
-            $stages = $pipelines->when($request->filled('pipeline_id'), fn ($c) => $c->where('id', (int) $request->pipeline_id))->flatMap(fn ($p) => $p->stages)->where('status', 'active')->unique('id');
-            $summary = data_get($responseData, 'data.summary', []);
-            foreach ($stages as $stage) {
-                if ($stage->slug && ! array_key_exists($stage->slug, $summary)) $summary[$stage->slug] = 0;
+       if (! $needsWorkassistApi) {
+
+    $masterMappings = $this->atsApplicationScope(
+        $sources,
+        $request,
+        $visibleUserIds,
+        $isSuperAdmin
+    )
+
+    ->with([
+        'job:id,job_title,slug,recruiter_id',
+
+        'job.companyDetail:id,job_basic_detail_id,company_id',
+
+        'job.companyDetail.company:id,company_name',
+
+        'job.jobLocation:id,state_id,city_name',
+
+        'job.jobLocation.state:id,state_name',
+
+        'pipeline:id,name,status',
+    ])
+
+    ->select([
+        'job_id',
+        'pipeline_id',
+    ])
+
+    ->distinct()
+
+    ->get();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Accessible Jobs
+    |--------------------------------------------------------------------------
+    */
+
+    $jobs = $masterMappings
+        ->pluck('job')
+        ->filter()
+        ->unique('id')
+        ->values();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Unique Company Master
+    |--------------------------------------------------------------------------
+    */
+
+    $companies = $jobs
+
+        ->map(fn ($job) =>
+            $job->companyDetail?->company
+        )
+
+        ->filter()
+
+        ->unique('id')
+
+        ->sortBy('company_name', SORT_NATURAL | SORT_FLAG_CASE)
+
+        ->map(fn ($company) => [
+            'id' => $company->id,
+            'name' => $company->company_name,
+        ])
+
+        ->values()
+
+        ->all();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Selected Company Jobs
+    |--------------------------------------------------------------------------
+    */
+
+    $companyId = trim(
+        (string) $request->input('company_id', '')
+    );
+
+    $hasCompany = $companyId !== ''
+        && strtolower($companyId) !== 'all';
+
+    $companyJobs = $hasCompany
+
+        ? $jobs->filter(fn ($job) =>
+            (string) $job->companyDetail?->company_id
+                === $companyId
+        )->values()
+
+        : collect();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Unique Location Master - Selected Company
+    |--------------------------------------------------------------------------
+    */
+
+    $locations = $companyJobs
+
+        ->flatMap(fn ($job) =>
+            $job->jobLocation ?? []
+        )
+
+        ->filter(fn ($city) =>
+            trim((string) $city->city_name) !== ''
+        )
+
+        ->map(fn ($city) => [
+
+            'id' => $city->city_name,
+
+            'name' => $city->city_name .
+                (
+                    $city->state?->state_name
+                        ? '-' . $city->state->state_name
+                        : ''
+                ),
+        ])
+
+        ->unique('id')
+
+        ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+
+        ->values()
+
+        ->all();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Job Master - Selected Company And Location
+    |--------------------------------------------------------------------------
+    */
+
+    $location = trim(
+        (string) $request->input('location', '')
+    );
+
+    $hasLocation = $location !== ''
+        && strtolower($location) !== 'all';
+
+    $filteredJobs = $hasLocation
+
+        ? $companyJobs->filter(
+            function ($job) use ($location) {
+
+                return collect($job->jobLocation)
+                    ->contains(function ($city) use ($location) {
+
+                        if (ctype_digit($location)) {
+
+                            return (int) $city->id
+                                === (int) $location;
+                        }
+
+                        return strcasecmp(
+                            trim((string) $city->city_name),
+                            $location
+                        ) === 0;
+                    });
             }
-            data_set($responseData, 'data.summary', $summary);
-            $owners = \App\Models\User::whereIn('id', $jobs->pluck('recruiter_id')->unique()->values())->get();
-            $masterData = array_merge($masterData, [
-                'sort_by' => [['id'=>'new_to_old','name'=>'New to Old'],['id'=>'old_to_new','name'=>'Old to New'],['id'=>'a_to_z','name'=>'A to Z'],['id'=>'z_to_a','name'=>'Z to A']],
-                'status' => [['id'=>'active','name'=>'Active','short_code'=>'active'],['id'=>'inactive','name'=>'Inactive','short_code'=>'inactive']],
-                'statuses' => [['id'=>'active','name'=>'Active','short_code'=>'active'],['id'=>'inactive','name'=>'Inactive','short_code'=>'inactive']],
-                'jobs' => $jobs->map(fn ($j) => ['id'=>$j->id,'name'=>$j->job_title,'slug'=>$j->slug])->values()->all(),
-                'locations' => $jobs->flatMap(fn ($j) => $j->jobLocation ?? [])->map(fn ($c) => ['id'=>$c->city_name,'name'=>$c->city_name.($c->state?->state_name ? '-'.$c->state->state_name : '')])->unique('id')->values()->all(),
-                'pipelines' => $pipelines->map(fn ($p) => ['id'=>$p->id,'name'=>$p->name,'status'=>$p->status])->values()->all(),
-                'stages' => $stages->map(fn ($s) => ['id'=>$s->id,'name'=>$s->name,'short_code'=>$s->slug])->values()->all(),
-                'tabs' => collect([['id'=>'all','name'=>'All']])->merge($stages->map(fn ($s) => ['id'=>$s->slug,'name'=>$s->name]))->values()->all(),
-                'recruiters' => $isSuperAdmin ? $owners->map(fn ($r) => ['id'=>$r->id,'name'=>trim($r->first_name.' '.$r->last_name),'email'=>$r->email,'country_code'=>null,'mobile_number'=>$r->mobile_number,'profile_image'=>null,'company_name'=>null,'company_logo'=>null])->values()->all() : [],
+        )
+
+        : collect();
+
+    $jobMaster = $filteredJobs
+
+        ->unique('id')
+
+        ->sortBy('job_title', SORT_NATURAL | SORT_FLAG_CASE)
+
+        ->map(fn ($job) => [
+            'id' => $job->id,
+            'name' => $job->job_title,
+            'slug' => $job->slug,
+        ])
+
+        ->values()
+
+        ->all();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Unique Pipeline Master
+    |--------------------------------------------------------------------------
+    */
+
+    $pipelines = $masterMappings
+
+        ->pluck('pipeline')
+
+        ->filter()
+
+        ->unique('id')
+
+        ->sortBy('name')
+
+        ->map(fn ($pipeline) => [
+            'id' => $pipeline->id,
+            'name' => $pipeline->name,
+            'status' => $pipeline->status,
+        ])
+
+        ->values()
+
+        ->all();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Recruiter Master - Only Super Admin
+    |--------------------------------------------------------------------------
+    */
+
+    $owners = collect();
+
+    if ($isSuperAdmin) {
+
+        $owners = \App\Models\User::query()
+
+            ->where(
+                'organization_id',
+                $request->user()->organization_id
+            )
+
+            ->orderBy('first_name')
+
+            ->get([
+                'id',
+                'first_name',
+                'last_name',
+                'email',
+                'mobile_number',
             ]);
-        } elseif (! $isSuperAdmin) {
-            $masterData['recruiters'] = [];
-        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Status Master
+    |--------------------------------------------------------------------------
+    */
+
+    $applicationStatuses = Status::query()
+
+        ->where(
+            'type',
+            'job_application_status'
+        )
+
+        ->whereIn('id', [
+
+    CandidateApplicationService::UNDER_REVIEW,
+
+    CandidateApplicationService::APPLIED,
+
+    CandidateApplicationService::IN_PROGRESS,
+
+    CandidateApplicationService::INTERVIEW,
+
+    CandidateApplicationService::OFFERED,
+
+    CandidateApplicationService::HIRED,
+
+    CandidateApplicationService::REJECTED,
+])
+
+        ->get([
+            'id',
+            'name',
+            'short_code',
+        ])
+
+        ->map(fn ($status) => [
+            'id' => $status->id,
+            'name' => $status->name,
+            'short_code' => $status->short_code,
+        ])
+
+        ->values()
+
+        ->toArray();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Show Only Tabs Having Applications
+    |--------------------------------------------------------------------------
+    */
+
+    $summary = data_get(
+        $responseData,
+        'data.summary',
+        []
+    );
+
+    $tabs = collect([
+
+        [
+            'id' => 'all',
+            'name' => 'All',
+        ],
+
+        [
+            'id' => 'in_progress',
+            'name' => 'In Progress',
+        ],
+
+        [
+            'id' => 'under_review',
+            'name' => 'Under Review',
+        ],
+
+        [
+            'id' => 'interview',
+            'name' => 'Interview',
+        ],
+
+        [
+            'id' => 'offered',
+            'name' => 'Offered',
+        ],
+
+        [
+            'id' => 'rejected',
+            'name' => 'Rejected',
+        ],
+
+    ])
+
+    ->filter(fn ($tab) =>
+
+        $tab['id'] === 'all' ||
+
+        (int) ($summary[$tab['id']] ?? 0) > 0
+    )
+
+    ->values()
+
+    ->all();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Existing Master Response Structure
+    |--------------------------------------------------------------------------
+    */
+
+    $masterData = array_merge($masterData, [
+
+        'sort_by' => [
+            ['id' => 'new_to_old', 'name' => 'New to Old'],
+            ['id' => 'old_to_new', 'name' => 'Old to New'],
+            ['id' => 'a_to_z', 'name' => 'A to Z'],
+            ['id' => 'z_to_a', 'name' => 'Z to A'],
+        ],
+
+        'companies' => $companies,
+
+        'jobs' => $jobMaster,
+
+        'status' => $applicationStatuses,
+
+        'statuses' => $applicationStatuses,
+
+        'locations' => $locations,
+
+        'pipelines' => $pipelines,
+
+        'stages' => [],
+
+        'tabs' => $tabs,
+
+        'recruiters' => $isSuperAdmin
+
+            ? $owners->map(fn ($r) => [
+
+                'id' => $r->id,
+
+                'name' => trim(
+                    $r->first_name . ' ' . $r->last_name
+                ),
+
+                'email' => $r->email,
+
+                'country_code' => null,
+
+                'mobile_number' => $r->mobile_number,
+
+                'profile_image' => null,
+
+                'company_name' => null,
+
+                'company_logo' => null,
+
+            ])->values()->all()
+
+            : [],
+    ]);
+
+} else {
+
+    $masterData['recruiters'] = $workassistRecruiters;
+}
 
         // Response-only cleanup for the Applications listing. Keep filter master data,
         // counts, pagination, identifiers, and every existing boolean flag intact.
@@ -659,7 +1589,7 @@ public function index(Request $request)
                 'candidate_id', 'job_seeker_id', 'external_candidate_id',
                 'candidate_source', 'job_source', 'external_job_id',
                 'workassist_job_id', 'ats_job_id', 'job_id',
-                'candidate', 'job', 'stage', 'status', 'recruiter',
+               'candidate', 'job', 'stage', 'status', 'candidate_status', 'recruiter',
                 'application_status_id', 'applied_on', 'applied_at',
                 'created_at', 'read_at_by_recruiter', 'source',
                 'pipeline_id', 'pipeline_stage_id', 'candidate_pipeline_mapping_id',
@@ -700,6 +1630,7 @@ public function index(Request $request)
                 ],
                 'stage' => ['id', 'name', 'short_code'],
                 'status' => ['id', 'name', 'short_code'],
+                'candidate_status' => ['id', 'name', 'short_code'],
                 'recruiter' => [
                     'id', 'name', 'email', 'country_code', 'mobile_number',
                     'profile_image', 'company_name', 'company_logo',
@@ -779,6 +1710,215 @@ public function index(Request $request)
             'data' => null,
         ], 500);
     }
+}
+private function atsApplicationScope(
+    array $sources,
+    Request $request,
+    array $visibleUserIds,
+    bool $isSuperAdmin
+) {
+    return AtsJobApplication::query()
+
+        ->whereIn('job_source', $sources)
+
+        ->where(function ($q) {
+
+            $published = $this->atsWorkassistJobMappingQuery()
+                ->where('sync_status', 'published')
+                ->whereNotNull('external_job_id')
+                ->whereNotNull('ats_job_id')
+                ->select('ats_job_id');
+
+            $q->where(fn ($sub) =>
+                $sub->where('job_source', 'ats_jobs_only')
+                    ->whereNotIn('job_id', clone $published)
+            )->orWhere(fn ($sub) =>
+                $sub->where('job_source', 'ats_posted_workassist_job')
+                    ->whereIn('job_id', clone $published)
+            );
+        })
+
+        ->whereHas('job')
+
+      ->where(
+    'organization_id',
+    $request->user()->organization_id
+)
+
+->whereHas('cvApproval', function ($cv) use ($request) {
+
+    $cv->where(
+        'organization_id',
+        $request->user()->organization_id
+    )
+
+    ->whereIn('status', [
+    'Pending',
+    'Approved',
+    'Rejected',
+]);
+})
+
+->when(
+    ! $isSuperAdmin ||
+    (
+        $request->filled('recruiter_id') &&
+        strtolower(trim((string) $request->recruiter_id)) !== 'all'
+    ),
+
+    function ($q) use (
+        $request,
+        $visibleUserIds,
+        $isSuperAdmin
+    ) {
+
+        $selectedUserIds = $visibleUserIds;
+
+        if ($isSuperAdmin) {
+
+            $recruiterId = trim(
+                (string) $request->recruiter_id
+            );
+
+            if (! ctype_digit($recruiterId)) {
+
+                $q->whereRaw('1 = 0');
+
+                return;
+            }
+
+            $selectedUserIds = \App\Models\User::query()
+
+                ->where(
+                    'organization_id',
+                    $request->user()->organization_id
+                )
+
+                ->where('id', (int) $recruiterId)
+
+                ->pluck('id')
+
+                ->map(fn ($id) => (int) $id)
+
+                ->toArray();
+        }
+
+        $q->where(function ($visible) use ($selectedUserIds) {
+
+            // User ki khud ki jobs.
+            $visible->whereHas(
+                'job',
+                function ($job) use ($selectedUserIds) {
+
+                    $job->whereIn(
+                        'recruiter_id',
+                        $selectedUserIds
+                    );
+                }
+            )
+
+            // Dusre users ki jobs mein sourced CV.
+            ->orWhereIn(
+                'sourced_by',
+                $selectedUserIds
+            );
+        });
+    }
+)
+
+        ->where(function ($q) {
+
+            $q->where(fn ($sub) =>
+                $sub->whereIn('candidate_source', [
+                    'ats_registered',
+                    'ats_candidate',
+                ])->whereNotNull('candidate_id')
+            )
+
+            ->orWhere(fn ($sub) =>
+                $sub->whereIn('candidate_source', [
+                    'workassist_registered',
+                    'workassist_candidate',
+                ])->whereNotNull('external_candidate_id')
+            );
+        })
+
+        ->when(
+            $request->candidate_source === 'ats_candidate',
+            fn ($q) => $q->whereIn('candidate_source', [
+                'ats_registered',
+                'ats_candidate',
+            ])
+        )
+
+        ->when(
+            $request->candidate_source === 'workassist_candidate',
+            fn ($q) => $q->whereIn('candidate_source', [
+                'workassist_registered',
+                'workassist_candidate',
+            ])
+        )
+
+        ->when(
+            $request->filled('job_search'),
+            function ($q) use ($request) {
+
+                $search = $request->job_search;
+
+                $q->whereHas('job', function ($job) use ($search) {
+
+                    $job->where(function ($sub) use ($search) {
+
+                        $sub->where(
+                            'job_title',
+                            'like',
+                            "%{$search}%"
+                        )->orWhere(
+                            'slug',
+                            'like',
+                            "%{$search}%"
+                        );
+                    });
+                });
+            }
+        );
+}
+private function buildAtsApplicationSummary(
+    iterable $rows
+): array {
+
+    $summary = [
+        'in_progress' => 0,
+        'under_review' => 0,
+        'interview' => 0,
+        'offered' => 0,
+        'rejected' => 0,
+        'total_applications' => 0,
+    ];
+
+    $tabStatusMap =
+        CandidateApplicationService::TAB_STATUS_MAP;
+
+    foreach ($rows as $row) {
+
+        $statusId = (int) $row['application_status_id'];
+
+        $total = (int) $row['total'];
+
+        $summary['total_applications'] += $total;
+
+        foreach ($tabStatusMap as $tab => $statusIds) {
+
+            if (
+                array_key_exists($tab, $summary) &&
+                in_array($statusId, $statusIds, true)
+            ) {
+                $summary[$tab] += $total;
+            }
+        }
+    }
+
+    return $summary;
 }
 
 private function applicationJobSourceMaster(string $source): array
@@ -938,10 +2078,9 @@ private function getApplicationPipelineMappings($applications, $mappingsByExtern
         return collect();
     }
 
-    return JobPipelineMapping::with([
-            'pipeline:id,name,description,is_default,status',
-            'pipeline.stages:id,pipeline_id,name,slug,status',
-        ])
+  return JobPipelineMapping::with([
+    'pipeline:id,name,status',
+])
         ->where('status', 'active')
         ->where(function ($q) use ($jobKeys) {
             foreach ($jobKeys as $jobKey) {
@@ -999,10 +2138,9 @@ private function getApplicationCandidatePipelineMappings(
         ->values()
         ->toArray();
 
-    return CandidatePipelineMapping::with([
-            'pipeline:id,name,description,is_default,status',
-            'pipelineStage:id,pipeline_id,name,slug,status',
-        ])
+  return CandidatePipelineMapping::with([
+    'pipelineStage:id,pipeline_id,name,slug,status',
+])
         ->where('candidate_source', 'workassist_registered')
         ->whereIn('external_candidate_id', $externalCandidateIds)
         ->where('status', 'active')

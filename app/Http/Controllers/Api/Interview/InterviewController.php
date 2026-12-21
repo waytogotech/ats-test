@@ -10,6 +10,7 @@ use App\Models\Interview\AtsInterview;
 use App\Models\Interview\AtsInterviewFeedback;
 use App\Models\Interview\AtsInterviewInterviewer;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
+use App\Services\CandidateApplicationService;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\JobPipelineMapping;
 use App\Models\Pipeline\PipelineStage;
@@ -111,11 +112,11 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -780,7 +781,7 @@ class InterviewController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $mapping->update([
+                    $mapping->update([
                 'pipeline_stage_id' => $stage->id,
 
                 'stage' => $stage->slug
@@ -788,6 +789,10 @@ class InterviewController extends Controller
             ]);
 
             $mapping->refresh();
+
+            // Synchronize application with interview stage.
+            app(CandidateApplicationService::class)->sync($mapping);
+
             $this->syncInterviewRecruitmentStatus($interview, $request);
 
             CandidateActivityLogger::log(
@@ -1048,13 +1053,13 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get(
                             'api_messages.invalid'
                         ),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -2023,11 +2028,11 @@ class InterviewController extends Controller
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -3114,13 +3119,16 @@ class InterviewController extends Controller
             $deletedInterviewTitle = $interview->interview_title;
             $deletedInterviewStageId = $interview->pipeline_stage_id;
 
-            if ($previousStage) {
+                     if ($previousStage) {
                 $mapping->update([
                     'pipeline_stage_id' => $previousStage->id,
                     'stage' => $previousStage->slug ?: $previousStage->name,
                 ]);
 
                 $mapping->refresh();
+
+                // Synchronize application with restored pipeline stage.
+                app(CandidateApplicationService::class)->sync($mapping);
             }
 
             CandidateActivityLogger::log(
@@ -3285,26 +3293,16 @@ class InterviewController extends Controller
         try {
             $validator = Validator::make($request->all(), [
                 'status' => 'required|in:scheduled,in_progress,completed,cancelled,no_show',
-                'result' => 'nullable|in:pending,selected,rejected,on_hold,next_round',
+                'result' => 'nullable|in:selected,rejected,on_hold,next_round',
                 'decision_note' => 'nullable|string|max:2000',
             ]);
-
-            if (! $validator->fails() && $request->status !== 'completed'
-                && $request->filled('result') && $request->result !== 'pending') {
-                DB::rollBack();
-
-                return response()->json(
-                    data_res(201, 'Interview result can only be updated when interview status is completed.', null),
-                    201
-                );
-            }
 
             if ($validator->fails()) {
                 DB::rollBack();
 
                 return response()->json(
-                    data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-                    201
+                    data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+                    422
                 );
             }
 
@@ -3358,7 +3356,7 @@ class InterviewController extends Controller
                 );
             }
 
-            if ($request->status === 'completed' && (! $request->filled('result') || $request->result === 'pending')) {
+            if ($request->status === 'completed' && ! $request->filled('result')) {
                 DB::rollBack();
 
                 return response()->json(
@@ -3709,11 +3707,11 @@ class InterviewController extends Controller
 
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -4113,8 +4111,8 @@ class InterviewController extends Controller
                 DB::rollBack();
 
                 return response()->json(
-                    data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-                    201
+                    data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+                    422
                 );
             }
 

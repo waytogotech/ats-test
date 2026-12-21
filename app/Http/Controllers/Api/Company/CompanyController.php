@@ -130,16 +130,16 @@ public function changeStatus(
         ]
     );
 
-    if ($validator->fails()) {
-        return response()->json(
-            data_res(
-                422,
-                'Invalid data provided.',
-                $validator->errors()
-            ),
-            422
-        );
-    }
+ if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
     DB::beginTransaction();
 
@@ -167,24 +167,24 @@ public function changeStatus(
 
         $auditOldStatus = $company->status;
 
-        if ($company->status === $request->status) {
-            DB::rollBack();
+      if ($company->status === $request->status) {
+    DB::rollBack();
 
-            return response()->json(
-                data_res(
-                    422,
-                    'Company is already ' .
-                    str_replace(
-                        '_',
-                        ' ',
-                        $request->status
-                    ) .
-                    '.',
-                    null
-                ),
-                422
-            );
-        }
+    return response()->json(
+        data_res(
+            422,
+            'Company is already ' .
+            str_replace(
+                '_',
+                ' ',
+                $request->status
+            ) .
+            '.',
+            null
+        ),
+        422
+    );
+}
 
         $company->status =
             $request->status;
@@ -378,16 +378,16 @@ public function changeStatus(
                 ]
             );
 
-            if ($validator->fails()) {
-                return response()->json(
-                    data_res(
-                        422,
-                        'Invalid data provided.',
-                        $validator->errors()
-                    ),
-                    422
-                );
-            }
+          if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
             $query = AtsCompany::query()
         ->with([
@@ -968,16 +968,16 @@ public function changeStatus(
                 ]
             );
 
-        if ($validator->fails()) {
-            return response()->json(
-                data_res(
-                    422,
-                    'Invalid data provided.',
-                    $validator->errors()
-                ),
-                422
-            );
-        }
+      if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            'Invalid data provided.',
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         DB::beginTransaction();
 

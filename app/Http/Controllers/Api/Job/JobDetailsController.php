@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\Job;
 use App\Http\Controllers\Controller;
 use App\Models\AtsCommon\AtsJobMapping;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
-use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Job\JobPrimaryResponsibilityDetail;
 use App\Models\Job\JobRoleSpecific;
@@ -1105,10 +1104,7 @@ public function job_list(Request $request)
             }
             $responseData = $response->json();
             $masterData = data_get($responseData, 'data.master_data', []);
-            $masterRecruiterIds = collect($masterData['recruiters'] ?? [])->pluck('id')->map(fn ($id) => (int) $id)->all();
-            $masterUserIds = $recruiterMappings->filter(fn ($m) => in_array((int) $m->external_recruiter_id, $masterRecruiterIds, true))->pluck('ats_user_id')->unique()->all();
-            $masterData['departments'] = User::with('departments:id,name')->whereIn('id', $masterUserIds)->get()
-                ->flatMap(fn ($u) => $u->departments)->unique('id')->map(fn ($d) => ['id' => $d->id, 'name' => $d->name])->values()->all();
+         
             unset($masterData['job_source'], $masterData['companies'], $masterData['other_recruiters_visibility_all']);
             if (! $isSuperAdmin) {
                 unset($masterData['recruiters']);
@@ -1516,12 +1512,15 @@ $mappedJobs = collect($mappedJobs)
         } elseif ($jobSource === 'ats_posted_workassist_job') {
             $masterJobsQuery->whereIn('id', clone $masterPublishedIds);
         }
-        $masterJobs = $masterJobsQuery->with([
-            'status:id,name', 'industry:id,name',
-            'jobLocation:id,state_id,city_name', 'jobLocation.state:id,state_name',
-            'primaryResponsibilityDetail.jobType:id,name',
-            'companyDetail.company:id,company_name',
-        ])->get();
+       $masterJobs = $masterJobsQuery->with([
+    'status:id,name',
+    'industry:id,name',
+    'jobLocation:id,state_id,city_name',
+    'jobLocation.state:id,state_name',
+    'primaryResponsibilityDetail.jobType:id,name',
+    'companyDetail:id,job_basic_detail_id,company_id',
+    'companyDetail.company:id,company_name',
+])->get();
         $masterOptions = function ($items) {
             return collect($items)->filter(fn ($item) => data_get($item, 'id') !== null && filled(data_get($item, 'name')))
                 ->map(fn ($item) => ['id' => data_get($item, 'id'), 'name' => data_get($item, 'name')])
@@ -1545,8 +1544,9 @@ $mappedJobs = collect($mappedJobs)
                 ->filter(fn ($location) => stripos($location['name'], $locationSearch) !== false)->values()->all();
         }
 
-        $atsUsers = User::with(['departments:id,name', 'workassistRecruiterMapping'])
-            ->whereIn('id', $isSuperAdmin ? $visibleUserIds : JobBasicDetail::query()
+      $atsUsers = User::with([
+    'departments:id,name'
+])->whereIn('id', $isSuperAdmin ? $visibleUserIds : JobBasicDetail::query()
                 ->whereIn('id', $allowedAtsJobIds)
                 ->pluck('recruiter_id')->push($user->id)->unique()->all())
             ->get();
@@ -1806,7 +1806,7 @@ $mappedJobs = collect($mappedJobs)
         })->values()->all();
 
         $atsJobs = [];
-        $atsOnlyFilteredTotal = 0;
+      
 
         $atsApprovedByUserIds = JobBasicDetail::query()
             ->whereNotNull('status_changed_by_id')
@@ -2011,15 +2011,7 @@ $mappedJobs = collect($mappedJobs)
                 $atsJobsQuery->where('job_post_date', '<=', $request->to_date . ' 23:59:59');
             }
 
-            if (in_array($jobSource, ['all', 'ats_jobs_only'], true)) {
-                $atsOnlyFilteredCountQuery = clone $atsJobsQuery;
-
-                if ($jobSource === 'all' && ! empty($mappedAtsJobIds)) {
-                    $atsOnlyFilteredCountQuery->whereNotIn('id', $mappedAtsJobIds);
-                }
-
-                $atsOnlyFilteredTotal = (int) $atsOnlyFilteredCountQuery->count();
-            }
+           
 
             switch ($sortBy) {
                 case 'old_to_new':
@@ -2267,19 +2259,39 @@ $mappedJobs = collect($mappedJobs)
             ->toArray();
 
         $localAtsJobsForCompanyModule = empty($localAtsJobIdsForCompanyModule)
-            ? collect()
-            : JobBasicDetail::with([
-                'companyDetail:id,job_basic_detail_id,company_id,primary_hr_contact_id,external_hr_contact_id,visibility_type',
-                'companyDetail.company:id,company_code,company_name,legal_name,industry,status',
-                'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
-                'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
-                'visibilityUsers:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
-                'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval',
-                'internalRecruiterResponsibilities.user:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
-            ])
-                ->whereIn('id', $localAtsJobIdsForCompanyModule)
-                ->get()
-                ->keyBy('id');
+    ? collect()
+    : JobBasicDetail::query()
+        ->whereIn('id', $localAtsJobIdsForCompanyModule)
+        ->get()
+        ->keyBy('id');
+
+$companyModuleMissingIds = collect($mappedJobs)
+    ->reject(fn ($job) => array_key_exists('company_module', $job))
+    ->pluck('ats_job_id')
+    ->filter()
+    ->map(fn ($id) => (int) $id)
+    ->unique()
+    ->values()
+    ->all();
+
+$jobsNeedingCompanyModule = $localAtsJobsForCompanyModule
+    ->filter(fn ($job) => in_array(
+        (int) $job->id,
+        $companyModuleMissingIds,
+        true
+    ));
+
+if ($jobsNeedingCompanyModule->isNotEmpty()) {
+    $jobsNeedingCompanyModule->load([
+        'companyDetail:id,job_basic_detail_id,company_id,primary_hr_contact_id,external_hr_contact_id,visibility_type',
+        'companyDetail.company:id,company_code,company_name,legal_name,industry,status',
+        'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
+        'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
+        'visibilityUsers:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
+        'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval',
+        'internalRecruiterResponsibilities.user:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
+    ]);
+}
 
       $mappedJobs = collect($mappedJobs)->map(function ($job) use (
     $localAtsJobsForCompanyModule,
@@ -2310,7 +2322,6 @@ $mappedJobs = collect($mappedJobs)
 
     return $job;
 })->values()->toArray();
-          
 
         if ($selectedDepartmentIds->isNotEmpty()) {
             $mappedJobs = collect($mappedJobs)->filter(function ($job) use ($selectedDepartmentIds) {
@@ -2400,10 +2411,9 @@ $mappedJobs = collect($mappedJobs)
             ];
         });
 
-        $pipelineMappings = JobPipelineMapping::with([
-                'pipeline:id,name,description,is_default,status',
-                'pipeline.stages:id,pipeline_id,name,slug,status'
-            ])
+       $pipelineMappings = JobPipelineMapping::with([
+    'pipeline:id,name,status'
+])
             ->where('status', 'active')
             ->where(function ($q) use ($allJobKeys) {
                 $q->whereRaw('1 = 0');
@@ -2423,30 +2433,9 @@ $mappedJobs = collect($mappedJobs)
             })
             ->get();
 
-        $candidateCounts = CandidatePipelineMapping::select(
-                'job_source',
-                'job_id',
-                'external_job_id',
-                DB::raw('COUNT(*) as total_candidates')
-            )
-            ->where('status', 'active')
-            ->where(function ($q) use ($allJobKeys) {
-                $q->whereRaw('1 = 0');
-                foreach ($allJobKeys as $jobKey) {
-                    $q->orWhere(function ($sub) use ($jobKey) {
-                        $sub->where('job_source', $jobKey['job_source']);
-                        if ($jobKey['job_source'] === 'workassist_job') {
-                            $sub->where('external_job_id', $jobKey['external_job_id']);
-                        } else {
-                            $sub->where('job_id', $jobKey['job_id']);
-                        }
-                    });
-                }
-            })
-            ->groupBy('job_source', 'job_id', 'external_job_id')
-            ->get();
+      
 
-        $mappedJobs = collect($mappedJobs)->map(function ($job) use ($pipelineMappings, $candidateCounts) {
+    $mappedJobs = collect($mappedJobs)->map(function ($job) use ($pipelineMappings) {
             $jobSource = $job['job_source'] ?? null;
 
             $jobId = $jobSource === 'workassist_job'
@@ -2466,29 +2455,14 @@ $mappedJobs = collect($mappedJobs)
                 return $mapping->job_source === $jobSource
                     && (int) $mapping->job_id === (int) $jobId;
             });
-
-            $candidateCount = $candidateCounts->first(function ($row) use ($jobSource, $jobId, $externalJobId) {
-                if ($jobSource === 'workassist_job') {
-                    return $row->job_source === 'workassist_job'
-                        && (int) $row->external_job_id === (int) $externalJobId;
-                }
-
-                return $row->job_source === $jobSource
-                    && (int) $row->job_id === (int) $jobId;
-            });
-
             $job['is_pipeline_aligned'] = $pipelineMapping ? true : false;
 
-            $job['pipeline_details'] = $pipelineMapping ? [
-                'mapping_id' => $pipelineMapping->id,
-                'pipeline_id' => $pipelineMapping->pipeline_id,
-                'pipeline_name' => $pipelineMapping->pipeline?->name,
-                'pipeline_status' => $pipelineMapping->pipeline?->status,
-                'stages_count' => $pipelineMapping->pipeline
-                    ? $pipelineMapping->pipeline->stages->where('status', 'active')->count()
-                    : 0,
-                'candidates_count' => (int) ($candidateCount->total_candidates ?? 0),
-            ] : null;
+         $job['pipeline_details'] = $pipelineMapping ? [
+    'mapping_id' => $pipelineMapping->id,
+    'pipeline_id' => $pipelineMapping->pipeline_id,
+    'pipeline_name' => $pipelineMapping->pipeline?->name,
+    'pipeline_status' => $pipelineMapping->pipeline?->status,
+] : null;
 
             return $job;
         })->values()->toArray();
@@ -4120,84 +4094,89 @@ private function resolveJobCompanyPipelineId(
 ): ?int {
 
     $pipelineError = null;
-    $companyId = (int) ($companyId ?? 0);
 
     /*
     |--------------------------------------------------------------------------
-    | Priority 1: Validate Requested Pipeline
+    | Default Waytogo Pipeline
     |--------------------------------------------------------------------------
     */
 
-    if (
-        $requestedPipelineId !== null
-        && $requestedPipelineId !== ''
-        && ! is_bool($requestedPipelineId)
-        && filter_var(
-            $requestedPipelineId,
-            FILTER_VALIDATE_INT,
-            ['options' => ['min_range' => 1]]
-        ) !== false
-    ) {
-        $selectedPipeline = Pipeline::query()
-            ->where('id', (int) $requestedPipelineId)
+    if ($requestedPipelineId === null || $requestedPipelineId === '') {
+
+        $defaultPipeline = Pipeline::query()
+            ->where('id', 19)
             ->where('organization_id', $organizationId)
-            ->where('company_id', $companyId)
+            ->where('company_id', 0)
             ->where('status', 'active')
             ->first();
 
-        if ($selectedPipeline) {
-            return (int) $selectedPipeline->id;
+        if (! $defaultPipeline) {
+            $pipelineError =
+                'Default Waytogo pipeline is not available or inactive.';
+
+            return null;
         }
-    }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Priority 2: Selected Company Default Pipeline
-    |--------------------------------------------------------------------------
-    */
-
-    if ($companyId > 0) {
-
-        $companyDefaultPipeline = Pipeline::query()
-            ->where('organization_id', $organizationId)
-            ->where('company_id', $companyId)
-            ->where('is_default', true)
-            ->where('status', 'active')
-            ->orderBy('id')
-            ->first();
-
-        if ($companyDefaultPipeline) {
-            return (int) $companyDefaultPipeline->id;
-        }
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Priority 3: Default Waytogo Pipeline
-    |--------------------------------------------------------------------------
-    */
-
-    $defaultPipeline = Pipeline::query()
-        ->where('id', 19)
-        ->where('organization_id', $organizationId)
-        ->where('company_id', 0)
-        ->where('status', 'active')
-        ->first();
-
-    if ($defaultPipeline) {
         return (int) $defaultPipeline->id;
     }
 
     /*
     |--------------------------------------------------------------------------
-    | No Valid Pipeline Available
+    | Validate Requested Pipeline ID
     |--------------------------------------------------------------------------
     */
 
-    $pipelineError =
-        'Default Waytogo pipeline is not available or inactive.';
+    if (
+        filter_var(
+            $requestedPipelineId,
+            FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 1]]
+        ) === false
+        || is_bool($requestedPipelineId)
+    ) {
+        $pipelineError = 'Selected pipeline ID is invalid.';
 
-    return null;
+        return null;
+    }
+
+    $pipeline = Pipeline::query()
+        ->where('id', (int) $requestedPipelineId)
+        ->where('organization_id', $organizationId)
+        ->first();
+
+    if (! $pipeline) {
+        $pipelineError =
+            'Selected pipeline does not exist or is not available for your organization.';
+
+        return null;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate Pipeline Company
+    |--------------------------------------------------------------------------
+    */
+
+    if ((int) $pipeline->company_id !== (int) $companyId) {
+        $pipelineError =
+            'Selected pipeline does not belong to the selected company.';
+
+        return null;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate Active Pipeline
+    |--------------------------------------------------------------------------
+    */
+
+    if ($pipeline->status !== 'active') {
+        $pipelineError = 'Selected pipeline is not active.';
+
+        return null;
+    }
+
+    return (int) $pipeline->id;
 }
 
 public function job_create(Request $request)
@@ -8222,39 +8201,6 @@ public function job_detail(Request $request, $id)
         */
 
         $companyDetail = $job->companyDetail;
-
-        // Return the saved job pipeline for edit-form preselection.
-        // If the mapping is missing or invalid, reuse the company default resolver.
-        $organizationId = (int) ($request->user()->organization_id ?? 1);
-
-        $jobSource = $job->workassistMapping
-            ? 'ats_posted_workassist_job'
-            : 'ats_jobs_only';
-
-        $mappedPipelineId = JobPipelineMapping::query()
-            ->where('organization_id', $organizationId)
-            ->where('job_id', $job->id)
-            ->whereIn('job_source', [
-                'ats_jobs_only',
-                'ats_posted_workassist_job',
-            ])
-            ->where('status', 'active')
-            ->orderByRaw('CASE WHEN job_source = ? THEN 0 ELSE 1 END', [$jobSource])
-            ->orderByDesc('id')
-            ->value('pipeline_id');
-
-        $job->setAttribute(
-            'pipeline_id',
-            $this->resolveJobCompanyPipelineId(
-                $organizationId,
-                $companyDetail?->company_id !== null
-                    ? (int) $companyDetail->company_id
-                    : null,
-                $mappedPipelineId
-            )
-        );
-
-        $job->makeVisible('pipeline_id');
         $internalRecruiterPermissionFlags =
     $this->getInternalRecruiterPermissionFlags($job);
 

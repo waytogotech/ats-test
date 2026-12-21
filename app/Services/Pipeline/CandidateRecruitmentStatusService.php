@@ -10,6 +10,7 @@ use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
+use App\Services\CandidateApplicationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
@@ -406,13 +407,15 @@ class CandidateRecruitmentStatusService
             ]);
 
             $mapping->refresh();
-
             $mapping = self::syncFromStage(
                 $mapping,
                 $nextStage,
                 $actor,
                 $remarks
             );
+
+            // Synchronize application after automatic stage movement.
+            app(CandidateApplicationService::class)->sync($mapping);
 
             /*
             |--------------------------------------------------------------------------
@@ -977,7 +980,6 @@ class CandidateRecruitmentStatusService
                 ]);
 
                 $mapping->refresh();
-
                 // Complete recruitment process as rejected.
                 $mapping = self::syncFromStage(
                     $mapping,
@@ -985,6 +987,9 @@ class CandidateRecruitmentStatusService
                     $actor,
                     $interview->decision_note
                 );
+
+                // Synchronize application with rejected stage.
+                app(CandidateApplicationService::class)->sync($mapping);
 
                 $activityData = [
                     'candidate_pipeline_mapping_id' => (int) $mapping->id,
@@ -1219,13 +1224,15 @@ class CandidateRecruitmentStatusService
                     'stage' => $hiredStage->slug,
                     'status' => 'active',
                 ]);
-
                 $mapping = self::syncFromStage(
                     $mapping->refresh(),
                     $hiredStage,
                     $actor,
                     $remarks ?? $offer->decision_note
                 );
+
+                // Synchronize application with hired stage.
+                app(CandidateApplicationService::class)->sync($mapping);
 
                 $data = [
                     'offer_id' => (int) $offer->id,

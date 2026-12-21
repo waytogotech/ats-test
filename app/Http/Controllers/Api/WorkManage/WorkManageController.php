@@ -32,10 +32,21 @@ class WorkManageController extends Controller
         return response()->json(data_res($code, $message, $data), $code);
     }
 
-    private function invalid(array $errors)
-    {
-        return $this->reply(201, Config::get('api_messages.invalid', 'Invalid data provided.'), $errors);
-    }
+private function invalid(array $errors, bool $showActualMessage = true)
+{
+    $defaultMessage = Config::get(
+        'api_messages.invalid',
+        'Invalid data provided.'
+    );
+
+    return $this->reply(
+        422,
+        $showActualMessage
+            ? (collect($errors)->flatten()->first() ?? $defaultMessage)
+            : $defaultMessage,
+        $errors
+    );
+}
 
     private function validateInput(Request $request, array $rules): array
     {
@@ -46,21 +57,40 @@ class WorkManageController extends Controller
         return $validator->validated();
     }
 
-    private function run(callable $callback)
-    {
-        try {
-            return $callback();
-        } catch (ValidationException $e) {
-            return $this->invalid($e->errors());
-        } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
-            return $this->invalid(['candidate_id' => ['Candidate is already added to this job. Update the existing entry.']]);
-        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
-            return $this->reply($e->getStatusCode(), $e->getMessage() ?: 'Access denied.');
-        } catch (Throwable $e) {
-            Log::error('WorkManage API error', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            return $this->reply(500, 'Unable to process work management request.');
-        }
+   private function run(
+    callable $callback,
+    bool $showActualMessage = true
+) {
+    try {
+        return $callback();
+    } catch (ValidationException $e) {
+        return $this->invalid(
+            $e->errors(),
+            $showActualMessage
+        );
+    } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
+        return $this->invalid([
+            'candidate_id' => [
+                'Candidate is already added to this job. Update the existing entry.'
+            ]
+        ], $showActualMessage);
+    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+        return $this->reply(
+            $e->getStatusCode(),
+            $e->getMessage() ?: 'Access denied.'
+        );
+    } catch (Throwable $e) {
+        Log::error('WorkManage API error', [
+            'error' => $e->getMessage(),
+            'trace' => $e->getTraceAsString()
+        ]);
+
+        return $this->reply(
+            500,
+            'Unable to process work management request.'
+        );
     }
+}
 
     private function superAdmin(User $user): bool
     {
@@ -95,91 +125,230 @@ class WorkManageController extends Controller
         ];
     }
 
-    private function jobForOwner(User $owner, string $source, int $jobId): array
-    {
-        if ($source === 'workassist_job') {
-            throw ValidationException::withMessages(['job_source' => ['Workassist-only jobs require the existing Workassist API ownership and status verification integration.']]);
-        }
-        $job = JobBasicDetail::query()
-            ->with(['companyDetail.company', 'companyDetail.primaryHr', 'jobLocation', 'industry'])
-            /* ->where('organization_id', $owner->organization_id) // Future organization scope */
-            ->where(function ($query) use ($owner) {
-                $query->where('recruiter_id', $owner->id)
-                    ->orWhereHas('internalRecruiterResponsibilities', function ($responsibility) use ($owner) {
-                        $responsibility->where('user_id', $owner->id)
-                            ->where('sourcing', 1);
-                    });
-            })
-            ->find($jobId);
-        if (! $job) {
-            throw ValidationException::withMessages(['job_id' => ['Job not found for selected user.']]);
-        }
-        $mapping = AtsJobMapping::query()/* ->where('organization_id', $owner->organization_id) // Future organization scope */
-            ->whereIn(DB::raw('LOWER(TRIM(external_platform))'), ['workassist', 'workasssit'])
-            ->where('ats_job_id', $job->id)
-            ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
-        if ($source === 'ats_jobs_only' && $mapping) {
-            throw ValidationException::withMessages(['job_source' => ['This is an ATS-posted Workassist job.']]);
-        }
-        if ($source === 'ats_posted_workassist_job') {
-            if (! $mapping) {
-                throw ValidationException::withMessages(['job_source' => ['ATS-posted Workassist mapping not found.']]);
-            }
-            $externalJobId = (int) $mapping->external_job_id;
-            $externalRecruiterIds = AtsUserRecruiterMapping::query()
-                ->where('ats_user_id', $owner->id)
-                ->where('external_platform', 'workassist')
-                ->where('is_active', true)
-                ->pluck('external_recruiter_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
-            if (! $externalRecruiterIds) {
-                throw ValidationException::withMessages(['job_id' => ['Active Workassist recruiter mapping not found.']]);
-            }
-            $url = rtrim((string) env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/jobs';
-            if (! filter_var($url, FILTER_VALIDATE_URL)) {
-                throw new \RuntimeException('WORKASSIST_API_URL is not configured correctly.');
-            }
-            $page = 1;
-            do {
-                $response = Http::connectTimeout(3)->timeout(20)
-                    ->withHeaders(['authkey' => env('WORKASSIST_ATS_AUTH_KEY'), 'Accept' => 'application/json'])
-                    ->post($url, [
-                        'external_recruiter_ids' => $externalRecruiterIds,
-                        'shared_external_job_ids' => [$externalJobId],
-                        'external_job_ids' => [$externalJobId],
-                        'summary_login_external_recruiter_ids' => $externalRecruiterIds,
-                        'per_page' => 100,
-                        'page' => $page,
-                        'sort_by' => 'new_to_old',
-                        'status_id' => 26,
-                    ]);
-                if (! $response->successful()) {
-                    throw new \RuntimeException('Workassist job API failed with HTTP ' . $response->status());
-                }
-                $body = $response->json();
-                $items = data_get($body, 'data.jobs.data');
-                if (! is_array($items)) {
-                    throw new \RuntimeException('Unexpected Workassist jobs response format.');
-                }
-                foreach ($items as $remote) {
-                    $remoteId = (int) (data_get($remote, 'workassist_job_id') ?: data_get($remote, 'external_job_id') ?: data_get($remote, 'id'));
-                    $remoteStatus = data_get($remote, 'status_id', data_get($remote, 'status.id'));
-                    if ($remoteId === $externalJobId && $remoteStatus !== null && (int) $remoteStatus === 26) {
-                        return ['job' => $job, 'external_job_id' => $externalJobId];
-                    }
-                }
-                $lastPage = (int) data_get($body, 'data.jobs.last_page', 1);
-                $page++;
-                if ($page > 1000 && $page <= $lastPage) {
-                    throw new \RuntimeException('Workassist job pagination exceeded the safety limit.');
-                }
-            } while ($page <= $lastPage);
-            throw ValidationException::withMessages(['job_id' => ['Selected ATS-posted Workassist job is not active or is not accessible to this recruiter.']]);
-        }
-        if ((int) $job->status_id !== 26) {
-            throw ValidationException::withMessages(['job_id' => ['Only active jobs can be selected.']]);
-        }
-        return ['job' => $job, 'external_job_id' => null];
+    // private function jobForOwner(User $owner, string $source, int $jobId): array
+    // {
+    //     if ($source === 'workassist_job') {
+    //         throw ValidationException::withMessages(['job_source' => ['Workassist-only jobs require the existing Workassist API ownership and status verification integration.']]);
+    //     }
+    //     $job = JobBasicDetail::query()
+    //         ->with(['companyDetail.company', 'companyDetail.primaryHr', 'jobLocation', 'industry'])
+    //         /* ->where('organization_id', $owner->organization_id) // Future organization scope */
+    //         ->where(function ($query) use ($owner) {
+    //             $query->where('recruiter_id', $owner->id)
+    //                 ->orWhereHas('internalRecruiterResponsibilities', function ($responsibility) use ($owner) {
+    //                     $responsibility->where('user_id', $owner->id)
+    //                         ->where('sourcing', 1);
+    //                 });
+    //         })
+    //         ->find($jobId);
+    //     if (! $job) {
+    //         throw ValidationException::withMessages(['job_id' => ['Job not found for selected user.']]);
+    //     }
+    //     $mapping = AtsJobMapping::query()/* ->where('organization_id', $owner->organization_id) // Future organization scope */
+    //         ->whereIn(DB::raw('LOWER(TRIM(external_platform))'), ['workassist', 'workasssit'])
+    //         ->where('ats_job_id', $job->id)
+    //         ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
+    //     if ($source === 'ats_jobs_only' && $mapping) {
+    //         throw ValidationException::withMessages(['job_source' => ['This is an ATS-posted Workassist job.']]);
+    //     }
+    //     if ($source === 'ats_posted_workassist_job') {
+    //         if (! $mapping) {
+    //             throw ValidationException::withMessages(['job_source' => ['ATS-posted Workassist mapping not found.']]);
+    //         }
+    //         $externalJobId = (int) $mapping->external_job_id;
+    //         $externalRecruiterIds = AtsUserRecruiterMapping::query()
+    //             ->where('ats_user_id', $owner->id)
+    //             ->where('external_platform', 'workassist')
+    //             ->where('is_active', true)
+    //             ->pluck('external_recruiter_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
+    //         if (! $externalRecruiterIds) {
+    //             throw ValidationException::withMessages(['job_id' => ['Active Workassist recruiter mapping not found.']]);
+    //         }
+    //         $url = rtrim((string) env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/jobs';
+    //         if (! filter_var($url, FILTER_VALIDATE_URL)) {
+    //             throw new \RuntimeException('WORKASSIST_API_URL is not configured correctly.');
+    //         }
+    //         $page = 1;
+    //         do {
+    //             $response = Http::connectTimeout(3)->timeout(20)
+    //                 ->withHeaders(['authkey' => env('WORKASSIST_ATS_AUTH_KEY'), 'Accept' => 'application/json'])
+    //                 ->post($url, [
+    //                     'external_recruiter_ids' => $externalRecruiterIds,
+    //                     'shared_external_job_ids' => [$externalJobId],
+    //                     'external_job_ids' => [$externalJobId],
+    //                     'summary_login_external_recruiter_ids' => $externalRecruiterIds,
+    //                     'per_page' => 100,
+    //                     'page' => $page,
+    //                     'sort_by' => 'new_to_old',
+    //                     'status_id' => 26,
+    //                 ]);
+    //             if (! $response->successful()) {
+    //                 throw new \RuntimeException('Workassist job API failed with HTTP ' . $response->status());
+    //             }
+    //             $body = $response->json();
+    //             $items = data_get($body, 'data.jobs.data');
+    //             if (! is_array($items)) {
+    //                 throw new \RuntimeException('Unexpected Workassist jobs response format.');
+    //             }
+    //             foreach ($items as $remote) {
+    //                 $remoteId = (int) (data_get($remote, 'workassist_job_id') ?: data_get($remote, 'external_job_id') ?: data_get($remote, 'id'));
+    //                 $remoteStatus = data_get($remote, 'status_id', data_get($remote, 'status.id'));
+    //                 if ($remoteId === $externalJobId && $remoteStatus !== null && (int) $remoteStatus === 26) {
+    //                     return ['job' => $job, 'external_job_id' => $externalJobId];
+    //                 }
+    //             }
+    //             $lastPage = (int) data_get($body, 'data.jobs.last_page', 1);
+    //             $page++;
+    //             if ($page > 1000 && $page <= $lastPage) {
+    //                 throw new \RuntimeException('Workassist job pagination exceeded the safety limit.');
+    //             }
+    //         } while ($page <= $lastPage);
+    //         throw ValidationException::withMessages(['job_id' => ['Selected ATS-posted Workassist job is not active or is not accessible to this recruiter.']]);
+    //     }
+    //     if ((int) $job->status_id !== 26) {
+    //         throw ValidationException::withMessages(['job_id' => ['Only active jobs can be selected.']]);
+    //     }
+    //     return ['job' => $job, 'external_job_id' => null];
+    // }
+    private function jobForOwner(
+    User $owner,
+    string $source,
+    int $jobId
+): array {
+    if ($source === 'workassist_job') {
+        throw ValidationException::withMessages([
+            'job_source' => [
+                'Workassist-only jobs require the existing Workassist API ownership and status verification integration.'
+            ]
+        ]);
     }
+
+    $job = JobBasicDetail::query()
+        ->with([
+            'companyDetail.company',
+            'companyDetail.primaryHr',
+            'jobLocation',
+            'industry'
+        ])
+        /* ->where('organization_id', $owner->organization_id) // Future organization scope */
+        ->where(function ($query) use ($owner) {
+            $query->where('recruiter_id', $owner->id)
+                ->orWhereHas(
+                    'internalRecruiterResponsibilities',
+                    function ($responsibility) use ($owner) {
+                        $responsibility
+                            ->where('user_id', $owner->id)
+                            ->where('sourcing', 1);
+                    }
+                );
+        })
+        ->find($jobId);
+
+    if (! $job) {
+        throw ValidationException::withMessages([
+            'job_id' => ['Job not found for selected user.']
+        ]);
+    }
+
+    $mapping = AtsJobMapping::query()
+        /* ->where('organization_id', $owner->organization_id) // Future organization scope */
+        ->whereIn(
+            DB::raw('LOWER(TRIM(external_platform))'),
+            ['workassist', 'workasssit']
+        )
+        ->where('ats_job_id', $job->id)
+        ->where('sync_status', 'published')
+        ->whereNotNull('external_job_id')
+        ->first();
+
+    if ($source === 'ats_jobs_only' && $mapping) {
+        throw ValidationException::withMessages([
+            'job_source' => [
+                'This is an ATS-posted Workassist job.'
+            ]
+        ]);
+    }
+
+    if ($source === 'ats_posted_workassist_job') {
+
+        if (! $mapping) {
+            throw ValidationException::withMessages([
+                'job_source' => [
+                    'ATS-posted Workassist mapping not found.'
+                ]
+            ]);
+        }
+
+        $externalJobId = (int) $mapping->external_job_id;
+
+        if ((int) $job->status_id !== 26) {
+            throw ValidationException::withMessages([
+                'job_id' => [
+                    'Only active jobs can be selected.'
+                ]
+            ]);
+        }
+
+        $url = rtrim((string) env('WORKASSIST_API_URL'), '/')
+            . '/api/v1/ats/job-status-details';
+
+        if (! filter_var($url, FILTER_VALIDATE_URL)) {
+            throw new \RuntimeException(
+                'WORKASSIST_API_URL is not configured correctly.'
+            );
+        }
+
+        $response = Http::connectTimeout(3)
+            ->timeout(20)
+            ->withHeaders([
+                'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
+                'Accept' => 'application/json'
+            ])
+            ->post($url, [
+                'external_job_ids' => [$externalJobId]
+            ]);
+
+        $items = data_get($response->json(), 'data.jobs');
+
+        if (! $response->successful() || ! is_array($items)) {
+            throw new \RuntimeException(
+                'Workassist job status verification failed.'
+            );
+        }
+
+        foreach ($items as $remote) {
+            if (
+                (int) data_get($remote, 'external_job_id') === $externalJobId
+                && (int) data_get($remote, 'status_id') === 26
+                && (int) data_get($remote, 'is_ats_posted') === 1
+            ) {
+                return [
+                    'job' => $job,
+                    'external_job_id' => $externalJobId
+                ];
+            }
+        }
+
+        throw ValidationException::withMessages([
+            'job_id' => [
+                'Selected ATS-posted Workassist job is not active.'
+            ]
+        ]);
+    }
+
+    if ((int) $job->status_id !== 26) {
+        throw ValidationException::withMessages([
+            'job_id' => [
+                'Only active jobs can be selected.'
+            ]
+        ]);
+    }
+
+    return [
+        'job' => $job,
+        'external_job_id' => null
+    ];
+}
 
     private function workassistCandidateById(int $externalCandidateId): array
     {
@@ -404,6 +573,27 @@ private function resolveInterestedApproval(
                 'Unable to identify approval requester.'
             ]
         ]);
+    }
+        /*
+    |--------------------------------------------------------------------------
+    | ATS Candidate DOB Validation Before CV Approval
+    |--------------------------------------------------------------------------
+    */
+
+    if ($source === 'ats_candidate') {
+
+      $candidateDob = Candidate::query()
+    ->where('id', $candidateId)
+    ->where('organization_id', $task->organization_id)
+    ->value('date_of_birth');
+
+        if (blank($candidateDob)) {
+            throw ValidationException::withMessages([
+                'date_of_birth' => [
+                    'DOB details is incomplete for this candidate.'
+                ]
+            ]);
+        }
     }
 
     // Delegate all authorization, auditing and notifications
@@ -1532,7 +1722,7 @@ if ($request->filled('work_manage_task_id')) {
                 return $createdEntry;
             });
             return $this->reply(200, 'Task saved successfully.', $this->candidateResponseWithAudit($entry, $data));
-        });
+      }, false);
     }
 
     public function addCandidate(Request $request, int $id)
@@ -1558,7 +1748,7 @@ $this->jobForOwner(
                 return $createdEntry;
             });
             return $this->reply(200, 'Candidate added successfully.', $this->candidateResponseWithAudit($entry, $data));
-        });
+      }, false);
     }
 
     public function showCandidate(Request $request, int $id, int $entryId)
@@ -2094,17 +2284,14 @@ public function masterData(Request $request)
             if (isset($data['job_source'])) {
                 $jobOptions = $jobOptions->where('job_source', $data['job_source'])->values();
             }
-
 // START: ACTIVE JOB MASTER FILTER
 
-// ATS status must be active for both job sources.
 $jobOptions = $jobOptions->filter(function ($job) use ($localById) {
     $localJob = $localById->get((int) $job['id']);
 
     return $localJob && (int) $localJob->status_id === 26;
 });
 
-// Verify Workassist status for ATS-posted Workassist jobs.
 $externalJobIds = $jobOptions
     ->where('job_source', 'ats_posted_workassist_job')
     ->pluck('external_job_id')
@@ -2117,85 +2304,98 @@ $externalJobIds = $jobOptions
 $activeExternalJobIds = [];
 
 if (! empty($externalJobIds)) {
+    try {
+        $url = rtrim((string) env('WORKASSIST_API_URL'), '/')
+            . '/api/v1/ats/job-status-details';
 
-    $externalRecruiterIds = AtsUserRecruiterMapping::query()
-        ->when(
-            ! $this->superAdmin($actor) || isset($data['user_id']),
-            fn ($query) => $query->where('ats_user_id', $owner->id)
-        )
-        ->where('external_platform', 'workassist')
-        ->where('is_active', true)
-        ->pluck('external_recruiter_id')
-        ->filter()
-        ->map(fn ($id) => (int) $id)
-        ->unique()
-        ->values()
-        ->all();
+        if (! filter_var($url, FILTER_VALIDATE_URL)) {
+            throw new \RuntimeException(
+                'WORKASSIST_API_URL is not configured correctly.'
+            );
+        }
 
-    if (! empty($externalRecruiterIds)) {
+        sort($externalJobIds, SORT_NUMERIC);
 
-        try {
-            $url = rtrim((string) env('WORKASSIST_API_URL'), '/')
-                . '/api/v1/ats/job-status-details';
-            if (! filter_var($url, FILTER_VALIDATE_URL)) {
-                throw new \RuntimeException('WORKASSIST_API_URL is not configured correctly.');
-            }
+        $cacheKey = 'workmanage:active-status:v3:' . hash(
+            'sha256',
+            json_encode([
+                $url,
+                $actor->organization_id,
+                $actor->id,
+                $owner->id,
+                $externalJobIds,
+            ])
+        );
 
-            // Stable key across company/location selections; local permissions
-            // and local active status are still evaluated on every request.
-            sort($externalJobIds, SORT_NUMERIC);
-            sort($externalRecruiterIds, SORT_NUMERIC);
-            $cacheKey = 'workmanage:active-status:v2:' . hash('sha256', json_encode([
-                $url, $actor->organization_id, $actor->id, $owner->id,
-                $externalRecruiterIds, $externalJobIds,
-            ]));
+        $activeExternalJobIds = Cache::remember(
+            $cacheKey,
+            now()->addSeconds(30),
+            function () use ($url, $externalJobIds) {
 
-            $activeExternalJobIds = Cache::remember($cacheKey, now()->addSeconds(30),
-                function () use ($url, $externalJobIds) {
-                    $response = Http::connectTimeout(3)->timeout(20)
-                        ->withHeaders([
-                            'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
-                            'Accept' => 'application/json',
-                        ])->post($url, ['external_job_ids' => $externalJobIds]);
+                $response = Http::connectTimeout(3)
+                    ->timeout(20)
+                    ->withHeaders([
+                        'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
+                        'Accept' => 'application/json',
+                    ])
+                    ->post($url, [
+                        'external_job_ids' => $externalJobIds,
+                    ]);
 
-                    $items = data_get($response->json(), 'data.jobs');
-                    if (! $response->successful() || ! is_array($items)) {
-                        throw new \RuntimeException('Workassist job status verification failed.');
-                    }
+                $items = data_get($response->json(), 'data.jobs');
 
-                    return collect($items)->filter(fn ($job) =>
+                if (! $response->successful() || ! is_array($items)) {
+                    throw new \RuntimeException(
+                        'Workassist job status verification failed.'
+                    );
+                }
+
+                return collect($items)
+                    ->filter(fn ($job) =>
                         (int) data_get($job, 'status_id') === 26
                         && (int) data_get($job, 'is_ats_posted') === 1
-                        && in_array((int) data_get($job, 'external_job_id'), $externalJobIds, true)
-                    )->pluck('external_job_id')->map(fn ($id) => (int) $id)
-                        ->unique()->values()->all();
-                });
-        } catch (Throwable $e) {
-            Log::warning('WorkManage active job master verification failed', [
-                'error' => $e->getMessage(),
-            ]);
-        }
+                        && in_array(
+                            (int) data_get($job, 'external_job_id'),
+                            $externalJobIds,
+                            true
+                        )
+                    )
+                    ->pluck('external_job_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all();
+            }
+        );
+
+    } catch (Throwable $e) {
+        Log::warning(
+            'WorkManage active job master verification failed',
+            ['error' => $e->getMessage()]
+        );
     }
 }
 
 $activeExternalJobIds = array_unique($activeExternalJobIds);
 
-$jobOptions = $jobOptions->filter(function ($job) use ($activeExternalJobIds) {
+$jobOptions = $jobOptions->filter(
+    function ($job) use ($activeExternalJobIds) {
 
-    if ($job['job_source'] === 'ats_jobs_only') {
-        return true;
+        if ($job['job_source'] === 'ats_jobs_only') {
+            return true;
+        }
+
+        if ($job['job_source'] === 'ats_posted_workassist_job') {
+            return in_array(
+                (int) $job['external_job_id'],
+                $activeExternalJobIds,
+                true
+            );
+        }
+
+        return false;
     }
-
-    if ($job['job_source'] === 'ats_posted_workassist_job') {
-        return in_array(
-            (int) $job['external_job_id'],
-            $activeExternalJobIds,
-            true
-        );
-    }
-
-    return false;
-});
+);
 
 // END: ACTIVE JOB MASTER FILTER
 

@@ -26,8 +26,8 @@ class CandidateActivityController extends Controller
 
             if ($validator->fails()) {
                 return response()->json(
-                    data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-                    201
+                    data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+                    422
                 );
             }
 
@@ -118,11 +118,11 @@ class CandidateActivityController extends Controller
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 

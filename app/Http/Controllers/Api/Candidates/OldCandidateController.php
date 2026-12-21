@@ -103,18 +103,18 @@ public function importCandidates(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
         if (! $request->hasFile('file')) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     'Candidate import file is required.',
                     [
                         'file' => [
@@ -122,7 +122,7 @@ public function importCandidates(Request $request)
                         ],
                     ]
                 ),
-                201
+                422
             );
         }
 
@@ -145,7 +145,7 @@ public function importCandidates(Request $request)
         if (! $file->isValid()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     'Uploaded candidate import file is invalid.',
                     [
                         'file' => [
@@ -153,7 +153,7 @@ public function importCandidates(Request $request)
                         ],
                     ]
                 ),
-                201
+                422
             );
         }
 
@@ -193,7 +193,7 @@ public function importCandidates(Request $request)
         if ($existingProcess) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     'This candidate import file has already been uploaded.',
                     [
                         'process_id' => $existingProcess->id,
@@ -205,7 +205,7 @@ public function importCandidates(Request $request)
                         'failed_rows' => $existingProcess->failed_rows,
                     ]
                 ),
-                201
+                422
             );
         }
 
@@ -330,7 +330,7 @@ public function importCandidates(Request $request)
 
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     'This candidate import file has already been uploaded.',
                     $existingProcess ? [
                         'process_id' => $existingProcess->id,
@@ -338,7 +338,7 @@ public function importCandidates(Request $request)
                         'file_name' => $existingProcess->original_file_name,
                     ] : null
                 ),
-                201
+                422
             );
         }
 
@@ -476,11 +476,11 @@ public function exportCandidates(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -535,7 +535,7 @@ public function exportCandidates(Request $request)
         ) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     'Candidate source is required when exporting selected candidate IDs.',
                     [
                         'candidate_source' => [
@@ -543,7 +543,7 @@ public function exportCandidates(Request $request)
                         ],
                     ]
                 ),
-                201
+                422
             );
         }
 
@@ -574,14 +574,14 @@ public function exportCandidates(Request $request)
             if ($invalidCandidateIds->isNotEmpty()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         'Some selected ATS candidates were not found or are not accessible.',
                         [
                             'invalid_candidate_ids' =>
                                 $invalidCandidateIds->all(),
                         ]
                     ),
-                    201
+                    422
                 );
             }
         }
@@ -2227,11 +2227,11 @@ public function index(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -2270,6 +2270,14 @@ public function index(Request $request)
         if ($candidateSource === 'ats_all') {
             $candidateSource = 'ats_candidate';
         }
+        $search = trim((string) $request->input('search', ''));
+
+$isCandidateIdSearch = ctype_digit($search)
+    && strlen($search) < 10;
+
+if ($isCandidateIdSearch) {
+    $candidateSource = 'ats_candidate';
+}
 
         $jobSource =
             $request->job_source
@@ -2412,10 +2420,22 @@ public function index(Request $request)
             );
         }
 
-        $this->applyAtsCandidateFilters(
-            $atsQuery,
-            $request
-        );
+       if ($isCandidateIdSearch) {
+    $atsQuery->where('ats_candidates.id', $search);
+
+    $filterRequest = clone $request;
+    $filterRequest->merge(['search' => null]);
+
+    $this->applyAtsCandidateFilters(
+        $atsQuery,
+        $filterRequest
+    );
+} else {
+    $this->applyAtsCandidateFilters(
+        $atsQuery,
+        $request
+    );
+}
 
         $this->applyAtsPipelineFilters(
             $atsQuery,
@@ -4566,53 +4586,152 @@ private function formatAtsCandidateListItem($candidate, $user, Request $request,
     }
 
 private function validationRules(Request $request): array
-    {
-        return [
-            'status' => 'nullable|in:draft,active,inactive',
-            'full_name' => $request->status === 'draft' ? 'nullable|string|max:150' : 'required|string|max:150',
-            'email' => $request->status === 'draft' ? 'nullable|email|max:255' : 'required|email|max:255',
-            'mobile_country_code' => $request->status === 'draft' ? 'nullable|string|max:10' : 'required|string|max:10',
-            'mobile_number' => $request->status === 'draft' ? 'nullable|string|max:20' : 'required|string|max:20',
-            'current_location' => 'nullable|string|max:255',
-            'notice_period' => 'nullable|string|max:100',
-            'current_ctc' => 'nullable|numeric|min:0',
-            'current_ctc_currency' => 'nullable|string|max:20',
-            'current_ctc_unit' => 'nullable|string|max:20',
-            'gender' => 'nullable|string|max:50',
-            'date_of_birth' => 'nullable|date',
-            'linkedin_profile' => 'nullable|string|max:500',
-            'current_job_title' => 'nullable|string|max:255',
-            'current_company' => 'nullable|string|max:255',
-            'total_experience' => 'nullable|numeric|min:0',
-            'relevant_experience' => 'nullable|numeric|min:0',
-            'total_experience_year' => 'nullable|integer|min:0',
-            'total_experience_month' => 'nullable|integer|min:0|max:12',
-            'relevant_experience_year' => 'nullable|integer|min:0',
-            'relevant_experience_month' => 'nullable|integer|min:0|max:12',
-            'highest_education' => 'nullable|string|max:255',
-            'expected_ctc' => 'nullable|numeric|min:0',
-            'expected_ctc_currency' => 'nullable|string|max:20',
-            'expected_ctc_unit' => 'nullable|string|max:20',
-            'preferred_location' => 'nullable|string|max:255',
-            'skills' => 'nullable|array',
-            'skills.*' => 'string|max:100',
-            'tags' => 'nullable|array',
-            'tags.*' => 'string|max:100',
-            'source' => 'nullable|string|max:100',
-            'current_job_status' => 'nullable|string|max:100',
-            'relocation_preference' => 'nullable|string|max:100',
-            'notes' => 'nullable|string|max:500',
-            'resume' => 'nullable|file|mimes:pdf,doc,docx|max:5120',
-            'job_id' => 'nullable|exists:ats_job_basic_details,id',
-            'job_source' => 'nullable|in:all,ats_jobs_only,ats_posted_workassist_job,workassist_job',
-            'external_job_id' => 'nullable|numeric',
-            'candidate_source' => 'nullable|in:all,ats_candidate,workassist_candidate,ats_registered,workassist_registered',
-            'pipeline_id' => 'nullable|exists:ats_pipelines,id',
-            'pipeline_stage_id' => 'nullable|exists:ats_pipeline_stages,id',
-            'stage_id' => 'nullable|exists:ats_pipeline_stages,id',
-            'stage' => 'nullable|string|max:100',
-        ];
-    }
+{
+    return [
+        'status' => 'nullable|in:draft,active,inactive',
+
+        'full_name' => 'required|string|max:150|regex:/^[\p{L}\p{M} .\'\-]+$/u',
+
+        'email' => 'required|email:rfc,dns|max:255|regex:/@[^@\s]+\.[a-z]{2,63}$/iD',
+
+        'mobile_country_code' => 'required|string|max:10',
+        'mobile_number' => 'required|string|digits:10',
+
+        'current_location' => 'required|string|max:255',
+        'notice_period' => 'required|string|max:100',
+        'current_ctc' => 'required|numeric|min:0',
+
+        'current_ctc_currency' => 'nullable|string|max:20',
+        'current_ctc_unit' => 'nullable|string|max:20',
+
+        'gender' => 'required|string|max:50',
+        'date_of_birth' => 'nullable|date|before:today',
+
+        'linkedin_profile' => 'nullable|string|max:500',
+
+        'current_job_title' => 'required|string|max:255',
+        'current_company' => 'required|string|max:255',
+
+        'total_experience' => 'required_without:total_experience_year|nullable|numeric|min:0',
+
+        'relevant_experience' => 'nullable|numeric|min:0',
+
+        'total_experience_year' => 'required_without:total_experience|nullable|integer|min:0',
+
+        'total_experience_month' => 'nullable|integer|min:0|max:12',
+        'relevant_experience_year' => 'nullable|integer|min:0',
+        'relevant_experience_month' => 'nullable|integer|min:0|max:12',
+
+        'highest_education' => 'nullable|string|max:255',
+        'expected_ctc' => 'nullable|numeric|min:0',
+        'expected_ctc_currency' => 'nullable|string|max:20',
+        'expected_ctc_unit' => 'nullable|string|max:20',
+
+        'preferred_location' => 'nullable|string|max:255',
+
+        'skills' => 'required|array|min:5',
+        'skills.*' => 'required|string|max:100|distinct:ignore_case',
+
+        'tags' => 'nullable|array',
+        'tags.*' => 'string|max:100',
+
+        'source' => 'required|string|max:100',
+
+        'current_job_status' => 'nullable|string|max:100',
+        'relocation_preference' => 'nullable|string|max:100',
+        'notes' => 'nullable|string|max:500',
+
+        'resume' => 'nullable|file|mimes:pdf,doc,docx|max:5120',
+
+        'job_id' => 'nullable|exists:ats_job_basic_details,id',
+        'job_source' => 'nullable|in:all,ats_jobs_only,ats_posted_workassist_job,workassist_job',
+        'external_job_id' => 'nullable|numeric',
+
+        'candidate_source' => 'nullable|in:all,ats_candidate,workassist_candidate,ats_registered,workassist_registered',
+
+        'pipeline_id' => 'nullable|exists:ats_pipelines,id',
+        'pipeline_stage_id' => 'nullable|exists:ats_pipeline_stages,id',
+        'stage_id' => 'nullable|exists:ats_pipeline_stages,id',
+        'stage' => 'nullable|string|max:100',
+    ];
+}
+private function validationMessages(): array
+{
+    return [
+        'full_name.required' => 'Full name is required.',
+        'full_name.regex' => 'Please enter a valid full name.',
+        'full_name.max' => 'Full name must not exceed 150 characters.',
+
+        'email.required' => 'Email address is required.',
+        'email.email' => 'Please enter a valid email address.',
+        'email.regex' => 'Please enter a valid email address.',
+        'email.max' => 'Email address must not exceed 255 characters.',
+        'email.required' => 'Email is required.',
+'email.email' => 'Please enter a valid email address with a valid domain.',
+'email.regex' => 'Please enter a valid email domain extension.',
+'email.max' => 'Email must not exceed 255 characters.',
+
+        'mobile_country_code.required' => 'Mobile country code is required.',
+
+        'mobile_number.required' => 'Mobile number is required.',
+        'mobile_number.digits' => 'Mobile number must be exactly 10 digits.',
+        'mobile_number.string' => 'Please enter a valid mobile number.',
+
+        'current_location.required' => 'Current location is required.',
+        'current_location.max' => 'Current location must not exceed 255 characters.',
+
+        'notice_period.required' => 'Notice period is required.',
+        'notice_period.max' => 'Notice period must not exceed 100 characters.',
+
+        'current_ctc.required' => 'Current CTC is required.',
+        'current_ctc.numeric' => 'Current CTC must be a valid number.',
+        'current_ctc.min' => 'Current CTC cannot be negative.',
+
+        'gender.required' => 'Please select gender.',
+
+        'date_of_birth.required' => 'Date of birth is required.',
+        'date_of_birth.date' => 'Please enter a valid date of birth.',
+        'date_of_birth.before' => 'Date of birth must be before today.',
+
+        'current_job_title.required' => 'Current job title is required.',
+        'current_job_title.max' => 'Current job title must not exceed 255 characters.',
+
+        'current_company.required' => 'Current company is required.',
+        'current_company.max' => 'Current company must not exceed 255 characters.',
+
+        'total_experience.required_without' => 'Total experience is required.',
+        'total_experience.numeric' => 'Total experience must be a valid number.',
+        'total_experience.min' => 'Total experience cannot be negative.',
+
+        'total_experience_year.required_without' => 'Total experience in years is required.',
+        'total_experience_year.integer' => 'Total experience in years must be a whole number.',
+        'total_experience_year.min' => 'Total experience in years cannot be negative.',
+
+        'total_experience_month.integer' => 'Total experience in months must be a whole number.',
+        'total_experience_month.min' => 'Total experience in months cannot be negative.',
+        'total_experience_month.max' => 'Total experience in months cannot exceed 12.',
+
+        'skills.required' => 'Please add at least 5 key skills.',
+        'skills.array' => 'Skills must be provided as an array.',
+        'skills.min' => 'Please add at least 5 key skills.',
+        'skills.*.required' => 'Skill name is required.',
+        'skills.*.string' => 'Please enter a valid skill name.',
+        'skills.*.max' => 'Skill name must not exceed 100 characters.',
+        'skills.*.distinct' => 'Duplicate skills are not allowed.',
+
+        'source.required' => 'Please select candidate source.',
+        'source.max' => 'Candidate source must not exceed 100 characters.',
+
+        'expected_ctc.numeric' => 'Expected CTC must be a valid number.',
+        'expected_ctc.min' => 'Expected CTC cannot be negative.',
+
+        'notes.max' => 'Notes must not exceed 500 characters.',
+
+        'resume.file' => 'Please upload a valid resume file.',
+        'resume.mimes' => 'Resume must be a PDF, DOC or DOCX file.',
+        'resume.max' => 'Resume file size must not exceed 5 MB.',
+    ];
+}
 
     private function resolveCandidatePipelineData(Request $request, $user): array
     {
@@ -4960,6 +5079,160 @@ private function validationRules(Request $request): array
     }
 }
 
+private function replaceCandidateResume(
+    Request $request,
+    Candidate $candidate
+): void {
+    if (! $request->hasFile('resume')) {
+        return;
+    }
+
+    $file = $request->file('resume');
+
+    $directory = 'candidate-resumes/'
+        . $candidate->organization_id
+        . '/'
+        . $candidate->id;
+
+    // Collect only current candidate's old resume paths.
+    $oldResumePaths = CandidateResume::where(
+        'candidate_id',
+        $candidate->id
+    )->pluck('file_path');
+
+    // Save new resume first.
+    $path = $file->store($directory, 'public');
+
+    if (! $path) {
+        throw new \RuntimeException(
+            'Unable to save resume file.'
+        );
+    }
+
+    // Delete only current candidate's old resume DB records.
+    CandidateResume::where(
+        'candidate_id',
+        $candidate->id
+    )->delete();
+
+    // Create new resume record.
+    CandidateResume::create([
+        'candidate_id' => $candidate->id,
+        'file_name' => $file->getClientOriginalName(),
+        'file_path' => url(
+            Storage::disk('public')->url($path)
+        ),
+        'file_type' => $file->getClientOriginalExtension(),
+        'file_size' => $file->getSize(),
+        'is_ai_parsed' => false,
+        'ai_parse_status' => 'pending',
+    ]);
+
+    // Delete old physical files only after successful DB commit.
+    DB::afterCommit(function () use (
+        $oldResumePaths,
+        $directory,
+        $path,
+        $candidate
+    ) {
+        foreach ($oldResumePaths->unique() as $oldFilePath) {
+            try {
+                $oldFilePath = trim((string) $oldFilePath);
+
+                if ($oldFilePath === '') {
+                    continue;
+                }
+
+                // Convert full URL into storage-relative path.
+                $oldPath = parse_url(
+                    $oldFilePath,
+                    PHP_URL_PATH
+                );
+
+                if (! is_string($oldPath)) {
+                    continue;
+                }
+
+                $oldPath = ltrim(
+                    rawurldecode($oldPath),
+                    '/'
+                );
+
+                if (str_starts_with($oldPath, 'storage/')) {
+                    $oldPath = substr(
+                        $oldPath,
+                        strlen('storage/')
+                    );
+                }
+
+                // Safety: only current candidate's directory.
+                if (! str_starts_with(
+                    $oldPath,
+                    $directory . '/'
+                )) {
+                    continue;
+                }
+
+                // Safety: prevent invalid or nested paths.
+                $oldFileName = substr(
+                    $oldPath,
+                    strlen($directory . '/')
+                );
+
+                if (
+                    $oldFileName === ''
+                    || $oldFileName === '.'
+                    || $oldFileName === '..'
+                    || str_contains($oldFileName, '/')
+                    || str_contains($oldFileName, '\\')
+                    || str_contains($oldFileName, "\0")
+                ) {
+                    continue;
+                }
+
+                // Never delete newly uploaded resume.
+                if ($oldPath === $path) {
+                    continue;
+                }
+
+                // Do not delete files referenced by another
+                // resume record, including legacy URL formats.
+                $stillReferenced = CandidateResume::where(
+                    'file_path',
+                    'like',
+                    '%' . $oldFileName . '%'
+                )->exists();
+
+                if ($stillReferenced) {
+                    continue;
+                }
+
+                // Delete only the verified old physical file.
+                if (Storage::disk('public')->exists($oldPath)) {
+                    if (! Storage::disk('public')->delete($oldPath)) {
+                        Log::warning(
+                            'Old candidate resume deletion failed.',
+                            [
+                                'candidate_id' => $candidate->id,
+                                'file_path' => $oldPath,
+                            ]
+                        );
+                    }
+                }
+
+            } catch (\Throwable $e) {
+                Log::warning(
+                    'Old candidate resume could not be deleted.',
+                    [
+                        'candidate_id' => $candidate->id,
+                        'file_path' => $oldFilePath,
+                        'message' => $e->getMessage(),
+                    ]
+                );
+            }
+        }
+    });
+}
 
 
 public function store(Request $request)
@@ -4968,11 +5241,16 @@ public function store(Request $request)
 
     try {
         $this->normalizeCandidateExperience($request);
-        $validator = Validator::make($request->all(), $this->validationRules($request));
+        
+        $validator = Validator::make(
+    $request->all(),
+    $this->validationRules($request),
+    $this->validationMessages()
+);
 
         if ($validator->fails()) {
             DB::rollBack();
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
+            return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
         }
 
         $this->normalizeCandidateExperience($request, true);
@@ -5039,9 +5317,9 @@ public function store(Request $request)
         if ($request->filled('id')) {
             if (! preg_match('/^[1-9][0-9]*$/D', (string) $request->id)) {
                 DB::rollBack();
-                return response()->json(data_res(201, Config::get('api_messages.invalid'), [
+                return response()->json(data_res(422, Config::get('api_messages.invalid'), [
                     'id' => ['The candidate id must be a positive integer.'],
-                ]), 201);
+                ]), 422);
             }
 
             $requestedCandidate = Candidate::where('organization_id', $organizationId)
@@ -5107,19 +5385,9 @@ public function store(Request $request)
             foreach ($request->tags ?? [] as $tag) {
                 CandidateTag::create(['candidate_id' => $candidate->id, 'tag_name' => $tag]);
             }
-            if ($request->hasFile('resume')) {
-                $file = $request->file('resume');
-                $path = $file->store('candidate-resumes/' . $candidate->organization_id . '/' . $candidate->id, 'public');
-                CandidateResume::create([
-                    'candidate_id' => $candidate->id,
-                    'file_name' => $file->getClientOriginalName(),
-                    'file_path' => url(Storage::disk('public')->url($path)),
-                    'file_type' => $file->getClientOriginalExtension(),
-                    'file_size' => $file->getSize(),
-                    'is_ai_parsed' => false,
-                    'ai_parse_status' => 'pending',
-                ]);
-            }
+           if ($request->hasFile('resume')) {
+    $this->replaceCandidateResume($request, $candidate);
+}
             if ($request->filled('job_id')) {
                 $pipelineData = $this->resolveCandidatePipelineData($request, $user);
                 CandidatePipelineMapping::updateOrCreate(
@@ -5162,6 +5430,21 @@ public function store(Request $request)
             200
         );
         }
+        // Resume is mandatory for new candidate creation.
+if (! $request->hasFile('resume')) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            Config::get('api_messages.invalid'),
+            [
+                'resume' => ['Resume is required.'],
+            ]
+        ),
+        422
+    );
+}
 
         $candidate = Candidate::create([
             'organization_id' => $user->organization_id ?? 1,
@@ -5212,20 +5495,9 @@ public function store(Request $request)
             ]);
         }
 
-        if ($request->hasFile('resume')) {
-            $file = $request->file('resume');
-            $path = $file->store('candidate-resumes/' . $candidate->organization_id . '/' . $candidate->id, 'public');
-
-            CandidateResume::create([
-                'candidate_id' => $candidate->id,
-                'file_name' => $file->getClientOriginalName(),
-                'file_path' => url(Storage::disk('public')->url($path)),
-                'file_type' => $file->getClientOriginalExtension(),
-                'file_size' => $file->getSize(),
-                'is_ai_parsed' => false,
-                'ai_parse_status' => 'pending',
-            ]);
-        }
+       if ($request->hasFile('resume')) {
+    $this->replaceCandidateResume($request, $candidate);
+}
 
         if ($request->filled('job_id')) {
             $pipelineData = $this->resolveCandidatePipelineData($request, $user);
@@ -5272,15 +5544,15 @@ public function store(Request $request)
         Log::error('Candidate create DB error: ' . $e->getMessage());
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_email_unique')) {
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
                 'email' => ['This email already exists for this organization.'],
-            ]), 201);
+            ]), 422);
         }
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_mobile_unique')) {
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
                 'mobile_number' => ['This mobile number already exists for this organization.'],
-            ]), 201);
+            ]), 422);
         }
 
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
@@ -5312,11 +5584,15 @@ public function update(Request $request, $id)
             $before = $this->candidateOwnershipAuditSnapshot($candidate);
 
         $this->normalizeCandidateExperience($request);
-        $validator = Validator::make($request->all(), $this->validationRules($request));
+       $validator = Validator::make(
+    $request->all(),
+    $this->validationRules($request),
+    $this->validationMessages()
+);
 
         if ($validator->fails()) {
             DB::rollBack();
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
+           return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
         }
 
         $this->normalizeCandidateExperience($request, true);
@@ -5406,20 +5682,9 @@ public function update(Request $request, $id)
             ]);
         }
 
-        if ($request->hasFile('resume')) {
-            $file = $request->file('resume');
-            $path = $file->store('candidate-resumes/' . $candidate->organization_id . '/' . $candidate->id, 'public');
-
-            CandidateResume::create([
-                'candidate_id' => $candidate->id,
-                'file_name' => $file->getClientOriginalName(),
-                'file_path' => url(Storage::disk('public')->url($path)),
-                'file_type' => $file->getClientOriginalExtension(),
-                'file_size' => $file->getSize(),
-                'is_ai_parsed' => false,
-                'ai_parse_status' => 'pending',
-            ]);
-        }
+       if ($request->hasFile('resume')) {
+    $this->replaceCandidateResume($request, $candidate);
+}
 
         if ($request->filled('job_id')) {
             $pipelineData = $this->resolveCandidatePipelineData($request, $user);
@@ -5471,15 +5736,15 @@ public function update(Request $request, $id)
         Log::error('Candidate update DB error: ' . $e->getMessage());
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_email_unique')) {
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
                 'email' => ['This email already exists for this organization.'],
-            ]), 201);
+            ]), 422);
         }
 
         if (Str::contains($e->getMessage(), 'ats_candidates_org_mobile_unique')) {
-            return response()->json(data_res(201, Config::get('api_messages.invalid'), [
+            return response()->json(data_res(422, Config::get('api_messages.invalid'), [
                 'mobile_number' => ['This mobile number already exists for this organization.'],
-            ]), 201);
+            ]), 422);
         }
 
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
@@ -5490,6 +5755,8 @@ public function update(Request $request, $id)
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
     }
 }
+
+
 
 
 
@@ -5518,41 +5785,50 @@ public function update(Request $request, $id)
 //         $organizationId = $user->organization_id ?? 1;
 //         $visibleUserIds = $this->visibleUserIds($user);
 
-//         // Read-only CV approval card for the explicitly requested candidate and job.
-//         $getCvApprovalCard = static function () use ($request, $user, $organizationId, $candidateSource, $id) {
+//         // CV approval card: use the current decision for this exact candidate and job.
+//         $getCvApprovalCard = function () use ($request, $user, $organizationId, $candidateSource, $id) {
 //             $jobId = (int) $request->input('job_id');
 //             $jobSource = (string) $request->input('job_source');
+
 //             if ($jobId <= 0 || ! in_array($jobSource, ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
 //                 return null;
 //             }
 
 //             $query = \App\Models\Approval\AtsCandidateCvApproval::query()
+//                 ->with(['requester', 'reviewer'])
 //                 ->where('organization_id', $organizationId)
-//                 ->where('job_id', $jobId)
-//                 ->where('job_source', $jobSource)
 //                 ->where('candidate_source', $candidateSource)
-//                 ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $id);
+//                 ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $id)
+//                 ->where('job_source', $jobSource)
+//                 ->where('job_id', $jobId);
 
-//             // Preserve approval-list access and own-request tracking access.
-//             if ((int) $user->id !== 1 && ! $user->hasRole('super-admin')) {
-//                 $hasReviewAccess = \App\Models\Job\AtsJobInternalRecruiterResponsibility::query()
+//             if ($request->filled('external_job_id')) {
+//                 $query->where('external_job_id', (int) $request->input('external_job_id'));
+//             }
+
+//             if ($request->filled('cv_approval_id')) {
+//                 $query->where('id', (int) $request->input('cv_approval_id'));
+//             }
+
+//             $isSuperAdmin = (int) $user->id === 1 || $user->hasRole('super-admin');
+//             if (! $isSuperAdmin) {
+//                 $hasPermission = \App\Models\Job\AtsJobInternalRecruiterResponsibility::query()
+//                     ->where('job_basic_detail_id', $jobId)
 //                     ->where('user_id', $user->id)
 //                     ->where('cv_approval', true)
-//                     ->where('job_basic_detail_id', $jobId)
-//                     ->whereIn('job_basic_detail_id', \App\Models\Job\JobBasicDetail::query()
-//                         ->where('recruiter_id', '!=', $user->id)->select('id'))
 //                     ->exists();
-//                 if (! $hasReviewAccess) {
+
+//                 if (! $hasPermission) {
 //                     $query->where('requested_by', $user->id);
 //                 }
 //             }
 
-//             $approval = $query->with(['requester', 'reviewer'])->latest('id')->first();
+//             $approval = $query->latest('updated_at')->latest('id')->first();
 //             if (! $approval) {
 //                 return null;
 //             }
 
-//             $approvalCardPerson = static function ($person): ?array {
+//             $formatPerson = static function ($person): ?array {
 //                 if (! $person) {
 //                     return null;
 //                 }
@@ -5570,10 +5846,9 @@ public function update(Request $request, $id)
 //             };
 
 //             return [
-//                 'cv_approval_id' => $approval->id,
-//                 'requested_by' => $approvalCardPerson($approval->requester),
+//                 'requested_by' => $formatPerson($approval->requester),
 //                 'requested_at' => $approval->requested_at,
-//                 'approved_by' => $approvalCardPerson($approval->reviewer),
+//                 'approved_by' => $formatPerson($approval->reviewer),
 //                 'reviewed_at' => $approval->reviewed_at,
 //                 'status' => $approval->status,
 //                 'remarks' => $approval->remarks,
@@ -5979,7 +6254,7 @@ public function update(Request $request, $id)
 //             data_set($data, 'tab_counts.activities', count($activityFeed));
 
 //             data_set($data, 'permissions.can_change_stage', $pipeline['is_aligned']);
-//             if ($request->filled('job_id') && in_array($request->input('job_source'), ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
+//             if ($request->filled('job_id') && $request->filled('job_source')) {
 //                 $data['approval_card'] = $getCvApprovalCard();
 //             }
 
@@ -6323,7 +6598,7 @@ public function update(Request $request, $id)
 //             }
 //         }
 
-//         if ($request->filled('job_id') && in_array($request->input('job_source'), ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
+//         if ($request->filled('job_id') && $request->filled('job_source')) {
 //             $data['approval_card'] = $getCvApprovalCard();
 //         }
 
@@ -6356,8 +6631,8 @@ public function show(Request $request, $id)
 
         if ($validator->fails()) {
             return response()->json(
-                data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-                201
+                data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+                422
             );
         }
 
@@ -6366,7 +6641,22 @@ public function show(Request $request, $id)
         $visibleUserIds = $this->visibleUserIds($user);
 
         // CV approval card: use the current decision for this exact candidate and job.
-        $getCvApprovalCard = function () use ($request, $user, $organizationId, $candidateSource, $id) {
+       // START: APPROVAL QUERY SECTION
+
+$candidateQueryFlags = null;
+$canRaiseNewQuery = false;
+
+// END: APPROVAL QUERY SECTION
+
+$getCvApprovalCard = function () use (
+    $request,
+    $user,
+    $organizationId,
+    $candidateSource,
+    $id,
+    &$candidateQueryFlags,
+    &$canRaiseNewQuery
+) {
             $jobId = (int) $request->input('job_id');
             $jobSource = (string) $request->input('job_source');
 
@@ -6389,6 +6679,23 @@ public function show(Request $request, $id)
             if ($request->filled('cv_approval_id')) {
                 $query->where('id', (int) $request->input('cv_approval_id'));
             }
+            // START: APPROVAL QUERY SECTION
+
+$queryApproval = (clone $query)->latest('updated_at')->latest('id')->first();
+
+if ($queryApproval) {
+    $queryService = app(\App\Services\Approvals\ApprovalQueryService::class);
+
+    $candidateQueryFlags = $queryService->singleQueryFlags(
+        $user,
+        'cv',
+        (int) $queryApproval->id
+    );
+
+    $canRaiseNewQuery = (bool) ($candidateQueryFlags['can_raise_new_query'] ?? false);
+}
+
+// END: APPROVAL QUERY SECTION
 
             $isSuperAdmin = (int) $user->id === 1 || $user->hasRole('super-admin');
             if (! $isSuperAdmin) {
@@ -6398,9 +6705,14 @@ public function show(Request $request, $id)
                     ->where('cv_approval', true)
                     ->exists();
 
-                if (! $hasPermission) {
-                    $query->where('requested_by', $user->id);
-                }
+                $isJobCreator = \App\Models\Job\JobBasicDetail::query()
+    ->where('id', $jobId)
+    ->where('recruiter_id', $user->id)
+    ->exists();
+
+if (! $hasPermission && ! $isJobCreator) {
+    $query->where('requested_by', $user->id);
+}
             }
 
             $approval = $query->latest('updated_at')->latest('id')->first();
@@ -6491,11 +6803,11 @@ public function show(Request $request, $id)
 
         if ($candidateSource === 'workassist_candidate' && $atsCandidateExists) {
             return response()->json(
-                data_res(201, 'Candidate not belong to requested candidate source.', [
+                data_res(422, 'Candidate not belong to requested candidate source.', [
                     'requested_candidate_source' => 'workassist_candidate',
                     'actual_candidate_source' => 'ats_candidate',
                 ]),
-                201
+                422
             );
         }
 
@@ -6837,6 +7149,14 @@ public function show(Request $request, $id)
             if ($request->filled('job_id') && $request->filled('job_source')) {
                 $data['approval_card'] = $getCvApprovalCard();
             }
+            // START: APPROVAL QUERY SECTION
+
+$data['query'] = $candidateQueryFlags;
+$data['can_raise_new_query'] = $canRaiseNewQuery;
+
+// END: APPROVAL QUERY SECTION
+
+            $data['work_management'] = $this->candidateWorkManagement((int) $organizationId, $candidateSource, (int) $id);
 
             data_set($body, 'data', $data);
 
@@ -7042,7 +7362,7 @@ public function show(Request $request, $id)
             ],
             'summary_about' => ['summary' => $candidate->notes],
             'personal_details' => [
-                'date_of_birth' => $candidate->date_of_birth?->format('d-m-Y'),
+                'date_of_birth' => $this->calculateCandidateAge($candidate->date_of_birth),
                 'gender' => $candidate->gender,
                 'marital_status' => null,
                 'nationality' => null,
@@ -7181,6 +7501,14 @@ public function show(Request $request, $id)
         if ($request->filled('job_id') && $request->filled('job_source')) {
             $data['approval_card'] = $getCvApprovalCard();
         }
+        // START: APPROVAL QUERY SECTION
+
+$data['query'] = $candidateQueryFlags;
+$data['can_raise_new_query'] = $canRaiseNewQuery;
+
+// END: APPROVAL QUERY SECTION
+
+        $data['work_management'] = $this->candidateWorkManagement((int) $organizationId, $candidateSource, (int) $id);
 
         return response()->json(data_res(200, 'Candidate details fetched successfully', $data), 200);
 
@@ -7197,6 +7525,226 @@ public function show(Request $request, $id)
     }
 }
 
+private function calculateCandidateAge($dateOfBirth): ?string
+{
+    if (empty($dateOfBirth)) {
+        return null;
+    }
+
+    try {
+        $dob = \Carbon\Carbon::parse(
+            $dateOfBirth instanceof \DateTimeInterface
+                ? $dateOfBirth->format('Y-m-d')
+                : $dateOfBirth,
+            'Asia/Kolkata'
+        )->startOfDay();
+
+        $today = \Carbon\Carbon::today('Asia/Kolkata');
+
+        if ($dob->gt($today)) {
+            return null;
+        }
+
+        $age = $dob->diff($today);
+
+        return $dob->format('d-m-Y')
+            . ' (' . $age->y . ' Years '
+            . $age->m . ' Months)';
+
+    } catch (\Throwable $e) {
+        return null;
+    }
+}
+
+// private function candidateWorkManagement(int $organizationId, string $candidateSource, int $candidateId): array
+// {
+//     $entries = \App\Models\WorkManage\WorkManageTaskCandidate::query()
+//         ->with(['task.job.companyDetail.company', 'cvApproval.requester', 'cvApproval.reviewer'])
+//         // ->where('organization_id', $organizationId)
+//         ->where('candidate_source', $candidateSource)
+//         ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
+//         ->whereHas('task', fn ($query) => $query->where('organization_id', $organizationId))
+//         ->latest('created_at')->latest('id')->get();
+
+//     $userIds = $entries->flatMap(fn ($entry) => [
+//         $entry->task?->user_id, $entry->created_by, $entry->updated_by,
+//     ])->filter()->unique()->values();
+//     $users = \App\Models\User::query()->whereIn('id', $userIds)
+//         ->get(['id', 'first_name', 'last_name'])->keyBy('id');
+//     $person = static function ($id) use ($users) {
+//         if (! $id) return null;
+//         $user = $users->get($id);
+//         return ['id' => (int) $id, 'name' => $user
+//             ? trim($user->first_name . ' ' . $user->last_name) : null];
+//     };
+//     $approvalPerson = static fn ($user) => $user ? [
+//         'id' => (int) $user->id,
+//         'name' => trim($user->first_name . ' ' . $user->last_name),
+//     ] : null;
+//     $auditByTask = [];
+//     $tasks = $entries->map(function ($entry) use ($organizationId, $person, $approvalPerson, &$auditByTask) {
+//         $task = $entry->task;
+//         $approval = $entry->cvApproval;
+//         if (! array_key_exists($task->id, $auditByTask)) {
+//             $auditByTask[$task->id] = \App\Services\AuditLogService::getEntityLog(
+//                 organizationId: $organizationId,
+//                 module: 'work_management',
+//                 entityType: 'work_manage_task',
+//                 entityId: (int) $task->id
+//             );
+//         }
+//         $events = collect($auditByTask[$task->id]['activity_logs'] ?? [])
+//             ->filter(fn ($event) => (int) data_get($event, 'data.task_candidate_id', data_get($event, 'task_candidate_id', 0)) === (int) $entry->id)
+//             ->values()->all();
+//         return [
+//             'id' => (int) $entry->id,
+//             'work_manage_task_id' => (int) $task->id,
+//             'candidate_source' => $entry->candidate_source,
+//             'candidate_id' => $entry->candidate_id,
+//             'external_candidate_id' => $entry->external_candidate_id,
+//             'user' => $person($task->user_id),
+//             'created_by' => $person($entry->created_by),
+//             'updated_by' => $person($entry->updated_by),
+//             'job_id' => $task->job_id,
+//             'external_job_id' => $task->external_job_id,
+//             'job_source' => $task->job_source,
+//             'job_title' => $task->job?->job_title,
+//             'company_name' => $task->job?->companyDetail?->company?->company_name,
+//             'calling_status' => $entry->calling_status,
+//             'notes' => $entry->notes,
+//             'task_date' => $entry->created_at?->toDateString(),
+//             'created_at' => $entry->created_at,
+//             'updated_at' => $entry->updated_at,
+//             'reminder_at' => $entry->reminder_at,
+//             'cv_approval_id' => $entry->cv_approval_id,
+//             'cv_approval' => $approval ? [
+//                 'id' => $approval->id,
+//                 'status' => $approval->status,
+//                 'requested_by' => $approvalPerson($approval->requester),
+//                 'requested_at' => $approval->requested_at,
+//                 'reviewed_by' => $approvalPerson($approval->reviewer),
+//                 'reviewed_at' => $approval->reviewed_at,
+//                 'remarks' => $approval->remarks,
+//                 'rejection_reason' => $approval->rejection_reason,
+//             ] : null,
+//             'audit_history' => $events,
+//         ];
+//     })->values()->all();
+
+//     return ['total_tasks' => count($tasks), 'tasks' => $tasks];
+// }
+private function candidateWorkManagement(int $organizationId, string $candidateSource, int $candidateId): array
+{
+    $entries = \App\Models\WorkManage\WorkManageTaskCandidate::query()
+        ->with(['task.job.companyDetail.company', 'task.job.jobLocation.state', 'cvApproval.requester', 'cvApproval.reviewer'])
+        // ->where('organization_id', $organizationId)
+        ->where('candidate_source', $candidateSource)
+        ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
+        ->whereHas('task', fn ($query) => $query->where('organization_id', $organizationId))
+        ->latest('created_at')->latest('id')->get();
+
+    $userIds = $entries->flatMap(fn ($entry) => [
+        $entry->task?->user_id, $entry->created_by, $entry->updated_by,
+    ])->filter()->unique()->values();
+
+    $users = \App\Models\User::query()->with('roles')->whereIn('id', $userIds)
+        ->get(['id', 'first_name', 'last_name', 'avatar'])->keyBy('id');
+
+    $person = static function ($id) use ($users) {
+        if (! $id) return null;
+        $user = $users->get($id);
+        return ['id' => (int) $id, 'name' => $user
+            ? trim($user->first_name . ' ' . $user->last_name) : null, 'profile_image' => $user?->avatar_url,
+            'role' => $user?->getRoleNames()->implode(', ') ?: null];
+    };
+
+    $approvalPerson = static fn ($user) => $user ? [
+        'id' => (int) $user->id,
+        'name' => trim($user->first_name . ' ' . $user->last_name),
+    ] : null;
+
+    $auditByTask = [];
+
+    $tasks = $entries->map(function ($entry) use ($organizationId, $person, $approvalPerson, &$auditByTask) {
+        $task = $entry->task;
+        $approval = $entry->cvApproval;
+
+        if (! array_key_exists($task->id, $auditByTask)) {
+            $auditByTask[$task->id] = \App\Services\AuditLogService::getEntityLog(
+                organizationId: $organizationId,
+                module: 'work_management',
+                entityType: 'work_manage_task',
+                entityId: (int) $task->id
+            );
+        }
+
+        $events = collect($auditByTask[$task->id]['activity_logs'] ?? [])
+            ->filter(fn ($event) => (int) data_get($event, 'data.task_candidate_id', data_get($event, 'task_candidate_id', 0)) === (int) $entry->id)
+            ->values()->all();
+
+        return [
+            'id' => (int) $entry->id,
+            'work_manage_task_id' => (int) $task->id,
+            'candidate_source' => $entry->candidate_source,
+            'candidate_id' => $entry->candidate_id,
+            'external_candidate_id' => $entry->external_candidate_id,
+            'user' => $person($task->user_id),
+            'created_by' => $person($entry->created_by),
+            'updated_by' => $person($entry->updated_by),
+            'job_id' => $task->job_id,
+            'external_job_id' => $task->external_job_id,
+            'job_source' => $task->job_source,
+            'job_title' => $task->job?->job_title,
+            'slug' => $task->job?->slug,
+            'job_location' => $task->job ? $task->job->jobLocation->map(function ($location) {
+                $state = $location->state?->state_name;
+                return $state ? $location->city_name . '-' . $state : $location->city_name;
+            })->filter()->unique()->values()->all() : [],
+            'company_name' => $task->job?->companyDetail?->company?->company_name,
+            'calling_status' => $entry->calling_status,
+            'notes' => $entry->notes,
+            'task_date' => $entry->created_at?->toDateString(),
+            'created_at' => $entry->created_at,
+            'updated_at' => $entry->updated_at,
+            'reminder_at' => $entry->reminder_at,
+            'cv_approval_id' => $entry->cv_approval_id,
+            'cv_approval' => $approval ? [
+                'id' => $approval->id,
+                'status' => $approval->status,
+                'requested_by' => $approvalPerson($approval->requester),
+                'requested_at' => $approval->requested_at,
+                'reviewed_by' => $approvalPerson($approval->reviewer),
+                'reviewed_at' => $approval->reviewed_at,
+                'remarks' => $approval->remarks,
+                'rejection_reason' => $approval->rejection_reason,
+            ] : null,
+            'audit_history' => $events,
+        ];
+    })->values()->all();
+
+    $statusCounts = array_fill_keys(['interested', 'follow_up', 'not_interested', 'scheduled', 'called', 'call_later'], 0);
+
+    foreach ($entries as $entry) {
+        $key = str_replace([' ', '-'], '_', strtolower(trim((string) $entry->calling_status)));
+
+        if (array_key_exists($key, $statusCounts)) {
+            $statusCounts[$key]++;
+        }
+    }
+
+    return [
+        'total_tasks' => count($tasks),
+        'unique_users' => $entries->pluck('task.user_id')->filter()->unique()->count(),
+        'unique_jobs' => $entries->map(function ($entry) {
+            $task = $entry->task;
+            return $task->job_id ? 'ats:' . $task->job_id
+                : ($task->external_job_id ? 'wa:' . $task->external_job_id : null);
+        })->filter()->unique()->count(),
+        'status_counts' => $statusCounts,
+        'tasks' => $tasks,
+    ];
+}
+
     public function preview(Request $request, $id)
     {
         return $this->show($request, $id);
@@ -7210,7 +7758,7 @@ public function show(Request $request, $id)
             ]);
 
             if ($validator->fails()) {
-                return response()->json(data_res(201, Config::get('api_messages.invalid'), $validator->errors()), 201);
+               return response()->json(data_res(422, Config::get('api_messages.invalid'), $validator->errors()), 422);
             }
 
             $user = $request->user();
@@ -7262,8 +7810,8 @@ public function show(Request $request, $id)
 
         if ($validator->fails()) {
             return response()->json(
-                data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-                201
+               data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+                422
             );
         }
 
@@ -7273,7 +7821,7 @@ public function show(Request $request, $id)
             ->first();
 
         if (! $stage) {
-            return response()->json(data_res(201, 'Invalid pipeline stage.', null), 201);
+           return response()->json(data_res(422, 'Invalid pipeline stage.', null), 422);
         }
 
         $atsCandidate = Candidate::where('organization_id', $user->organization_id ?? 1)
@@ -7284,14 +7832,14 @@ public function show(Request $request, $id)
         $actualCandidateSource = $atsCandidate ? 'ats_candidate' : 'workassist_candidate';
 
         if ($candidateSource !== $actualCandidateSource) {
-            return response()->json(data_res(201, 'Candidate not belong to requested candidate source.', [
+          return response()->json(data_res(422, 'Candidate not belong to requested candidate source.', [
                 'requested_candidate_source' => $candidateSource,
                 'actual_candidate_source' => $actualCandidateSource,
-            ]), 201);
+            ]), 422);
         }
 
         if ($atsCandidate && $atsCandidate->status === 'inactive') {
-            return response()->json(data_res(201, 'Inactive candidate stage cannot be updated.', null), 201);
+           return response()->json(data_res(422, 'Inactive candidate stage cannot be updated.', null), 422);
         }
 
         $requestedJobSource = $request->job_source;
@@ -7306,19 +7854,19 @@ public function show(Request $request, $id)
                 ->first();
 
             if ($jobMapping) {
-                return response()->json(data_res(201, 'Job not belong to requested job source.', [
+                return response()->json(data_res(422, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_jobs_only',
                     'actual_job_source' => 'ats_posted_workassist_job',
-                ]), 201);
+                ]), 422);
             }
 
             $atsJob = JobBasicDetail::where('id', $request->job_id)->first();
 
             if (! $atsJob) {
-                return response()->json(data_res(201, 'Job not belong to requested job source.', [
+               return response()->json(data_res(422, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_jobs_only',
                     'actual_job_source' => 'workassist_job',
-                ]), 201);
+                ]), 422);
             }
 
             $resolvedJobSource = 'ats_jobs_only';
@@ -7339,9 +7887,9 @@ public function show(Request $request, $id)
                 ->first();
 
             if (! $jobMapping) {
-                return response()->json(data_res(201, 'Job not belong to requested job source.', [
+                return response()->json(data_res(422, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'ats_posted_workassist_job',
-                ]), 201);
+                ]), 422);
             }
 
             $resolvedJobSource = 'ats_posted_workassist_job';
@@ -7358,10 +7906,10 @@ public function show(Request $request, $id)
                 ->first();
 
             if ($jobMapping) {
-                return response()->json(data_res(201, 'Job not belong to requested job source.', [
+               return response()->json(data_res(422, 'Job not belong to requested job source.', [
                     'requested_job_source' => 'workassist_job',
                     'actual_job_source' => 'ats_posted_workassist_job',
-                ]), 201);
+                ]), 422);
             }
 
             $resolvedJobSource = 'workassist_job';

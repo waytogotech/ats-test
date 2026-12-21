@@ -683,18 +683,6 @@ $candidateWasExisting =
 
 
 
-                // Normalize split experience using the existing decimal-years format.
-                foreach (['total_experience', 'relevant_experience'] as $field) {
-                    $year = $professional[$field . '_year'] ?? null;
-                    $month = $professional[$field . '_month'] ?? null;
-                    $decimal = $professional[$field] ?? null;
-                    if ($year !== null && $year !== '') {
-                        $professional[$field] = round((int) $year + (int) $month / 12, 2);
-                    } elseif ($month !== null && $month !== '' && ($decimal === null || $decimal === '' || floor((float) $decimal) === (float) $decimal)) {
-                        $professional[$field] = round((float) $decimal + (int) $month / 12, 2);
-                    }
-                }
-
                 $professionalData = [
 
                     'current_job_title' =>
@@ -919,18 +907,6 @@ $candidateWasExisting =
 
 
 
-                // Preserve existing values when the parser supplies no new data.
-                foreach (['variable_pay', 'compensation_benefits', 'other_benefits', 'performance_ratings', 'reason_for_job_change'] as $field) {
-                    if (! array_key_exists($field, $professional)) {
-                        continue;
-                    }
-                    $value = $professional[$field];
-                    if ($candidateWasExisting && ($value === null || $value === '' || $value === [])) {
-                        continue;
-                    }
-                    $professionalData[$field] = $value;
-                }
-
                 if (
 
                     ! $candidateWasExisting
@@ -958,24 +934,6 @@ $candidateWasExisting =
                 }
 
 
-
-                // Replace previous experiences only when new history is available.
-                if (! empty($parsed['previous_experiences'])) {
-                    $candidate->previousExperiences()->delete();
-
-                    foreach ($parsed['previous_experiences'] as $previous) {
-                        $experience = $previous['experience'] ?? null;
-                        if (isset($previous['experience_year']) || isset($previous['experience_month'])) {
-                            $experience = round((int) ($previous['experience_year'] ?? 0) + (int) ($previous['experience_month'] ?? 0) / 12, 2);
-                        }
-
-                        $candidate->previousExperiences()->create([
-                            'company_name' => $previous['company_name'],
-                            'job_title' => $previous['job_title'],
-                            'experience' => $experience,
-                        ]);
-                    }
-                }
 
                 /*
 
@@ -1792,11 +1750,10 @@ DB::afterCommit(function () use (
 
     private function candidateOwnershipAuditSnapshot(Candidate $candidate): array
     {
-        $candidate = $candidate->fresh()->load(['professionalDetail', 'skills', 'tags', 'resumes', 'previousExperiences']);
+        $candidate = $candidate->fresh()->load(['professionalDetail', 'skills', 'tags', 'resumes']);
         return [
             'candidate' => $candidate->getAttributes(),
             'professional_details' => $candidate->professionalDetail?->getAttributes(),
-            'previous_experiences' => $candidate->previousExperiences->map(fn ($previous) => $previous->only(['company_name', 'job_title', 'experience']))->sortBy(fn ($previous) => json_encode($previous))->values()->all(),
             'skills' => $candidate->skills->pluck('skill_name')->sort()->values()->all(),
             'tags' => $candidate->tags->pluck('tag_name')->sort()->values()->all(),
             'resume_ids' => $candidate->resumes->pluck('id')->sort()->values()->all(),

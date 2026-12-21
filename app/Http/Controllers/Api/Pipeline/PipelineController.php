@@ -1890,24 +1890,35 @@ class PipelineController extends Controller
         return $errors;
     }
 
-    private function checkDuplicateStages(array $stages)
-    {
-        $slugs = [];
+   private function checkDuplicateStages(array $stages)
+{
+    $slugs = [];
 
-        foreach ($stages as $stage) {
-            $slug = Str::slug($stage['name'], '_');
+    foreach ($stages as $stage) {
 
-            if (in_array($slug, $slugs)) {
-                return response()->json(data_res(201, Config::get('api_messages.invalid'), [
-                    'stages' => ['Duplicate stage name found: '.$stage['name']],
-                ]), 201);
-            }
+        $slug = Str::slug($stage['name'], '_');
 
-            $slugs[] = $slug;
+        if (in_array($slug, $slugs)) {
+
+            return response()->json(
+                data_res(
+                    422,
+                    Config::get('api_messages.invalid'),
+                    [
+                        'stages' => [
+                            'Duplicate stage name found: '.$stage['name']
+                        ],
+                    ]
+                ),
+                422
+            );
         }
 
-        return null;
+        $slugs[] = $slug;
     }
+
+    return null;
+}
 
     private function hasUnchangedPipelineStages(Pipeline $pipeline, $submittedStages): bool
     {
@@ -2207,18 +2218,19 @@ class PipelineController extends Controller
                     false
                 );
             });
-            if ($validator->fails()) {
-                DB::rollBack();
+          if ($validator->fails()) {
 
-                return response()->json(
-                    data_res(
-                        201,
-                        Config::get('api_messages.invalid'),
-                        $validator->errors()
-                    ),
-                    201
-                );
-            }
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            Config::get('api_messages.invalid'),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
             $duplicateCheck = $this->checkDuplicateStages($request->stages);
 
@@ -2418,6 +2430,29 @@ class PipelineController extends Controller
             );
 
             DB::commit();
+            Log::info('Pipeline create verification', [
+
+    'pipeline_id' => $pipeline->id,
+
+    'pipeline_name' => $pipeline->name,
+
+    'organization_id' => $organizationId,
+
+    'company_id' => $companyId,
+
+    'database' => $pipeline->getConnection()->getDatabaseName(),
+
+    'transaction_database' => DB::connection()->getDatabaseName(),
+
+    'transaction_level' => DB::transactionLevel(),
+
+    'record_exists' => $pipeline->getConnection()
+        ->table('ats_pipelines')
+        ->useWritePdo()
+        ->where('id', $pipeline->id)
+        ->exists(),
+
+]);
 
             return response()->json(
                 data_res(
@@ -3542,6 +3577,23 @@ class PipelineController extends Controller
     public function board(Request $request)
     {
         try {
+            $boardStartTime = microtime(true);
+$boardLastTime = $boardStartTime;
+$boardTimings = [];
+
+$markBoardTime = function ($section) use (
+    &$boardLastTime,
+    &$boardTimings
+) {
+    $currentTime = microtime(true);
+
+    $boardTimings[$section] = round(
+        ($currentTime - $boardLastTime) * 1000,
+        2
+    );
+
+    $boardLastTime = $currentTime;
+};
             $user = $request->user();
             $organizationId = $user->organization_id ?? 1;
 
@@ -3763,11 +3815,17 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $allPipelineJobs = JobBasicDetail::query()
-                ->with([
-                    'companyDetail.company',
-                    'jobLocation',
-                ])
+           $allPipelineJobs = JobBasicDetail::query()
+    ->select([
+        'id',
+        'recruiter_id',
+        'job_title',
+        'num_open_position',
+    ])
+    ->with([
+        'companyDetail.company',
+        'jobLocation',
+    ])
                 ->whereIn('id', $pipelineMappings->keys()->all())
                 ->whereIn(
                     'recruiter_id',
@@ -4018,12 +4076,11 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $jobOptionsAll = $ownPipelineJobs
-                ->map(function ($job) use (
-                    $pipelineMappings,
-                    $pipelineRecordsById,
-                    $wayToGoPipelineId
-                ) {
+         $jobOptionsAll = $ownPipelineJobs
+    ->map(function ($job) use (
+        $pipelineMappings,
+        $wayToGoPipelineId
+    ) {
 
                     $mapping = $pipelineMappings->get($job->id);
 
@@ -4033,9 +4090,6 @@ class PipelineController extends Controller
                         ? $wayToGoPipelineId
                         : $mappedPipelineId;
 
-                    $pipeline = $pipelineRecordsById->get(
-                        $effectivePipelineId
-                    );
 
                     $companyId = (int) (
                         $job->companyDetail?->company_id ?? 0
@@ -4500,27 +4554,13 @@ class PipelineController extends Controller
 
             // END: SELECTED JOB DETAILS
 
-            $mappingQuery = CandidatePipelineMapping::with([
-                'candidate:id,organization_id,created_by,full_name,email,mobile_country_code,mobile_number,current_location,status,created_at',
-                'candidate.creator:id,first_name,last_name,email,mobile_number',
-                'candidate.professionalDetail:candidate_id,current_job_title,current_company,total_experience',
-                'candidate.resumes:id,candidate_id,file_name,file_path',
-                'job:id,job_title,slug',
-                'pipeline:id,organization_id,name,description,is_default,status',
-                'pipelineStage:id,pipeline_id,name,slug,sort_order,is_required,is_email_approval_stage,requires_email_approval,requires_email_approval_completion,requires_interview_schedule,requires_interview_completion,is_rejection_stage,is_hired_stage,is_offer_stage,requires_offer_completion,status',                'creator:id,first_name,last_name,email,mobile_number',
-                'interviews:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
-                'offers:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
-                'recruitmentStatusUpdatedBy:id,first_name,last_name',
-                'latestActivity.actor:id,first_name,last_name,email',
-                'latestActivity.fromStage:id,name,slug',
-                'latestActivity.toStage:id,name,slug',
-                'activities.actor:id,first_name,last_name,email',
-                'activities.fromStage:id,name,slug',
-                'activities.toStage:id,name,slug',
-            ])
-                ->withCount('activities')
-                ->whereIn('pipeline_id', $pipelineIdsForBoard)
-                ->where('status', 'active');
+          $mappingQuery = CandidatePipelineMapping::with([
+    'candidate:id,organization_id,created_by,full_name,email,mobile_country_code,mobile_number,current_location,status,created_at',
+    'candidate.professionalDetail:candidate_id,current_job_title,current_company,total_experience',
+    'job:id,job_title,slug',
+])
+    ->whereIn('pipeline_id', $pipelineIdsForBoard)
+    ->where('status', 'active');
             // START: CANDIDATE BOARD JOB SCOPE
 
             $mappingQuery->where(function ($query) use ($boardJobOptions) {
@@ -4666,86 +4706,8 @@ class PipelineController extends Controller
             }
 
             $mappings = $mappingQuery->get();
-
-            /*
-            |--------------------------------------------------------------------------
-            | Candidate CV Approvals For Board Candidates
-            |--------------------------------------------------------------------------
-            */
-
-            $atsCandidateIdsForCvApproval = $mappings
-                ->where('candidate_source', 'ats_candidate')
-                ->pluck('candidate_id')
-                ->filter()
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values()
-                ->toArray();
-
-            $workassistCandidateIdsForCvApproval = $mappings
-                ->where('candidate_source', 'workassist_candidate')
-                ->pluck('external_candidate_id')
-                ->filter()
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values()
-                ->toArray();
-
-            $cvApprovalsByKey = collect();
-
-            if (
-                ! empty($atsCandidateIdsForCvApproval)
-                ||
-                ! empty($workassistCandidateIdsForCvApproval)
-            ) {
-                $cvApprovalsByKey = AtsCandidateCvApproval::query()
-                    ->with([
-                        'requester:id,first_name,last_name,email',
-                        'reviewer:id,first_name,last_name,email',
-                    ])
-                    ->where('organization_id', $organizationId)
-                    ->where(function ($q) use (
-                        $atsCandidateIdsForCvApproval,
-                        $workassistCandidateIdsForCvApproval
-                    ) {
-                        if (! empty($atsCandidateIdsForCvApproval)) {
-                            $q->where(function ($atsQ) use ($atsCandidateIdsForCvApproval) {
-                                $atsQ->where('candidate_source', 'ats_candidate')
-                                    ->whereIn('candidate_id', $atsCandidateIdsForCvApproval);
-                            });
-                        }
-
-                        if (! empty($workassistCandidateIdsForCvApproval)) {
-                            $method = ! empty($atsCandidateIdsForCvApproval)
-                                ? 'orWhere'
-                                : 'where';
-
-                            $q->{$method}(function ($waQ) use ($workassistCandidateIdsForCvApproval) {
-                                $waQ->where('candidate_source', 'workassist_candidate')
-                                    ->whereIn('external_candidate_id', $workassistCandidateIdsForCvApproval);
-                            });
-                        }
-                    })
-                    ->orderBy('id')
-                    ->get()
-                    ->keyBy(function ($approval) {
-                        $candidateKey = $approval->candidate_source === 'ats_candidate'
-                            ? (int) $approval->candidate_id
-                            : (int) $approval->external_candidate_id;
-
-                        $jobKey = $approval->job_source === 'workassist_job'
-                            ? (int) $approval->external_job_id
-                            : (int) $approval->job_id;
-
-                        return $approval->candidate_source
-                            .'|'
-                            .$candidateKey
-                            .'|'
-                            .$approval->job_source
-                            .'|'
-                            .$jobKey;
-                    });
-            }
+$markBoardTime('masters_and_mapping_query');
+           
 
             $externalJobIds = $mappings
                 ->where('job_source', 'workassist_job')
@@ -4794,6 +4756,7 @@ class PipelineController extends Controller
                         ->keyBy('id');
                 }
             }
+            $markBoardTime('workassist_external_apis');
 
             // START: PIPELINE BOARD COMMON SEARCH
 
@@ -4948,6 +4911,114 @@ class PipelineController extends Controller
             }
 
             // END: PIPELINE BOARD COMMON SEARCH
+            $markBoardTime('candidate_search');
+        $mappings->loadMissing([
+    'candidate.resumes:id,candidate_id,file_name,file_path',
+    'pipeline:id,organization_id,name,description,is_default,status',
+    'pipelineStage:id,pipeline_id,name,slug,sort_order,is_required,is_email_approval_stage,requires_email_approval,requires_email_approval_completion,requires_interview_schedule,requires_interview_completion,is_rejection_stage,is_hired_stage,is_offer_stage,requires_offer_completion,status',
+    'creator:id,first_name,last_name,email,mobile_number',
+    'interviews:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
+    'offers:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
+    'recruitmentStatusUpdatedBy:id,first_name,last_name',
+    'latestActivity.actor:id,first_name,last_name,email',
+    'latestActivity.fromStage:id,name,slug',
+    'latestActivity.toStage:id,name,slug',
+    'activities.actor:id,first_name,last_name,email',
+    'activities.fromStage:id,name,slug',
+    'activities.toStage:id,name,slug',
+]);
+$markBoardTime('candidate_relations');
+ /*
+            |--------------------------------------------------------------------------
+            | Candidate CV Approvals For Board Candidates
+            |--------------------------------------------------------------------------
+            */
+
+            $atsCandidateIdsForCvApproval = $mappings
+                ->where('candidate_source', 'ats_candidate')
+                ->pluck('candidate_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->toArray();
+
+            $workassistCandidateIdsForCvApproval = $mappings
+                ->where('candidate_source', 'workassist_candidate')
+                ->pluck('external_candidate_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->toArray();
+
+            $cvApprovalsByKey = collect();
+
+            if (
+                ! empty($atsCandidateIdsForCvApproval)
+                ||
+                ! empty($workassistCandidateIdsForCvApproval)
+            ) {
+           $cvApprovalsByKey = AtsCandidateCvApproval::query()
+    ->with([
+        'requester:id,first_name,last_name,email',
+        'reviewer:id,first_name,last_name,email',
+    ])
+    ->where('organization_id', $organizationId)
+    ->whereIn('job_source', [
+        'ats_jobs_only',
+        'ats_posted_workassist_job',
+    ])
+    ->whereIn(
+        'job_id',
+        $mappings->pluck('job_id')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all()
+    )
+                    ->where(function ($q) use (
+                        $atsCandidateIdsForCvApproval,
+                        $workassistCandidateIdsForCvApproval
+                    ) {
+                        if (! empty($atsCandidateIdsForCvApproval)) {
+                            $q->where(function ($atsQ) use ($atsCandidateIdsForCvApproval) {
+                                $atsQ->where('candidate_source', 'ats_candidate')
+                                    ->whereIn('candidate_id', $atsCandidateIdsForCvApproval);
+                            });
+                        }
+
+                        if (! empty($workassistCandidateIdsForCvApproval)) {
+                            $method = ! empty($atsCandidateIdsForCvApproval)
+                                ? 'orWhere'
+                                : 'where';
+
+                            $q->{$method}(function ($waQ) use ($workassistCandidateIdsForCvApproval) {
+                                $waQ->where('candidate_source', 'workassist_candidate')
+                                    ->whereIn('external_candidate_id', $workassistCandidateIdsForCvApproval);
+                            });
+                        }
+                    })
+                    ->orderBy('id')
+                    ->get()
+                    ->keyBy(function ($approval) {
+                        $candidateKey = $approval->candidate_source === 'ats_candidate'
+                            ? (int) $approval->candidate_id
+                            : (int) $approval->external_candidate_id;
+
+                        $jobKey = $approval->job_source === 'workassist_job'
+                            ? (int) $approval->external_job_id
+                            : (int) $approval->job_id;
+
+                        return $approval->candidate_source
+                            .'|'
+                            .$candidateKey
+                            .'|'
+                            .$approval->job_source
+                            .'|'
+                            .$jobKey;
+                    });
+            }
             $pipelineCandidatesCount = CandidatePipelineMapping::select(
                 'pipeline_id',
                 DB::raw('COUNT(*) as total_candidates')
@@ -5002,20 +5073,17 @@ class PipelineController extends Controller
                     if ($request->filled('pipeline_stage_id') && (int) $stage->id !== (int) $request->pipeline_stage_id) {
                         continue;
                     }
-
-                    $stagePool->push([
-                        'stage_key' => $stage->slug,
-                        'stage_id' => $stage->id,
-                        'stage_name' => $stage->name,
-                        'stage_slug' => $stage->slug,
-                        'sort_order' => $stage->sort_order,
-                        'is_required' => $stage->is_required,
-                        'status' => $stage->status,
-                        'pipeline_id' => $pipe->id,
-                        'pipeline_name' => $pipe->name,
-                        'pipeline_description' => $pipe->description,
-                        'pipeline_is_default' => $pipe->is_default,
-                    ]);
+$stagePool->push([
+    'stage_key' => $stage->slug,
+    'stage_id' => $stage->id,
+    'stage_name' => $stage->name,
+    'stage_slug' => $stage->slug,
+    'sort_order' => $stage->sort_order,
+    'is_required' => $stage->is_required,
+    'status' => $stage->status,
+    'pipeline_id' => $pipe->id,
+    'pipeline_name' => $pipe->name,
+]);
                 }
             }
 
@@ -5057,17 +5125,31 @@ class PipelineController extends Controller
                 ->orderByDesc('id')
                 ->get()
                 ->groupBy('candidate_pipeline_mapping_id');
+                $markBoardTime('approvals_and_pipeline_master');
 
-            $boardEmailFlags = function ($mapping, $stage) use ($emailApprovalsByMapping) {
-                $isEmailApprovalStage =
-                    $this->isEmailApprovalStage($stage)
-                    && in_array(
-                        $mapping->job_source,
-                        ['ats_jobs_only', 'ats_posted_workassist_job'],
-                        true
-                    );
+          $boardEmailFlags = function ($mapping, $stage) use ($emailApprovalsByMapping) {
+    $isEmailApprovalStage =
+        $this->isEmailApprovalStage($stage)
+        && in_array(
+            $mapping->job_source,
+            ['ats_jobs_only', 'ats_posted_workassist_job'],
+            true
+        );
 
-                $approval = null;
+    if (! $isEmailApprovalStage) {
+        return [
+            'is_email_approval_stage' => false,
+            'requires_email_approval' => false,
+            'requires_email_approval_completion' => false,
+            'email_approval_status' => null,
+            'is_email_approval_completed' => false,
+            'is_email_approval_rejected' => false,
+            'is_email_approval_skipped' => false,
+            'is_approval_condition_met' => false,
+        ];
+    }
+
+    $approval = null;
                 $isFinalized = false;
 
                 if ($isEmailApprovalStage) {
@@ -5113,7 +5195,11 @@ class PipelineController extends Controller
             };
 
             $emailDetailsCache = [];
-            $formatEmailApproval = function ($mapping, $stage) use ($emailApprovalsByMapping, $pipelineRecords, &$emailDetailsCache) {
+          $formatEmailApproval = function ($mapping, $stage) use (
+    $emailApprovalsByMapping,
+    $pipelineRecordsById,
+    &$emailDetailsCache
+) {
 
                 if (
                     ! $stage ||
@@ -5170,10 +5256,27 @@ class PipelineController extends Controller
                 $conditionMet = $started && ! $skipped && ! $isRejected && $recipients->isNotEmpty()
                     && ($required > 0 ? $mandatoryApproved === $required : $allEmailsSent);
 
-                $nextStage = $pipelineRecords->firstWhere('id', (int) $mapping->pipeline_id)
-                    ?->stages->where('status', 'active')
-                    ->filter(fn ($item) => $item->sort_order > $stage->sort_order)
-                    ->sortBy([['sort_order', 'asc'], ['id', 'asc']])->first();
+         $nextStage = null;
+
+if (
+    ($completed || $skipped)
+    && $current
+    && $mapping->status === 'active'
+    && ! $mapping->is_process_completed
+) {
+    $nextStage = $pipelineRecordsById
+        ->get((int) $mapping->pipeline_id)
+        ?->stages->where('status', 'active')
+        ->filter(
+            fn ($item) =>
+                $item->sort_order > $stage->sort_order
+        )
+        ->sortBy([
+            ['sort_order', 'asc'],
+            ['id', 'asc'],
+        ])
+        ->first();
+}
                 // Match the same current/next stage requirements used by automatic movement.
                 $canMoveNext = ($completed || $skipped)
                     && $current
@@ -5270,8 +5373,30 @@ class PipelineController extends Controller
                 ];
             };
 
-            $formatCandidate = function ($mapping) use ($workassistCandidatesById, $workassistJobsById, $pipelineRecords, $cvApprovalsByKey, $isSuperAdmin, $organizationId, $formatEmailApproval, $boardEmailFlags, $boardProcessFlags) {
-                $resume = $mapping->candidate?->resumes?->first();
+$boardStagesByPipelineId = $pipelineRecords->mapWithKeys(
+    function ($pipeline) {
+        return [
+            (int) $pipeline->id => $pipeline->stages
+                ->filter(function ($stage) use ($pipeline) {
+                    return $pipeline->status === 'inactive'
+                        || $stage->status === 'active';
+                })
+                ->sortBy('sort_order')
+                ->values(),
+        ];
+    }
+);
+$formatCandidate = function ($mapping) use (
+    $workassistCandidatesById,
+    $workassistJobsById,
+    $pipelineRecordsById,
+    $boardStagesByPipelineId,
+    $cvApprovalsByKey,
+    $formatEmailApproval,
+    $boardEmailFlags,
+    $boardProcessFlags
+) {
+            $resume = $mapping->candidate?->resumes?->first();
 
                 $waCandidate = $mapping->external_candidate_id
                     ? $workassistCandidatesById->get($mapping->external_candidate_id)
@@ -5280,8 +5405,9 @@ class PipelineController extends Controller
                 $waJob = $mapping->external_job_id
                     ? $workassistJobsById->get($mapping->external_job_id)
                     : null;
-
-                $candidatePipeline = $pipelineRecords->firstWhere('id', (int) $mapping->pipeline_id);
+$candidatePipeline = $pipelineRecordsById->get(
+    (int) $mapping->pipeline_id
+);
 
                 $cvApprovalCandidateKey = $mapping->candidate_source === 'ats_candidate'
                     ? (int) $mapping->candidate_id
@@ -5303,15 +5429,15 @@ class PipelineController extends Controller
 
                 $pipelineStages = collect();
 
-                if ($candidatePipeline) {
-                    $pipelineStages = $candidatePipeline->stages
-                        ->filter(function ($stage) use ($candidatePipeline) {
-                            return $candidatePipeline->status === 'inactive'
-                                || $stage->status === 'active';
-                        })
-                        ->sortBy('sort_order')
-                        ->values()
-                        ->map(function ($stage) use ($mapping, $formatEmailApproval, $boardEmailFlags, $boardProcessFlags) {
+               if ($candidatePipeline) {
+    $pipelineStages = $boardStagesByPipelineId
+        ->get((int) $mapping->pipeline_id, collect())
+        ->map(function ($stage) use (
+            $mapping,
+            $formatEmailApproval,
+            $boardEmailFlags,
+            $boardProcessFlags
+        ) {
                             $emailApprovalDetails = $formatEmailApproval($mapping, $stage);
 
                             return [
@@ -5601,7 +5727,7 @@ class PipelineController extends Controller
 
                     'stage_name' => $mapping->pipelineStage?->name,
 
-                    'activity_history_count' => (int) ($mapping->activities_count ?? 0),
+                   'activity_history_count' => $activityHistory->count(),
                     'activity_history' => $activityHistory,
                     'notes_count' => $notes->count(),
                     'notes' => $notes,
@@ -5648,15 +5774,7 @@ class PipelineController extends Controller
                     'added_on_display' => $mapping->created_at
                         ? Carbon::parse($mapping->created_at)->format('M d')
                         : null,
-
-                    'audit_log' => $isSuperAdmin
-                        ? AuditLogService::getEntityLog(
-                            organizationId: $organizationId,
-                            module: 'candidate_pipeline_mappings',
-                            entityType: 'candidate_pipeline_mapping',
-                            entityId: $mapping->id
-                        )
-                        : null,
+'audit_log' => null,
                 ];
             };
 
@@ -5699,7 +5817,9 @@ class PipelineController extends Controller
                 ];
             })->values();
 
-            return response()->json(data_res(200, 'Pipeline board fetched successfully.', [
+          $markBoardTime('candidate_and_stage_formatting');
+
+$response = response()->json(data_res(200, 'Pipeline board fetched successfully.', [
                 'master_data' => [
                     ...($isSuperAdmin ? [
                         'users' => $masterUsers,
@@ -5773,11 +5893,28 @@ class PipelineController extends Controller
                     'avg_time_to_hire' => null,
                     'conversion_rate' => null,
                 ],
+    'stages' => $stages,
+]), 200);
 
-                'stages' => $stages,
-            ]), 200);
+$markBoardTime('json_response_encoding');
 
-        } catch (Exception $e) {
+Log::info('PIPELINE_BOARD_PERFORMANCE', [
+    'total_time_ms' => round(
+        (microtime(true) - $boardStartTime) * 1000,
+        2
+    ),
+    'total_candidates' => $mappings->count(),
+    'total_stages' => $stages->count(),
+    'response_size_mb' => round(
+        strlen($response->getContent()) / 1048576,
+        2
+    ),
+    'timings_ms' => $boardTimings,
+]);
+
+return $response;
+
+} catch (Exception $e) {
             Log::error('Pipeline board error: '.$e->getMessage(), [
                 'line' => $e->getLine(),
                 'file' => $e->getFile(),

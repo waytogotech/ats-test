@@ -11,6 +11,7 @@ use App\Models\User;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\Offer\AtsOffer;
+use App\Models\Job\AtsJobApplication;
 
 class CandidatePipelineMapping extends Model
 {
@@ -30,6 +31,12 @@ class CandidatePipelineMapping extends Model
         'stage',
         'status',
         'created_by',
+        'recruitment_status',
+'is_process_completed',
+'process_completed_at',
+'recruitment_status_updated_by',
+'recruitment_status_updated_at',
+'recruitment_remarks',
     ];
 
     protected $casts = [
@@ -51,6 +58,13 @@ class CandidatePipelineMapping extends Model
     {
         return $this->belongsTo(User::class, 'created_by');
     }
+    public function atsApplication()
+{
+    return $this->hasOne(
+        AtsJobApplication::class,
+        'candidate_pipeline_mapping_id'
+    );
+}
     public function recruitmentStatusUpdatedBy()
 {
     return $this->belongsTo(

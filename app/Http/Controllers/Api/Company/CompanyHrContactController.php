@@ -2679,13 +2679,13 @@ public function hrMaster(
             ]
         );
 
-        if ($validator->fails()) {
-            return response()->json([
-                'status' => 422,
-                'message' => 'Invalid data provided.',
-                'data' => $validator->errors(),
-            ], 422);
-        }
+    if ($validator->fails()) {
+    return response()->json([
+        'status' => 422,
+        'message' => $validator->errors()->first(),
+        'data' => $validator->errors(),
+    ], 422);
+}
 
         $comment = AtsCompanyHrComment::create([
             'hr_contact_id' => $hr->id,
@@ -2798,12 +2798,11 @@ public function hrMaster(
             );
         }
 
-        return response()->json([
-            'status' => 201,
-            'message' => 'Comment added successfully.',
-            'data' => $this->formatHrComment($comment),
-        ], 201);
-
+      return response()->json([
+    'status' => 200,
+    'message' => 'Comment added successfully.',
+    'data' => $this->formatHrComment($comment),
+], 200);
     } catch (\Throwable $e) {
 
         report($e);
@@ -2837,12 +2836,16 @@ public function comments(
             ]
         );
 
-        if ($validator->fails()) {
-            return response()->json(
-                data_res(422, 'Invalid data provided.', $validator->errors()),
-                422
-            );
-        }
+     if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         $company = AtsCompany::query()
             ->select(['id', 'company_name'])

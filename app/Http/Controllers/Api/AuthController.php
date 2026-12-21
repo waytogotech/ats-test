@@ -17,127 +17,127 @@ use Illuminate\Support\Facades\Storage;
 
 class AuthController extends Controller
 {
-        public function login(LoginRequest $request)
-        {
-            $user = User::where('mobile_country_code', $request->mobile_country_code)
-                ->where('mobile_number', $request->mobile_number)
-                ->first();
+        // public function login(LoginRequest $request)
+        // {
+        //     $user = User::where('mobile_country_code', $request->mobile_country_code)
+        //         ->where('mobile_number', $request->mobile_number)
+        //         ->first();
     
-            if (! $user || ! Hash::check($request->password, $user->password)) {
-                throw ValidationException::withMessages([
-                    'mobile_number' => ['Invalid mobile number or password.'],
-                ]);
-            }
+        //     if (! $user || ! Hash::check($request->password, $user->password)) {
+        //         throw ValidationException::withMessages([
+        //             'mobile_number' => ['Invalid mobile number or password.'],
+        //         ]);
+        //     }
     
-            if ($user->status !== 'active') {
-                return response()->json([
-                    'message' => 'Your account is inactive.',
-                ], 403);
-            }
+        //     if ($user->status !== 'active') {
+        //         return response()->json([
+        //             'message' => 'Your account is inactive.',
+        //         ], 403);
+        //     }
     
-            // $otp = random_int(100000, 999999);
-            $otp = "123456";
+        //     // $otp = random_int(100000, 999999);
+        //     $otp = "123456";
     
-            LoginOtp::where('user_id', $user->id)
-                ->whereNull('verified_at')
-                ->delete();
+        //     LoginOtp::where('user_id', $user->id)
+        //         ->whereNull('verified_at')
+        //         ->delete();
     
-            LoginOtp::create([
-                'user_id' => $user->id,
-                'mobile_country_code' => $user->mobile_country_code,
-                'mobile_number' => $user->mobile_number,
-                'otp' => Hash::make((string) $otp),
-                'expires_at' => now()->addMinutes(5),
-            ]);
+        //     LoginOtp::create([
+        //         'user_id' => $user->id,
+        //         'mobile_country_code' => $user->mobile_country_code,
+        //         'mobile_number' => $user->mobile_number,
+        //         'otp' => Hash::make((string) $otp),
+        //         'expires_at' => now()->addMinutes(5),
+        //     ]);
     
-            logger()->info('ATS Login OTP', [
-                'mobile' => $user->mobile_country_code . $user->mobile_number,
-                'otp' => $otp,
-            ]);
+        //     logger()->info('ATS Login OTP', [
+        //         'mobile' => $user->mobile_country_code . $user->mobile_number,
+        //         'otp' => $otp,
+        //     ]);
     
-            return response()->json([
-                'message' => 'OTP sent successfully.',
-                'otp_expires_in_minutes' => 5,
-            ]);
-        }
+        //     return response()->json([
+        //         'message' => 'OTP sent successfully.',
+        //         'otp_expires_in_minutes' => 5,
+        //     ]);
+        // }
         
-//         public function login(LoginRequest $request)
-// {
-//     $user = User::where('mobile_country_code', $request->mobile_country_code)
-//         ->where('mobile_number', $request->mobile_number)
-//         ->first();
+        public function login(LoginRequest $request)
+{
+    $user = User::where('mobile_country_code', $request->mobile_country_code)
+        ->where('mobile_number', $request->mobile_number)
+        ->first();
 
-//     if (! $user || ! Hash::check($request->password, $user->password)) {
-//         throw ValidationException::withMessages([
-//             'mobile_number' => ['Invalid mobile number or password.'],
-//         ]);
-//     }
+    if (! $user || ! Hash::check($request->password, $user->password)) {
+        throw ValidationException::withMessages([
+            'mobile_number' => ['Invalid mobile number or password.'],
+        ]);
+    }
 
-//     if ($user->status !== 'active') {
-//         return response()->json([
-//             'message' => 'Your account is inactive.',
-//         ], 403);
-//     }
+    if ($user->status !== 'active') {
+        return response()->json([
+            'message' => 'Your account is inactive.',
+        ], 403);
+    }
 
-//     // $otp = random_int(100000, 999999);
-//     $otp = (string) random_int(100000, 999999);
+    // $otp = random_int(100000, 999999);
+    $otp = (string) random_int(100000, 999999);
 
-//     LoginOtp::where('user_id', $user->id)
-//         ->whereNull('verified_at')
-//         ->delete();
+    LoginOtp::where('user_id', $user->id)
+        ->whereNull('verified_at')
+        ->delete();
 
-//     LoginOtp::create([
-//         'user_id' => $user->id,
-//         'mobile_country_code' => $user->mobile_country_code,
-//         'mobile_number' => $user->mobile_number,
-//         'otp' => Hash::make((string) $otp),
-//         'expires_at' => now()->addMinutes(5),
-//     ]);
+    LoginOtp::create([
+        'user_id' => $user->id,
+        'mobile_country_code' => $user->mobile_country_code,
+        'mobile_number' => $user->mobile_number,
+        'otp' => Hash::make((string) $otp),
+        'expires_at' => now()->addMinutes(5),
+    ]);
 
-//     // Send OTP using Workassist live SMS API
-//     $payload = [
-//         "apikey"     => config('services.edumarc.api_key'),
-//         "number"     => [$user->mobile_number],
-//         "message"    => "Dear User, Your verification code is {$otp}. PLEASE DO NOT SHARE IT WITH ANYONE. Thank you. Team Workassist. WRKAST",
-//         "templateId" => "1707165303280010923",
-//         "senderId"   => "WRKAST"
-//     ];
+    // Send OTP using Workassist live SMS API
+    $payload = [
+        "apikey"     => config('services.edumarc.api_key'),
+        "number"     => [$user->mobile_number],
+        "message"    => "Dear User, Your verification code is {$otp}. PLEASE DO NOT SHARE IT WITH ANYONE. Thank you. Team Workassist. WRKAST",
+        "templateId" => "1707165303280010923",
+        "senderId"   => "WRKAST"
+    ];
 
-//     $ch = curl_init("https://smsapi.edumarcsms.com/api/v1/sendsms");
+    $ch = curl_init("https://smsapi.edumarcsms.com/api/v1/sendsms");
 
-//     curl_setopt_array($ch, [
-//         CURLOPT_RETURNTRANSFER => true,
-//         CURLOPT_MAXREDIRS      => 10,
-//         CURLOPT_TIMEOUT        => 30,
-//         CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
-//         CURLOPT_POST           => true,
-//         CURLOPT_POSTFIELDS     => json_encode($payload),
-//         CURLOPT_HTTPHEADER     => ["Content-Type: application/json"],
-//     ]);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_MAXREDIRS      => 10,
+        CURLOPT_TIMEOUT        => 30,
+        CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => json_encode($payload),
+        CURLOPT_HTTPHEADER     => ["Content-Type: application/json"],
+    ]);
 
-//     $response = curl_exec($ch);
-//     $error = curl_error($ch);
-//     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $response = curl_exec($ch);
+    $error = curl_error($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 
-//     curl_close($ch);
+    curl_close($ch);
 
-//     if ($error || $httpCode < 200 || $httpCode >= 300) {
-//         logger()->error('ATS Login OTP SMS sending failed', [
-//             'error' => $error,
-//             'http_code' => $httpCode,
-//         ]);
-//     } else {
-//         logger()->info('ATS Login OTP SMS API response', [
-//             'http_code' => $httpCode,
-//             'response' => $response,
-//         ]);
-//     }
+    if ($error || $httpCode < 200 || $httpCode >= 300) {
+        logger()->error('ATS Login OTP SMS sending failed', [
+            'error' => $error,
+            'http_code' => $httpCode,
+        ]);
+    } else {
+        logger()->info('ATS Login OTP SMS API response', [
+            'http_code' => $httpCode,
+            'response' => $response,
+        ]);
+    }
 
-//     return response()->json([
-//         'message' => 'OTP sent successfully.',
-//         'otp_expires_in_minutes' => 5,
-//     ]);
-// }
+    return response()->json([
+        'message' => 'OTP sent successfully.',
+        'otp_expires_in_minutes' => 5,
+    ]);
+}
 
  public function verifyOtp(VerifyOtpRequest $request)
 {

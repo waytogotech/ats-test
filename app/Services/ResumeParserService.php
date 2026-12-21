@@ -118,21 +118,7 @@ class ResumeParserService
         | behavior needs to change.
         |--------------------------------------------------------------------------
         */
-        if (config('services.openai.resume_parsing_enabled', false)) {
-            try {
-                $parsedData = app(ExternalResumeParserService::class)->parse($resumeText);
-            } catch (Throwable $exception) {
-                if (!config('services.openai.resume_fallback', true)) {
-                    throw $exception;
-                }
-                \Illuminate\Support\Facades\Log::warning('OpenAI resume parsing fallback', [
-                    'exception_type' => get_class($exception),
-                ]);
-                $parsedData = $this->parseResumeText($resumeText);
-            }
-        } else {
-            $parsedData = $this->parseResumeText($resumeText);
-        }
+        $parsedData = $this->parseResumeText($resumeText);
 
         $parsedData['professional_details'] += [
             'variable_pay' => null,
@@ -185,6 +171,11 @@ class ResumeParserService
     private function parseResumeText(string $resumeText): array
     {
         $resumeText = $this->normalizeText($resumeText);
+        // Canonicalize complete section headings, not their content.
+        $resumeText = preg_replace('/^[ \t]*CAREER OBJECTIVES[ \t]*:?[ \t]*$/mi', 'CAREER OBJECTIVE', $resumeText) ?? $resumeText;
+        $resumeText = preg_replace('/^[ \t]*EDUCATIONAL QUALIFICATION[ \t]*:?[ \t]*$/mi', 'EDUCATIONAL QUALIFICATIONS', $resumeText) ?? $resumeText;
+        $resumeText = preg_replace('/^[ \t]*H\.S\.C\.?(?=\s|$)/mi', 'HSC', $resumeText) ?? $resumeText;
+        $resumeText = preg_replace('/^[ \t]*S\.S\.C\.?(?=\s|$)/mi', 'SSC', $resumeText) ?? $resumeText;
         $resumeText = preg_replace('/^[ \t]*(?:[A-Z][A-Z &\/,-]{2,65} )?SKILLS(?: AND COMPETENCIES)?[ \t]*:?[ \t]*$/m', 'KEY SKILLS', $resumeText) ?? $resumeText;
         $resumeText = preg_replace('/[ \t]*([●•▪])[ \t]*/u', "\n$1 ", $resumeText) ?? $resumeText;
 
@@ -314,7 +305,7 @@ class ResumeParserService
                 $this->extractSummary($resumeText),
 
             'skills' =>
-                $this->extractSkills($resumeText),
+                $this->extractSkills($resumeText, $employmentHistory),
 
             /*
              * Response structure same rakhne ke liye
@@ -324,7 +315,7 @@ class ResumeParserService
             'previous_experiences' => $this->extractPreviousExperiences($employmentHistory),
 
             'employment_history' =>
-                array_map(static function ($row) { unset($row['_duration_months']); return $row; }, $employmentHistory),
+                array_map(static function ($row) { unset($row['_duration_months'], $row['_invalid_dates']); return $row; }, $employmentHistory),
 
             'certifications' => $this->extractCertifications($resumeText),
 
@@ -688,6 +679,11 @@ class ResumeParserService
         if (preg_match('/(?:^|\n)\s*(?:current\s+address|address)\s*:?\s*(.{0,1000})/isu', $text, $address)) {
             if (preg_match('/(?:^|\n|,)\s*([\p{L}][\p{L} .\'-]{1,40})\s*[-,]?\s*[1-9]\d{5}\b/u', $address[1], $postal)) {
                 $city = trim($postal[1], " -,.\t");
+                if (preg_match('~^(?:[A-Z]{2,3}|Maharashtra|Karnataka|Gujarat|Delhi|Uttar Pradesh|Tamil Nadu|West Bengal)\s*[-,]?\s*India$~iu', $city)) {
+                    $addressLine = trim(explode("\n", $address[1], 2)[0]);
+                    $knownCity = $this->extractKnownIndianCity($addressLine);
+                    if ($knownCity !== null && $this->isValidLocation($knownCity, true)) return $knownCity;
+                }
                 if ($this->isValidLocation($city, true) && !$this->looksLikeNonLocationResumeContent($city)) return $city;
             }
         }
@@ -1118,7 +1114,7 @@ class ResumeParserService
 
         $startDatePattern =
             '(?:' .
-                $monthPattern . '\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2}' . '|\d{1,2}\s+' . $monthPattern . '\s+(?:19|20)\d{2}' . '|\d{1,2}[\/.\-]\d{1,2}[\/.\-](?:19|20)\d{2}' .
+                $monthPattern . '\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2}' . '|\d{1,2}[\s.\-]+' . $monthPattern . '[\s.\-]+(?:\d{4}|\d{2})' . '|\d{1,2}[\/.\-]\d{1,2}[\/.\-](?:19|20)\d{2}' .
                 '|' .
                 '\d{1,2}[\/\-](?:19|20)\d{2}' .
                 '|' .
@@ -1405,7 +1401,8 @@ class ResumeParserService
 
     private function extractEmploymentHistory(string $text): array
     {
-        $history = array_merge($this->extractInlineJobs($text), $this->extractStructuredJobs($text));
+        $labeled = $this->extractLabeledEmployment($text);
+        $history = array_merge($labeled, $this->extractInlineJobs($text), $this->extractStructuredJobs($text));
         // Contact columns can interrupt a sentence in extracted PDF text.
         $clean = preg_replace('/^\s*(?:Contact|Phone|Email|Address)\s*:?\s*$\n?/mi', '', $text) ?? $text;
         $clean = preg_replace('/^.*(?:@|\+91\s*\d).*$/m', '', $clean) ?? $clean;
@@ -1450,13 +1447,136 @@ class ResumeParserService
         $unique=[];
         foreach ($history as $row) {
             if (!$this->validJobPair($row['job_title'] ?? '', $row['company_name'] ?? '')) continue;
+            $matchedLabeled = false;
+            foreach ($labeled as $explicit) {
+                if ($row === $explicit) continue;
+                if (strcasecmp($row['company_name'], $explicit['company_name']) === 0
+                    && $this->parseResumeDate($row['start_date'] ?? null, false)?->format('Y-m-d') === $this->parseResumeDate($explicit['start_date'], false)?->format('Y-m-d')) {
+                    $matchedLabeled = true; break;
+                }
+            }
+            if ($matchedLabeled) continue;
             $row['job_title'] = $this->cleanParsedJobTitle($row['job_title']);
             $row['company_name'] = $this->repairJoinedWords($row['company_name']);
             $key=strtolower(trim($row['company_name']).'|'.trim($row['job_title']).'|'.($this->parseResumeDate($row['start_date'] ?? null,false)?->format('Y-m') ?? $row['start_date']));
             if (!isset($unique[$key])) $unique[$key]=$row;
             elseif (empty($unique[$key]['description']) && !empty($row['description'])) $unique[$key]['description']=$row['description'];
         }
-        return array_values($unique);
+        // Existing parsers take precedence. Date-first resumes are a fallback.
+        if (!$unique) return $this->validateEmploymentDates($this->extractDateFirstEmployment($text));
+        return $this->validateEmploymentDates(array_values($unique));
+    }
+
+    /**
+     * Preserve verified company/role information, but never expose an
+     * impossible range or invent a correction. An unknown endpoint is not
+     * an invalid endpoint; genuinely undated records keep their old logic.
+     */
+    private function validateEmploymentDates(array $history): array
+    {
+        foreach ($history as &$row) {
+            $startText = trim((string) ($row['start_date'] ?? ''));
+            $endText = trim((string) ($row['end_date'] ?? ''));
+            $start = $this->parseResumeDate($startText !== '' ? $startText : null, false);
+            $current = $endText !== '' && $this->isCurrentDate($endText);
+            $end = $current ? new DateTimeImmutable('today') : $this->parseResumeDate($endText !== '' ? $endText : null, false);
+            $badStart = $startText !== '' && $start === null;
+            $badEnd = $endText !== '' && $end === null;
+            $reversed = $start !== null && $end !== null && $start > $end;
+            if (!$badStart && !$badEnd && !$reversed) continue;
+            // Do not swap dates or assume which endpoint of a reversed
+            // range was mistyped. For a single invalid endpoint preserve
+            // the other endpoint and any independently explicit Present.
+            if ($reversed || $badStart) $row['start_date'] = null;
+            if ($reversed || $badEnd) {
+                $row['end_date'] = null;
+                $row['is_current'] = false;
+            }
+            unset($row['_duration_months']);
+            $row['_invalid_dates'] = true;
+        }
+        unset($row);
+        return $history;
+    }
+
+    /**
+     * Company (date range), followed by Designation/Position/Role and optional
+     * Location. Scan through embedded competency subsections; a job header,
+     * education or personal section is a real boundary.
+     */
+    private function extractLabeledEmployment(string $text): array
+    {
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $text)), 'strlen'));
+        $rows = [];
+        $active = null;
+        $inWork = false;
+        $inSkills = false;
+        foreach ($lines as $i => $line) {
+            $kind = $this->resumeSectionType($line);
+            if ($kind === 'work') {
+                $inWork = true;
+                $active = null;
+                $inSkills = false;
+                continue;
+            }
+            if ($kind !== null && !in_array($kind, ['skills', 'skill_group'], true)) {
+                $inWork = false;
+                $active = null;
+                continue;
+            }
+            if (!$inWork) continue;
+            if ($kind === 'skills' || $kind === 'skill_group') {
+                $inSkills = true;
+                continue;
+            }
+
+            if (preg_match('/^(.{2,180}?)\s*\(([^()]*)\)\s*$/u', $line, $m)) {
+                $range = $this->parseEmploymentDateRangeLine($m[2]);
+                if ($range && !preg_match('/^[➢•●▪*\-]/u', $m[1])) {
+                    $active = null;
+                    $title = null;
+                    $location = null;
+                    $lastHeader = $i;
+                    for ($j = $i + 1; $j <= min($i + 4, count($lines) - 1); $j++) {
+                        if (preg_match('/^(?:designation|job\s+title|position|role)\s*:?\s*$/i', $lines[$j]) && isset($lines[$j+1])) {
+                            $title = $lines[++$j]; $lastHeader = $j;
+                        } elseif (preg_match('/^(?:designation|job\s+title|position|role)\s*:\s*(.+)$/i', $lines[$j], $v)) {
+                            $title = $v[1]; $lastHeader = $j;
+                        } elseif (preg_match('/^(?:location|job\s+location|place)\s*:\s*(.+)$/i', $lines[$j], $v)) {
+                            $location = $this->cleanParsedFragment($v[1]); $lastHeader = $j;
+                        } else {
+                            break;
+                        }
+                    }
+                    $company = $this->cleanParsedCompanyName($m[1]);
+                    $title = $title === null ? '' : $this->cleanParsedJobTitle($title);
+                    if (!$this->validJobPair($title, $company)) continue;
+                    $current = $this->isCurrentDate($range['end_date']);
+                    // Date validation runs after merging. Keep the explicitly
+                    // labelled employer/designation even if a date is invalid.
+                    $rows[] = [
+                        'company_name' => $company, 'job_title' => $title,
+                        'start_date' => $range['start_date'],
+                        'end_date' => $current ? 'Present' : $range['end_date'],
+                        'is_current' => $current,
+                        'location' => $location,
+                        'description' => null,
+                    ];
+                    $active = count($rows) - 1;
+                    $inSkills = false;
+                    $skipThrough = $lastHeader;
+                    continue;
+                }
+            }
+            if ($active === null || $inSkills || $i <= ($skipThrough ?? -1)) continue;
+            if (preg_match('/^(?:designation|job\s+title|position|role|location|job\s+location|place)\s*:/i', $line)) continue;
+            if (preg_match('/^(?:contact|address|mobile|phone|email)\b/i', $line) || str_contains($line, '@')) continue;
+            $description = $this->cleanParsedFragment($line);
+            if ($description !== '') {
+                $rows[$active]['description'] = trim(($rows[$active]['description'] ?? '') . ' ' . $description);
+            }
+        }
+        return $rows;
     }
 
     private function extractInlineJobs(string $text): array
@@ -1471,7 +1591,7 @@ class ResumeParserService
                 if ($range) $header=$m[1];
             }
             if (!$range && isset($lines[$i+1])) {
-                $next=preg_replace('/\s*\([^()]*\)\s*$/u','',$lines[$i+1]);
+                $next=preg_replace('/\s*\([^()]*\)\s*$/u','',$lines[$i+1]) ?? '';
                 $range=$this->parseEmploymentDateRangeLine($next);
                 if (!$range && preg_match('/^(\d+(?:\.\d+)?)\s*(?:years?|yrs?)$/i',$next,$d)) $duration=(int)round((float)$d[1]*12);
             }
@@ -1579,8 +1699,151 @@ class ResumeParserService
         return $rows;
     }
 
+
+    /**
+     * Some CVs place dates before the designation and employer, with the
+     * end date in a separate table cell or paragraph. Keep this format local
+     * so previously supported date/title/company layouts are unchanged.
+     */
+    private function readDateFirstRange(array $lines, int $index, bool $allowInvalidEmployment = false): ?array
+    {
+        $line = $lines[$index] ?? '';
+        $line = preg_replace('~\b(?:onwards?|to\s+date|till\s+now)\s*$~iu', 'Present', $line) ?? $line;
+        $range = $this->parseEmploymentDateRangeLine($line);
+        $last = $index;
+        if (!$range && preg_match('~(?:[–—-]|\bto|\buntil|\bthrough)\s*$~iu', $line) && isset($lines[$index + 1])) {
+            $endpoint = preg_replace('~^(?:onwards?|to\s+date|till\s+now)$~iu', 'Present', $lines[$index+1]) ?? $lines[$index+1];
+            $range = $this->parseEmploymentDateRangeLine($line . ' ' . $endpoint);
+            if ($range) $last++;
+        }
+        if (!$range) return null;
+        $start = $this->parseResumeDate($range['start_date'], false);
+        $end = $this->parseResumeDate($range['end_date'], true);
+        $endForValidation = $this->isCurrentDate($range['end_date']) ? new DateTimeImmutable('today') : $end;
+        if (!$allowInvalidEmployment && (!$start || !$endForValidation || $start > $endForValidation)) return null;
+        $range['last_index'] = $last;
+        return $range;
+    }
+
+    private function extractDateFirstEmployment(string $text): array
+    {
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $text)), 'strlen'));
+        $rows = [];
+        $inside = false;
+        $active = null;
+        $description = [];
+        $productOverview = false;
+        $flush = function () use (&$rows, &$active, &$description): void {
+            if ($active !== null && $description) {
+                $rows[$active]['description'] = implode(' ', $description);
+            }
+            $active = null;
+            $description = [];
+        };
+        for ($i = 0; $i < count($lines); $i++) {
+            $line = trim($lines[$i], " \t:");
+            if (preg_match('~^(?:industrial (?:core )?(?:explorance|exploration|exposure|experience)|industry (?:experience|exposure)|industrial experience|professional experience|work experience|employment history|career history|career journey|career timeline|professional history|work history|employment details|experience)$~iu', $line)) {
+                $flush();
+                $inside = true;
+                $productOverview = false;
+                continue;
+            }
+            if (!$inside) continue;
+            if (preg_match('~^(?:academia|academic(?: background| qualifications?| credentials?| records?)|education(?:al)?(?: background| details| history| qualifications?)?|skills|key skills|technical purview|technical skills|certifications?|affiliations?|personal (?:details|vitae|information)|interests|languages(?: known)?|declaration|references)$~iu', $line)) {
+                $flush();
+                $inside = false;
+                continue;
+            }
+            $range = $this->readDateFirstRange($lines, $i, true);
+            if ($range) {
+                $flush();
+                $productOverview = false;
+                $roleIndex = $range['last_index'] + 1;
+                $title = rtrim(trim($lines[$roleIndex] ?? ''), " |\t");
+                $companyIndex = $roleIndex + 1;
+                // A parenthetical career progression note is not the employer.
+                if (preg_match('~^\([^()]*\b(?:succession|career|progression|promotion)\b[^()]*\)$~iu', $lines[$companyIndex] ?? '')) $companyIndex++;
+                $companyLine = trim($lines[$companyIndex] ?? '');
+                $parts = explode(',', $companyLine, 2);
+                $company = trim($parts[0]);
+                $location = isset($parts[1]) ? trim($parts[1]) : null;
+                if (!$this->looksLikeCompanyName($company)
+                    || !$this->validJobPair($title, $company)
+                    || !preg_match('~\b(?:manager|officer|analyst|executive|director|consultant|engineer|developer|specialist|lead|trainee|associate|recruiter|coordinator|supervisor|head|president|clerk|accountant|designer|architect|teacher|technician|intern|nurse)\b~iu', $title)
+                    || preg_match('~\b(?:19|20)\d{2}\b|@~u', $company)) {
+                    $i = $range['last_index'];
+                    continue;
+                }
+                // Keep explicitly stated multi-city locations; remove an office
+                // address prefix or regional note when a city is identifiable.
+                if ($location !== null) {
+                    $city = $this->extractKnownIndianCity($location);
+                    if ($city !== null && !preg_match('~^[\p{L} .-]+(?:,\s*[\p{L} .-]+)?\s*(?:&|and)\s*[\p{L} .-]+$~iu', $location)) $location = $city;
+                }
+                $current = $this->isCurrentDate($range['end_date']);
+                $rows[] = [
+                    'company_name' => $company,
+                    'job_title' => $title,
+                    'start_date' => $range['start_date'],
+                    'end_date' => $current ? 'Present' : $range['end_date'],
+                    'is_current' => $current,
+                    'location' => $location,
+                    'description' => null,
+                ];
+                $active = count($rows) - 1;
+                $i = $companyIndex;
+                continue;
+            }
+            if ($active === null) continue;
+            if (preg_match('~^(?:product\s+(?:variance|range|ranges|portfolio|offerings|knowledge|exposure|handled)|products\s+(?:handled|offered|covered))\s*(?::|$)~iu', $line)) {
+                $productOverview = true;
+                continue;
+            }
+            if (preg_match('~^(?:key responsibilities|responsibilities|roles? (?:&|and) responsibilities|key achievements|achievements)\s*:?(?:\s*)$~iu', $line)) {
+                $productOverview = false;
+                continue;
+            }
+            if ($productOverview) continue;
+            $fragment = trim(preg_replace('~^[\s•●▪*➢►–—-]+~u', '', $lines[$i]) ?? $lines[$i]);
+            if ($fragment !== '') $description[] = $fragment;
+        }
+        $flush();
+        return $rows;
+    }
+
+    private function extractDateFirstEducation(string $text): array
+    {
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $text)), 'strlen'));
+        $inside = false;
+        $rows = [];
+        for ($i = 0; $i < count($lines); $i++) {
+            $line = trim($lines[$i], " \t:");
+            if (preg_match('~^(?:academia|education(?:al)?(?: background| details| history| qualifications?)?|academic(?: background| qualifications?| credentials?| records?))$~iu', $line)) {
+                $inside = true;
+                continue;
+            }
+            if (!$inside) continue;
+            if (preg_match('~^(?:affiliations?|certifications?|technical purview|technical skills|skills|key skills|work experience|professional experience|employment history|personal (?:details|vitae|information)|research papers?|interests|languages(?: known)?|declaration|references)$~iu', $line)) break;
+            $range = $this->readDateFirstRange($lines, $i);
+            if (!$range || $this->isCurrentDate($range['end_date'])) continue;
+            $degreeIndex = $range['last_index'] + 1;
+            $degree = $lines[$degreeIndex] ?? '';
+            $qualification = $this->extractHighestEducation($degree);
+            $institution = trim($lines[$degreeIndex + 1] ?? '');
+            if (!$qualification || !preg_match('~^(?:master|bachelor|mba|mca|bca|bba|bms|bbi|mms|pgdbm|[bm]\.?(?:com|tech|sc|a|e)|ph\.?d|diploma|post graduate diploma|hsc|ssc|puc|12th|10th|higher secondary|secondary)\b~iu', $degree)) continue;
+            if ($institution === '' || $this->readDateFirstRange($lines, $degreeIndex + 1) || $this->skillSectionKind($institution) !== null) continue;
+            $end = $this->parseResumeDate($range['end_date'], false);
+            if (!$end) continue;
+            $rows[] = ['qualification' => $qualification, 'institution' => $institution, 'year' => $end->format('Y')];
+            $i = $degreeIndex + 1;
+        }
+        return $rows;
+    }
+
     private function extractEducation(string $text): array
     {
+        $tableRows = $this->extractEducationTable($text);
+        if ($tableRows) return $tableRows;
         $rows = [];
         $degree = '(?:MBA|MCA|BCA|BBA|Ph\.?D|[BM]\.?\s*(?:COM|TECH|SC|A|E)|PUC|HSC|SSC|Diploma|12th|10th)';
         preg_match_all('/\b('.$degree.')\s+(?:from|at)\s+(.{2,180}?)[,\s]+((?:19|20)\d{2})\b/isu', $text, $matches, PREG_SET_ORDER);
@@ -1611,6 +1874,57 @@ class ResumeParserService
                 if (preg_match('/(?:\||\s[–—-]\s|,\s)\s*([^|]+?)(?:\s*\((?:19|20)\d{2}[^)]*\)|$)/u', $line, $im) && preg_match('/\b(?:university|college|institute|institution|school|board|academy)\b/i',$im[1])) $institution=trim($im[1]);
                 if ($institution === null && $i>0 && !preg_match('/^Diploma\b/i', $line) && preg_match('/\b(?:university|college|institute|institution|school|board)\b/i',$eduLines[$i-1])) $institution=$eduLines[$i-1];
                 $rows[]=['qualification'=>$qualification,'institution'=>$institution,'year'=>$year];
+            }
+        }
+        if (!$rows) return $this->extractDateFirstEducation($text);
+        return $rows;
+    }
+
+    private function extractEducationTable(string $text): array
+    {
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $text)), 'strlen'));
+        $start = null;
+        foreach ($lines as $i => $line) {
+            if ($this->resumeSectionType($line) !== 'education') continue;
+            $header = implode(' ', array_slice($lines, $i + 1, 5));
+            if (preg_match('/\b(?:course|qualification|degree|examination)\b/i', $header)
+                && preg_match('/\b(?:college|institute|institution|university|school|board)\b/i', $header)
+                && preg_match('/\b(?:year|passing|graduation)\b/i', $header)) {
+                $start = $i + 1; break;
+            }
+        }
+        if ($start === null) return [];
+        $rows = [];
+        $qualification = null;
+        $cells = [];
+        for ($i = $start; $i < count($lines); $i++) {
+            $line = $lines[$i];
+            if ($this->resumeSectionType($line) !== null) break;
+            // Column headings are not values, even though "University" can be
+            // a valid word in an institution name.
+            if ($qualification === null && preg_match('~^(?:course|qualification|degree|examination|college(?:/institute)?|institute|institution|university|board|school|year(?: of passing)?|percentage|marks|grade)$~i', $line)) continue;
+            if (preg_match('/^(?:MBA|MCA|BCA|BBA|BMS|BBI|MMS|PGDBM|(?:[BM]\.?(?:Com|Tech|Sc|A|E))|Ph\.?D|Diploma|Post Graduate Diploma|HSC|SSC|PUC|12th|10th|Bachelor|Master)\b/i', $line)) {
+                $qualification = $this->extractHighestEducation($line) ?? $line;
+                $cells = [];
+                continue;
+            }
+            if ($qualification === null) continue;
+            if (preg_match('/^(?:19|20)\d{2}$/', $line)) {
+                $institution = null;
+                foreach ($cells as $cellIndex => $cell) {
+                    if (preg_match('/\b(?:university|college|institute|institution|academy|school|board|vidyalaya)\b/i', $cell)) {
+                        // A cell may contain wrapped institution text (e.g. school
+                        // name carried into the next paragraph).
+                        $institution = implode(' ', array_slice($cells, 0, $cellIndex + 1));
+                        break;
+                    }
+                }
+                if ($institution === null && $cells) $institution = $cells[0];
+                $rows[] = ['qualification' => $qualification, 'institution' => $institution, 'year' => $line];
+                $qualification = null;
+                $cells = [];
+            } elseif (count($cells) < 6 && !preg_match('/^\d+(?:\.\d+)?%?$/', $line)) {
+                $cells[] = $line;
             }
         }
         return $rows;
@@ -1972,8 +2286,10 @@ class ResumeParserService
         );
     }
 
-    private function parseEmploymentDateRangeLine(string $line): ?array
+    private function parseEmploymentDateRangeLine(?string $line): ?array
     {
+        // Failed regex cleanup or missing text must not abort resume parsing.
+        if ($line === null || trim($line) === '') return null;
         $line = $this->cleanParsedFragment($line);
 
         $monthPattern =
@@ -1984,7 +2300,7 @@ class ResumeParserService
 
         $datePattern =
             '(?:' .
-                $monthPattern . '\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2}' . '|\d{1,2}\s+' . $monthPattern . '\s+(?:19|20)\d{2}' . '|\d{1,2}[\/.\-]\d{1,2}[\/.\-](?:19|20)\d{2}' .
+                $monthPattern . '\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2}' . '|\d{1,2}[\s.\-]+' . $monthPattern . '[\s.\-]+(?:(?:19|20)\d{2}|\d{2})' . '|\d{1,2}[\/.\-]\d{1,2}[\/.\-](?:19|20)\d{2}' .
                 '|' .
                 '\d{1,2}[\/\-](?:19|20)\d{2}' .
                 '|' .
@@ -1996,7 +2312,7 @@ class ResumeParserService
             $datePattern . ')';
 
         if (! preg_match(
-            '/^(' . $datePattern . ')\s*[–—-]\s*(' . $endPattern . ')$/iu',
+            '/^(' . $datePattern . ')\s*(?:[–—-]|\bto\b|\buntil\b|\bthrough\b)\s*(' . $endPattern . ')$/iu',
             $line,
             $matches
         )) {
@@ -2004,9 +2320,30 @@ class ResumeParserService
         }
 
         return [
-            'start_date' => trim((string) ($matches[1] ?? '')),
-            'end_date' => trim((string) ($matches[2] ?? '')),
+            'start_date' => $this->normalizeEmploymentDay($matches[1]),
+            'end_date' => $this->normalizeEmploymentDay($matches[2]),
         ];
+    }
+
+    private function normalizeEmploymentDay(string $value): string
+    {
+        $value = trim($value);
+        // Day + named month + two/four digit year; preserve source precision.
+        if (preg_match('/^(\d{1,2})[\s.\-]+([A-Za-z]{3,9})[\s.\-]+(\d{4}|\d{2})$/', $value, $m)) {
+            $year = (int) $m[3];
+            if (strlen($m[3]) === 2) {
+                $year += $year <= (int) date('y') ? 2000 : 1900;
+            }
+            $candidate = $m[1] . ' ' . $m[2] . ' ' . $year;
+            foreach (['!j M Y', '!j F Y'] as $format) {
+                $date = DateTimeImmutable::createFromFormat($format, $candidate);
+                $errors = DateTimeImmutable::getLastErrors();
+                if ($date && (!$errors || (!$errors['warning_count'] && !$errors['error_count']))) {
+                    return $date->format('d/m/Y');
+                }
+            }
+        }
+        return $value;
     }
 
     private function parseRoleCompanyLine(string $line): ?array
@@ -2167,7 +2504,7 @@ class ResumeParserService
         }
 
         return preg_match(
-            '/\b(head|manager|vice\s+president|president|director|lead|officer|executive|analyst|developer|engineer|consultant|specialist|associate|relationship|branch|cluster|area|regional|business|sales|service|rm|recruiter|coordinator|architect|designer|teacher|accountant|intern|technician|supervisor|officer|clerk|cashier|nurse|driver|chef|mechanic|electrician)\b/i',
+            '/\b(head|manager|vice\s+president|president|director|lead|officer|executive|analyst|developer|engineer|consultant|specialist|associate|relationship|branch|cluster|area|regional|business|sales|service|rm|recruiter|coordinator|architect|designer|teacher|accountant|intern|trainee|technician|supervisor|officer|clerk|cashier|nurse|driver|chef|mechanic|electrician)\b/i',
             $line
         ) === 1;
     }
@@ -2545,6 +2882,11 @@ class ResumeParserService
     private function calculateExperienceFromEmployment(
         array $employmentHistory
     ): array {
+        // Invalid source dates cannot add duration or alter exact/month
+        // precision selection for the remaining verified employment.
+        $employmentHistory = array_values(array_filter(
+            $employmentHistory, static fn (array $row): bool => empty($row['_invalid_dates'])
+        ));
         if (empty($employmentHistory)) {
             return [
                 'years' => null,
@@ -2558,7 +2900,8 @@ class ResumeParserService
             $a = $row['start_date'] ?? ''; $b = $row['end_date'] ?? '';
             if (!preg_match('/^\d{1,2}[\/.-]\d{1,2}[\/.-]\d{4}$/',$a) || (!$this->isCurrentDate($b) && !preg_match('/^\d{1,2}[\/.-]\d{1,2}[\/.-]\d{4}$/',$b))) { $exact=false; break; }
             $start=$this->parseResumeDate($a,false); $end=$this->isCurrentDate($b)?new DateTimeImmutable('today'):$this->parseResumeDate($b,true);
-            if (!$start || !$end || $end<$start) { $exact=false; break; }
+            if (!$start || !$end) { $exact=false; break; }
+            if ($end < $start) continue;
             $intervals[]=[$start->getTimestamp(),$end->getTimestamp()];
         }
         if ($exact && $intervals) {
@@ -2584,7 +2927,9 @@ class ResumeParserService
             if (
                 ! $startDate ||
                 ! $endDate ||
-                $endDate < $startDate
+                ($this->isCurrentDate((string) ($employment['end_date'] ?? ''))
+                    ? new DateTimeImmutable('today') < $startDate
+                    : $endDate < $startDate)
             ) {
                 continue;
             }
@@ -2864,7 +3209,29 @@ class ResumeParserService
             'unit' => null,
         ];
     }
-    private function extractSkills(string $text): array
+    /**
+     * A heading must occupy the line (or an explicit label ending in a colon).
+     * A heading embedded in a sentence is not a section switch.
+     */
+    private function resumeSectionType(string $line): ?string
+    {
+        $line = trim($this->cleanParsedFragment($line), " \t:");
+        $groups = [
+            'skill_group' => 'soft skills|software expertise|technical expertise|computer skills|software skills|tools and technologies|tools & technologies|technical skills|computer knowledge',
+            'skills' => 'skills|skills summary|key skills|core skills|professional skills|skills and competencies|core competencies|key competencies|competencies|areas of expertise|expertise|professional accomplishments|technical competencies|professional competencies|technical proficiencies',
+            'work' => 'professional experience|work experience|employment history|work history|career history|career experience|career highlights|experience|employment|professional background',
+            'education' => 'education|educational history|educational details|educational qualifications?|education qualifications?|academic qualifications?|academic background|education and training|academia|academic details|academic profile',
+            'summary' => 'professional summary|profile summary|career summary|executive summary|personal profile|summary|profile|career objectives?|objectives?|about me',
+            'other' => 'courses\s*(?:&|and)\s*certifications|certifications?|certificates?|professional certificates?|professional certifications?|courses|training|achievements?|awards(?: and recognition)?|projects|personal details|communication\s*(?:&|and)\s*personal details|personal information|personal profile details|passport details|languages?(?: known| knowledge)?|other interests?|hobbies(?:\s*(?:&|and)\s*interests)?|interests|strengths|contact(?: me at| address| details| information)?|address|declaration|avowal|references|value proposition\s*(?:&|and)\s*declaration',
+        ];
+        foreach ($groups as $kind => $pattern) {
+            if (preg_match('~^(?:' . $pattern . ')$~iu', $line)) return $kind;
+        }
+        if (preg_match('~^(?:KEY|CORE|TECHNICAL|PROFESSIONAL|FUNCTIONAL) [A-Z &/,-]{2,55} SKILLS$~u', $line)) return 'skills';
+        return null;
+    }
+
+    private function extractSkills(string $text, array $employmentHistory = []): array
     {
         $skillsMap = [
             'PHP' => ['PHP'],
@@ -2898,140 +3265,816 @@ class ResumeParserService
             'Payroll' => ['Payroll'],
             'HR Operations' => ['HR Operations'],
             'Performance Management' => ['Performance Management'],
-            'Training and Development' => ['Training and Development', 'Learning and Development'],
-            'MS Office' => ['MS Office', 'Microsoft Office'],
-            'Excel' => ['Excel', 'Microsoft Excel'],
-            'Communication' => ['Communication Skills'],
+            'Training and Development' => ['Training and Development', 'Training & Development', 'Learning and Development'],
+            'MS Office' => ['MS Office', 'MS-Office', 'Microsoft Office'],
+            'Excel' => ['Excel', 'Microsoft Excel', 'MS-Excel'],
+            'Communication' => ['Communication Skills', 'Good Communication skills', 'client communication'],
             'Relationship Management' => ['Relationship Management'],
             'Retail Banking' => ['Retail Banking'],
             'Branch Banking' => ['Branch Banking'],
             'Customer Acquisition' => ['Customer Acquisition'],
             'Portfolio Management' => ['Portfolio Management'],
-            'Credit Analysis' => ['Credit Analysis'],
+            'Credit Analysis' => ['Credit Analysis', 'Credit Assessments', 'Credit Assessment'],
             'Loan Processing' => ['Loan Processing', 'Loan process'],
             'Loan Scrutiny' => ['Loan scrutiny'],
             'NPA Management' => ['NPA management'],
             'Loan Recovery' => ['Loan recovery'],
             'TDS' => ['TDS'],
-            'Tally' => ['Tally'],
-            'PowerPoint' => ['PowerPoint'],
+            'Tally' => ['Tally ERP', 'TallyPrime', 'Tally with VAT', 'Tally software'],
+            'PowerPoint' => ['PowerPoint', 'Power Point', 'MS PowerPoint'],
             'System Administration' => ['System Administration'],
-            'Risk Assessment' => ['Risk assessment'],
+            'Risk Assessment' => ['Risk assessment', 'degree of risk involved'],
             'Cash Handling' => ['Cash Handling'],
             'Account Maintenance' => ['Account Maintenance'],
-            'Negotiation' => ['Negotiation'],
+            'Negotiation' => ['Negotiation', 'negotiate deals'],
             'Time Management' => ['Time Management'],
             'Digital Transformation' => ['Digital transformation'],
             'Capital Allocation' => ['Capital allocation'],
             'Strategic Decision Making' => ['Strategic decision making'],
+            'Decision Making' => ['make effective decisions', 'decision making'],
             'KYC' => ['KYC'],
             'AML' => ['AML'],
             'CASA' => ['CASA'],
-            'Cross Selling' => ['Cross Selling', 'Cross-selling'],
+            'Cross Selling' => ['Cross Selling', 'Cross-selling', 'Xselling', 'Xsell', 'cross sale', 'Cross-selling Financial Products'],
             'Sales' => ['Sales'],
+            'EWS' => ['EWS'],
+            'Colors' => ['Colors'],
+            'Audit Compliance' => ['Audit Compliance'],
+            'Hardware Knowledge' => ['Hardware Knowledge'],
+            'Software Knowledge' => ['Software Knowledge'],
+            'Multitasking' => ['Multitasking', 'multitask'],
+            'Insurance' => ['Insurance'],
+            'Loan Legal Checking' => ['Loan legal checking'],
+            'Safety Deposit Lockers' => ['Safety Deposit Lockers'],
+            'Teamwork' => ['Team work', 'Teamwork'],
+            'Application Portfolio Rationalization' => ['Application portfolio rationalization'],
+            'Mortgages and Loans' => ['Mortgages and loans'],
+            'Excellent Communicator' => ['Excellent Communicator'],
             'Risk Management' => ['Risk Management'],
+
+            'Credit Appraisal' => ['credit appraisal', 'credit appraisals', 'appraisal of the proposals'],
+            'Creditworthiness Assessment' => ['credit worthiness', 'creditworthiness'],
+            'Financial Statement Analysis' => ['analysis of financial statements', 'financial statement analysis', 'assess the company’s financials'],
+            'Cash Flow Analysis' => ['cash flow analysis', 'analysis of cash flows'],
+            'Working Capital Finance' => ['working capital finance', 'working capital loans', 'working capital', 'working capital lending'],
+            'Term Loans' => ['term loan', 'term loans'],
+            'Portfolio Monitoring' => ['portfolio monitoring'],
+            'Teller Operations' => ['teller operations'],
+            'ATM Replenishment' => ['ATM replenishment'],
+            'Vault Management' => ['vault key', 'vault management'],
+            'RTGS/NEFT' => ['RTGS/NEFT'],
+            'Account Opening' => ['account opening'],
+            'Cheque Clearing' => ['cheque clearing', 'cheques presented in clearing'],
+            'Receivables and Payables Management' => ['management of receivables and payables'],
+            'Nostro Reconciliation' => ['reconciliation of nostro accounts', 'nostro reconciliation'],
+            'Suspense Account Management' => ['monitor all suspense accounts', 'suspense account management'],
+            'MIS Reporting' => ['MIS reporting', 'reporting of suspense entries and MIS', 'MIS reports'],
+            'Problem Solving' => ['problem solving', 'problem-solving', 'complex problems'],
+            'Documentation Verification' => ['documentation verification', 'verifying applications and other documents'],
+            'Audit Verification' => ['audit related verification'],
+            'Regulatory Compliance' => ['regulatory compliance', 'lending procedures comply with regulations'],
+            'Team Management' => ['handling a team', 'team management'],
+            'Cash Management' => ['cash management', 'remittance of surplus cash'],
+            'Wealth Management' => ['Wealth Management'],
+            'Financial Products Distribution' => ['Financial Products Distribution'],
+            'Mutual Funds' => ['Mutual Funds', 'Mutual Fund'],
+            'Fixed Income' => ['Fixed Income', 'Fixed-income'],
+            'P2P Investment Products' => ['P2P investment products'],
+            'Capital Market Products' => ['Capital market products'],
+            'Partner Acquisition' => ['Partner acquisition'],
+            'AUM Growth' => ['AUM growth'],
+            'Client Onboarding' => ['Client Onboarding', 'Customer Onboarding', 'onboarding New to Bank', 'customer onboarding', 'onboarding customers', 'onboarding clients'],
+            'Finacle' => ['Finacle'],
+            'Outlook' => ['Microsoft Outlook', 'MS Outlook'],
+            'CRM' => ['CRM'],
+            'Microsoft 365' => ['Microsoft 365'],
+            'Retail Banking Compliance' => ['Retail Banking Compliance'],
+            'Customer Service' => ['Customer Service', 'Client Service', 'Client Serviceability'],
+            'Balancing Ledgers' => ['Balancing Ledgers'],
+            'EDD' => ['EDD', 'Enhanced Due Diligence'],
+            'CDD' => ['CDD', 'Customer Due Diligence'],
+            'C++' => ['C++'],
+            'C#' => ['C#'],
+            '.NET' => ['.NET'],
+            'Power BI' => ['Power BI', 'PowerBI'],
+            'SQL' => ['SQL'],
+            'MS Word' => ['MS Word', 'Microsoft Word'],
+            'Financial Analysis' => ['Financial Analysis', 'Financial Analyses'],
+            'Financial Ratio Analysis' => ['Financial Ratio Analysis', 'Financial Ratios'],
+            'Business Development' => ['Business Development'],
+            'Business Process Optimization' => ['Business Process Optimization'],
+            'Product Development' => ['Product Development'],
+            'Client Relationship Management' => ['Client Relationship Management', 'Customer Relationship Management'],
+            'Dealer Relationship Management' => ['Dealer Relationship Management', 'Relationship building with all dealer principals', 'Dealership Management'],
+            'Channel Management' => ['Channel Management', 'Alternate Channel Management'],
+            'Asset Finance' => ['Asset Finance', 'Asset Financing', 'Asset Funding', 'Asset Fundings'],
+            'Commercial Vehicle Finance' => ['Commercial Vehicle Finance', 'Commercial Vehicle Financing', 'Commercial Vehicle Lending', 'Commercial Vehicle Loan', 'Commercial Vehicle Loans'],
+            'Loan Disbursement' => ['Loan Disbursement', 'Disbursement Process', 'Disbursement', 'Disbursements'],
+            'Credit Documentation' => ['Credit Documentation', 'Legal Documentation'],
+            'Credit Appraisal Memo' => ['Credit Appraisal Memo', 'CAM Generation', 'CAM Finalisation', 'CAM Finalization'],
+            'Client Acquisition' => ['Client Acquisition'],
+            'Client Retention' => ['Client Retention'],
+            'Lead Generation' => ['Lead Generation', 'Lead-Generation'],
+            'Lead Conversion' => ['Lead Conversion'],
+            'Open Market Sourcing' => ['Open Market Sourcing', 'Open-Market Sourcing'],
+            'Home Loans' => ['Home Loans', 'Home Loan'],
+            'Loan Against Property' => ['Loan Against Property'],
+            'Balance Transfers' => ['Balance Transfers'],
+            'Direct Sales Team (DST)' => ['Direct Sales Team', 'Direct Sales Teams'],
+            'Alternate Channels' => ['Alternate Channels', 'Alternate Channel'],
+            'Referral Networks' => ['Referral Networks'],
+            'Team Mentoring' => ['Team Mentoring'],
+            'Pipeline Management' => ['Pipeline Management'],
+            'Target Forecasting' => ['Target Forecasting'],
+            'Financial Accounting' => ['Financial Accounting'],
+            'Credit Documentation Coordination' => ['Credit Documentation Coordination'],
+            'Online Reputation Management' => ['Online Reputation Management'],
+            'Social Media Management' => ['Social Media Management'],
+            'Crisis Management' => ['Crisis Management'],
+            'Analytics & Reporting' => ['Analytics & Reporting', 'Analytics and Reporting'],
+            'Team Coordination' => ['Team Coordination'],
+            'Investment Research' => ['Investment Research'],
+            'Portfolio Analysis' => ['Portfolio Analysis'],
+            'Asset Allocation' => ['Asset Allocation'],
+            'Performance Analysis' => ['Performance Analysis'],
+            'Risk Analysis' => ['Risk Analysis'],
+            'Investment Reporting' => ['Investment Reporting'],
+            'Investment Advisory' => ['Investment Advisory'],
+            'Financial Advisory' => ['Financial Advisory', 'Financial Consultation', 'Investment Consultation'],
+            'PMS' => ['PMS'],
+            'AIF' => ['AIF', 'AIFs'],
+            'NPS' => ['NPS'],
+            'Fixed Deposits' => ['Fixed Deposits'],
+            'Retirement Planning' => ['Retirement Planning'],
+            'Demat Operations' => ['Demat Operations', 'Demat & Trading Operations'],
+            'Trading Operations' => ['Trading Operations'],
+            'Kubernetes' => ['Kubernetes', 'K8s'],
+            'Linux' => ['Linux'],
+            'Selenium' => ['Selenium'],
+            'Figma' => ['Figma'],
+            'Tableau' => ['Tableau', 'Tableu'],
+            'Jira' => ['Jira'],
+            'SAP' => ['SAP'],
+            'AutoCAD' => ['AutoCAD'],
+            'Visual Basic' => ['Visual Basic'],
+            'SQL Server' => ['SQL Server', 'Microsoft SQL Server'],
+            'Dashboarding' => ['Dashboarding'],
+            'Data Visualization' => ['Data Visualization', 'Data Visualisation'],
+            'Kotlin' => ['Kotlin'],
+            'Swift' => ['Swift'],
+            'Rust' => ['Rust'],
+            'MATLAB' => ['MATLAB'],
+            'Ansible' => ['Ansible'],
+            'Terraform' => ['Terraform'],
+            'Jenkins' => ['Jenkins'],
+            'Salesforce' => ['Salesforce'],
+            'Oracle' => ['Oracle'],
+            'Workday' => ['Workday'],
+            'Target Achievement' => ['Target Achievement'],
+            'Typing' => ['Typing Skills', 'Typing'],
+            'Marketing' => ['Marketing'],
+            'Django' => ['Django'],
+            'Flask' => ['Flask'],
+            'Spring Boot' => ['Spring Boot'],
+            'Azure' => ['Microsoft Azure', 'Azure'],
+            'Google Cloud' => ['Google Cloud', 'GCP'],
+            'Machine Learning' => ['Machine Learning'],
+            'Data Analysis' => ['Data Analysis'],
+            'Data Engineering' => ['Data Engineering'],
+            'Project Management' => ['Project Management'],
+            'Stakeholder Management' => ['Stakeholder Management', 'managing stakeholders', 'stakeholder coordination'],
+            'Process Improvement' => ['Process Improvement'],
+            'Automation' => ['Automation'],
+            'Underwriting' => ['Underwriting'],
+            'Due Diligence' => ['Due Diligence'],
+            'Sanctions Screening' => ['Sanctions Screening'],
+            'PEP' => ['PEP'],
+            'Sanctions' => ['Sanctions'],
+            'PEP Screening' => ['PEP Screening'],
+            'DSA Management' => ['DSA Management', 'DSA Network Management'],
+            'Repossession' => ['Repossession'],
+            'Credit Risk Management' => ['Credit Risk Management'],
+            'Business Banking' => ['Business Banking'],
+            'Mortgage Banking' => ['Mortgage Banking'],
+            'Housing Finance' => ['Housing Finance'],
+            'Corporate Banking' => ['Corporate Banking', 'Corp. Banking', 'Corporate Banking Operations'],
+            'Corporate Finance' => ['Corporate Finance', 'Corporate Financing'],
+            'Supply Chain Finance' => ['Supply Chain Finance', 'Supply Chain Funding', 'Supply Chain Financing'],
+            'Inventory Funding' => ['Inventory Funding', 'Inventory Financing', 'Dealer Inventory Funding'],
+            'Collateral Management' => ['Collateral Management', 'Collateral Verification'],
+            'Stock Audit' => ['Stock Audit', 'Stock Audits', 'Stock Audit Execution'],
+            'Balance Sheet Analysis' => ['Balance Sheet Analysis', 'analysis of balance sheets', 'analysis of balance sheet', 'Financial Analysis including Balance Sheet'],
+            'Financial Reporting' => ['Financial Reporting', 'Financial Reports'],
+            'Working Capital Gap Analysis' => ['Working Capital Gap Analysis', 'analyzing Working Capital Gap', 'analyze the working capital gaps'],
+            'Secured Lending' => ['Secured Lending', 'Secured Loans'],
+            'Unsecured Lending' => ['Unsecured Lending', 'Unsecured Loans'],
+            'Business Lending' => ['Business Lending', 'Business Loans'],
+            'Credit Compliance' => ['Credit Compliance', 'Credit Policy Compliance', 'Bank Compliances'],
+            'RBI Regulatory Compliance' => ['RBI Compliance', 'RBI Norms', 'RBI Circulars', 'RBI Regulatory Compliance'],
+            'Branch Compliance' => ['Branch Compliance', 'Statutory Branch Banking Norms'],
+            'HNI Portfolio Management' => ['HNI Portfolio Management', 'HNI Client Portfolio', 'HNI Client Portfolios'],
+            'HNI Client Management' => ['HNI Client Management', 'HNI Client Servicing', 'HNI Client Relationships'],
+            'Wealth Client Management' => ['Wealth Client Management'],
+            'Customer Complaint Resolution' => ['Customer Complaint Resolution', 'Customer Complaint Handling', 'Customer Complain handling', 'Handling all type of customer complaints'],
+            'Forex Operations' => ['Forex Operations', 'Forex Transactions', 'Outward Remittances'],
+            'Fraud Risk Management' => ['Fraud Risk Management', 'Fraud Risk Mitigation'],
+            'Fraud Detection and Prevention' => ['Fraud Detection and Prevention', 'Fraud Detection & Prevention'],
+            'High-Value Transaction Compliance' => ['High-Value Transaction Monitoring', 'High-Value Transaction Compliance', 'monitor high-value transactions', 'compliance with high-value transactions', 'HVT (High Value Transactions)'],
+            'Trade Finance' => ['Trade Finance', 'Trade Financing', 'Trade Products'],
+            'Bills Discounting' => ['Bills Discounting', 'Bill Discounting'],
+            'Project Finance' => ['Project Finance', 'Project Funding', 'Project Financing'],
+            'Construction Equipment Finance' => ['Construction Equipment Finance', 'Construction Equipment Lending', 'Construction Equipment Loans'],
+            'Cash Credit' => ['Cash Credit', 'Cash Credit Facilities'],
+            'Overdraft' => ['Overdraft', 'Overdraft Facilities'],
+            'Bank Guarantee' => ['Bank Guarantee', 'Bank Guarantees'],
+            'Letter of Credit' => ['Letter of Credit', 'Letters of Credit'],
+            'Asset and Liability Management' => ['Asset and Liability Management', 'Asset & Liability Management'],
+            'Credit Renewal' => ['Credit Renewal', 'renewal of credit limits', 'Annual Renewals'],
+            'Co-Lending' => ['Co-Lending', 'Co Lending'],
+            'Digital Lending' => ['Digital Lending', 'Digital Lending Platform'],
+            'Fintech Partnerships' => ['Fintech Partnerships', 'Fintech Partnership'],
+            'Data Analytics' => ['Data Analytics', 'Data Analytics Tool'],
+            'Business Analysis' => ['Business Analysis'],
+            'Budget Analysis' => ['Budget Analysis'],
+            'Debt Settlement' => ['Debt Settlement', 'Debt Settlements'],
+            'Collections Management' => ['Collections Management', 'Collection Management', 'Sales & Collection', 'delinquency control'],
+            'Brand Management' => ['Brand Management'],
+            'Business Strategy' => ['Business Strategy', 'Business Strategies'],
+            'Strategic Development' => ['Strategic Development', 'Strategy Development', 'Strategy Formulation'],
+            'Credit Approval' => ['Credit Approval', 'Credit Approvals'],
+            'Financial Assessment' => ['Financial Assessment', 'Financial Assessments'],
         ];
 
-        /*
-         * First search only dedicated skill/competency sections. This prevents a
-         * word mentioned in responsibilities or summary from becoming a skill.
-         */
-        $skillSection = $this->extractSection(
-            $text,
-            [
-                'TECHNICAL SKILLS', 'KEY SKILLS', 'CORE SKILLS', 'PROFESSIONAL SKILLS',
-                'SKILLS', 'SKILLS SUMMARY', 'CORE COMPETENCIES', 'KEY COMPETENCIES', 'COMPETENCIES',
-                'AREAS OF EXPERTISE', 'EXPERTISE', 'COMPUTER KNOWLEDGE', 'PROFESSIONAL ACCOMPLISHMENTS',
-            ],
-            [
-                'PROFESSIONAL EXPERIENCE', 'WORK EXPERIENCE', 'EMPLOYMENT HISTORY',
-                'WORK HISTORY', 'EXPERIENCE', 'PROJECTS', 'EDUCATION',
-                'EDUCATION AND TRAINING', 'ACADEMIA', 'CERTIFICATIONS',
-                'ACHIEVEMENTS', 'OTHER INTEREST', 'OTHER INTERESTS', 'PERSONAL DETAILS', 'DECLARATION', 'AVOWAL',
-            ]
-        );
-
-        $searchText = $skillSection ?: '';
-        $skills = [];
-
-        if ($searchText !== '') {
-            foreach ($skillsMap as $canonical => $aliases) {
-                foreach ($aliases as $alias) {
-                    if ($this->containsExactTerm($searchText, $alias)) {
-                        $skills[] = $canonical;
-                        break;
-                    }
+        // Skill extraction must never treat a whole employment/education section
+        // as an open-ended list. Gather evidence by section before normalizing.
+        $metadata = [];
+        foreach ($employmentHistory as $row) {
+            foreach (['company_name', 'job_title', 'location'] as $field) {
+                if (!empty($row[$field]) && is_string($row[$field])) {
+                    $metadata[$this->skillKey($row[$field])] = true;
                 }
             }
         }
-
-        /*
-         * Conservative fallback for resumes without a skill heading. Only highly
-         * specific technical/acronym skills are searched globally. Generic words
-         * such as Sales/Communication/Recruitment are intentionally excluded here.
-         */
-        {
-            $safeGlobalSkills = [
-                'PHP', 'Laravel', 'CodeIgniter', 'JavaScript', 'TypeScript',
-                'React.js', 'Next.js', 'Vue.js', 'Angular', 'Node.js', 'HTML', 'CSS',
-                'Tailwind CSS', 'Bootstrap', 'MySQL', 'MongoDB', 'PostgreSQL', 'Redis',
-                'REST API', 'AWS', 'Git', 'Docker', 'Java', 'Python', 'KYC', 'AML', 'CASA',
-                'MS Office', 'Excel', 'Tally', 'PowerPoint', 'Loan Processing', 'Loan Scrutiny', 'NPA Management', 'Loan Recovery', 'TDS', 'System Administration', 'Risk Assessment', 'Cash Handling', 'Account Maintenance', 'Negotiation', 'Time Management', 'Digital Transformation', 'Capital Allocation', 'Strategic Decision Making',
-            ];
-
-            foreach ($safeGlobalSkills as $canonical) {
-                foreach ($skillsMap[$canonical] as $alias) {
-                    if ($this->containsExactTerm($text, $alias)) {
-                        $skills[] = $canonical;
-                        break;
-                    }
-                }
-            }
-        }
-
-        foreach (explode("\n", $skillSection ?? '') as $line) {
-            $line = trim(preg_replace('/^[\s•●▪*–-]+/u','',$line));
-            $line = preg_replace('/^[\p{L} &\/]{2,45}:\s*/u','',$line);
+        $section = null;
+        $explicit = [];
+        $professional = [];
+        $roleEvidence = [];
+        $summaryEvidence = [];
+        $productEvidence = [];
+        $inProductOverview = false;
+        $achievementEvidence = [];
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $text)), 'strlen'));
+        foreach ($lines as $index => $raw) {
+            $line = $this->cleanParsedFragment($raw);
             if ($line === '') continue;
-            foreach (preg_split('/[,;•●|]/u',$line) as $part) {
-                $part = trim($part, " \t.");
-                if ($part === '' || strlen($part)>85 || str_word_count($part)>9 || preg_match('/[@:]|\b(?:worked|working|date of birth|responsible for|ability to|declaration)\b/i',$part)) continue;
-                if (!preg_match('/\p{L}/u',$part)) continue;
-                if (preg_match('/^(?:Microsoft |MS )?Excel\s*(?:&|and)\s*(?:Microsoft |MS )?PowerPoint$/i', $part)) { $skills[] = 'Excel'; $skills[] = 'PowerPoint'; continue; }
-                $duplicate=false;
-                foreach ($skills as $existing) if (strcasecmp($existing,$part)===0 || strcasecmp('MS '.$existing,$part)===0) $duplicate=true;
-                if (!$duplicate) $skills[]=$part;
-            }
-        }
-        $aliases = ['loan scrutiny work'=>'Loan Scrutiny','loan process'=>'Loan Processing','microsoft office like excel'=>'MS Office','microsoft office'=>'MS Office','cross-selling financial products'=>'Cross Selling'];
-        $joined = ['Risk Assessment'=>['Risk','assessment'], 'NPA Management'=>['NPA','management And Loan Recovery'], 'Deposit and Withdrawals'=>['Deposit and','Withdrawals'], 'Strategic Decision Making'=>['Strategic decision','making']];
-        $flat = preg_replace('/\s+/u',' ', $text) ?? $text;
-        foreach ($joined as $whole=>$parts) {
-            if (stripos($flat,$whole) !== false) {
-                $skills = array_values(array_filter($skills, static fn($v)=>!in_array(strtolower($v),array_map('strtolower',$parts),true)));
-                $skills[]=$whole;
-            }
-        }
-        $explicitTerms = ['Wealth Management','Financial Products Distribution','Mutual Funds','Fixed Income','P2P Investment Products','Insurance','Capital Market Products','Partner Acquisition','AUM Growth','Relationship Management','MIS Reporting','Finacle','Outlook','EWS','Colors','CRM','Microsoft 365','Documentation Verification','Audit Compliance','Balancing Ledgers','Hardware Knowledge','Software Knowledge','Multitasking','Retail Banking Compliance','Customer Service'];
-        $evidence = implode(' ', array_filter([$this->extractSummary($text), $skillSection, ...array_column($this->extractEmploymentHistory($text), 'description')]));
-        $evidence = preg_replace('/\s+/u', ' ', $evidence) ?? $evidence;
-        foreach ($explicitTerms as $term) if ($this->containsExactTerm($evidence, $term)) $skills[] = $term;
-        foreach (['EDD','CDD'] as $term) if ($this->containsExactTerm($text,$term)) $skills[]=$term;
-        $unique=[];
-        foreach ($skills as $skill) {
-            $skill=$this->repairJoinedWords(trim($skill));
-            if (preg_match('/^(?:personal details|passport details|male|female|married|unmarried|single|other interests?|hobbies|and\s+.*|\d.*)$/i',$skill)) continue;
-            if (preg_match('/^(AML|KYC)\s*\([^)]*\)$/i',$skill,$m)) $skill=strtoupper($m[1]);
-            $skill=$aliases[strtolower($skill)]??$skill;
-            if (preg_match('/^power\s*point$/i', $skill)) $skill='PowerPoint';
-            if (strcasecmp($skill,'AML/KYC')===0 && in_array('AML',$skills,true) && in_array('KYC',$skills,true)) continue;
-            if (strcasecmp($skill,'Onboarding')===0 && in_array('Client Onboarding',$skills,true)) continue;
-            $unique[strtolower($skill)]=$unique[strtolower($skill)]??$skill;
-        }
-        return array_values($unique);
 
+            $kind = $this->skillSectionKind($line);
+            if ($kind !== null) {
+                $section = $kind;
+                $inProductOverview = false;
+                continue;
+            }
+            // Inline headings and list categories, e.g. "Key Skills: Excel, SQL".
+            if (preg_match('~^([^:]{2,65}):\s*(.+)$~u', $line, $label)) {
+                $kind = $this->skillSectionKind($label[1]);
+                if ($kind !== null) {
+                    $section = $kind;
+                    $inProductOverview = false;
+                    $line = trim($label[2]);
+                    if (!in_array($section, ['skills', 'work', 'summary', 'achievements'], true)) continue;
+                }
+            }
+            $dateHeader = $this->parseEmploymentDateRangeLine($line)
+                || preg_match('~^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?:19|20)\d{2}\s*[-–—]\s*$~iu', $line)
+                || (preg_match('~\(([^()]*)\)\s*$~u', $line, $range)
+                    && $this->parseEmploymentDateRangeLine($range[1]))
+                || (preg_match('~(?:\||[–—])\s*([^|]+)$~u', $line, $range)
+                    && $this->parseEmploymentDateRangeLine(trim($range[1])));
+            $jobLabel = preg_match('~^(?:designation|job\s+title|position|employer|company\s+name|job\s+location)\s*:~iu', $line);
+            $roleOrEmployer = isset($metadata[$this->skillKey($line)])
+                || $this->isSkillRoleOrEmployer($line);
+            // A job/date header ends a skill list even when headings are missing.
+            if ($dateHeader || $jobLabel || $roleOrEmployer) {
+                $inProductOverview = false;
+                if ($section === 'skills' || ($section === null && ($jobLabel || $roleOrEmployer))) {
+                    $section = 'work';
+                }
+                // Keep only an identifiable designation as possible evidence of
+                // a specialized domain, not a company/location or a whole title.
+                if ($section === 'work' && preg_match('~^(?:(?:sr\.?|jr\.?|senior|junior|assistant|deputy|chief|regional|branch|location|relationship|sales|credit|operations|product|business)\s+)?(?:manager|officer|analyst|executive|director|consultant|engineer|developer|specialist|lead|trainee)\b~iu', $line)) {
+                    $roleEvidence[] = $line;
+                }
+                continue;
+            }
+            // Separate a list of products handled from actual professional
+            // work. It can establish the broad practice area, but is not an
+            // invitation to turn every product or acronym into a skill tag.
+            if ($section === 'work' && preg_match('~^(?:product\s+(?:variance|range|ranges|portfolio|offerings|knowledge|exposure|handled)|products\s+(?:handled|offered|covered))\s*(?::|$)~iu', $line)) {
+                $inProductOverview = true;
+                if (str_contains($line, ':')) $productEvidence[] = trim(explode(':', $line, 2)[1]);
+                continue;
+            }
+            if ($section === 'work' && $inProductOverview) {
+                // A heading, new role, or clear action statement closes the
+                // product list, including CVs without a Responsibilities heading.
+                if (preg_match('~^(?:managed|managing|handled|handling|led|leading|responsible|conducted|developed|performed|track|analy[sz]e|executed|maintained|maintaining|this role|working as)\b~iu', $line)) {
+                    $inProductOverview = false;
+                } else {
+                    $productEvidence[] = $line;
+                    continue;
+                }
+            }
+            if ($section === 'achievements') {
+                // An award name is not a skill. Only an explicitly described
+                // professional reason is eligible for known, substantive terms.
+                if (preg_match('~^(?:awarded|recognised|recognized|received|honou?red)\b.+?\bfor\s+(.+)$~iu', $line, $award)) {
+                    $achievementEvidence[] = $award[1];
+                }
+                continue;
+            }
+            if ($this->isSkillContextMetadata($line, $metadata)) {
+                // A genuine responsibility can contain dates, years or monetary
+                // figures. In narrative sections only, keep such evidence when
+                // a clear professional activity is present.
+                if (in_array($section, ['work', 'summary'], true)
+                    && !preg_match('~^(?:location|contact|email|mobile|phone|address|dob|date of birth|salary|ctc|nationality|marital status)\s*:~iu', $line)
+                    && preg_match('~\b(?:experience|expertise|skilled|proficient|managing|managed|handling|handled|leading|led|developed|implemented|conducted|performing|performed|responsible|delivered|manage|analy[sz](?:e|ed|ing)|portfolio|financ(?:e|ing|ial)|lending|monitor(?:ed|ing)?|assess(?:ed|ment|ing)?|compliance|operating|operations|develop(?:ment|ing)?|maintain(?:ing|ed)?)\b~iu', $line)) {
+                    $professional[] = $line;
+                    if ($section === 'summary') $summaryEvidence[] = $line;
+                }
+                continue;
+            }
+            if ($section === 'skills') {
+                // Keep category-labelled skill lists, but do not treat the
+                // category itself as a competency. No arbitrary text from work.
+                if (preg_match('~^[\p{L} &/()-]{2,48}:\s*(.+)$~u', $line, $group)) {
+                    $line = trim($group[1]);
+                }
+                $explicit[] = $line;
+            } elseif (in_array($section, ['work', 'summary'], true)) {
+                $professional[] = $line;
+                if ($section === 'summary') $summaryEvidence[] = $line;
+            } elseif ($section === null && preg_match('~\b(?:professional experience|years? of experience|expertise|speciali[sz]ing|skilled at|proficient in|experience in|financial studies|strong problem solving)\b~iu', $line)) {
+                // A small number of CVs have a profile paragraph without a heading.
+                // Use known skills from explicit capability statements only.
+                $professional[] = $line;
+                $summaryEvidence[] = $line;
+            }
+        }
+        // Parsed responsibility text is an additional, role-specific source.
+        foreach ($employmentHistory as $row) {
+            if (!empty($row['job_title']) && is_string($row['job_title'])) {
+                $roleEvidence[] = $row['job_title'];
+            }
+            if (!empty($row['description']) && is_string($row['description'])) {
+                $professional[] = $row['description'];
+            }
+        }
+
+        $aliases = [];
+        foreach ($skillsMap as $canonical => $variants) {
+            foreach (array_merge([$canonical], $variants) as $variant) {
+                $aliases[$this->skillKey($variant)] ??= $canonical;
+            }
+        }
+        foreach ([
+            'ms excel' => 'Excel', 'ms-excel' => 'Excel',
+            'ms word' => 'MS Word', 'power point' => 'PowerPoint',
+            'loan scrutiny work' => 'Loan Scrutiny',
+            'communication skills' => 'Communication',
+            'good communication skills' => 'Communication',
+            'problem-solving' => 'Problem Solving',
+            'team work' => 'Teamwork',
+            'tally' => 'Tally',
+            'corp. banking' => 'Corporate Banking',
+            'credit appraisals' => 'Credit Appraisal',
+            'loan against property (lap)' => 'Loan Against Property (LAP)',
+            'open market sourcing' => 'Open Market Sourcing',
+        ] as $alias => $canonical) {
+            $aliases[$this->skillKey($alias)] = $canonical;
+        }
+
+        // First accept exact, compact skills explicitly stated by the candidate.
+        // Do not accept arbitrary short text as a skill merely due to position.
+        $skills = [];
+        foreach ($explicit as $line) {
+            $line = trim(preg_replace('~^[\s•●▪*–—➢►◆✓✔■-]+~u', '', $line) ?? $line);
+            foreach (preg_split('~[,;•●|](?![^()]*\))~u', $line) ?: [] as $part) {
+                $part = $this->cleanSkillLabel($part);
+                if ($part === '' || $this->isSkillContextMetadata($part, $metadata)) continue;
+                $key = $this->skillKey($part);
+                if (isset($aliases[$key])) {
+                    $this->addProfileSkill($skills, $aliases[$key], $metadata);
+                } elseif ($this->isPlausibleSkill($part)) {
+                    // Do not store an accidentally concatenated line containing
+                    // multiple independent skills; the known terms below are
+                    // recovered separately.
+                    $embedded = [];
+                    foreach ($skillsMap as $canonical => $variants) {
+                        foreach ($variants as $variant) {
+                            if ($this->containsExactTerm($part, $variant)) {
+                                $embedded[$canonical] = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (count($embedded) < 2 || preg_match('~\b(?:research|analysis|management|planning|operations|reporting)\s*$~iu', $part)
+                        && !preg_match('~\b(?:management|optimization|analysis|development)\s+(?:team|ms[- ]?office|financial|portfolio|business)\b~iu', $part)) {
+                        $this->addProfileSkill($skills, $part, $metadata);
+                    }
+                }
+            }
+        }
+
+        // Use only known competency terms from descriptive text. Exact phrase
+        // matching can recover a real skill from a responsibility without
+        // returning the sentence itself. Never scan the entire resume.
+        $explicitEvidence = implode("\n", $explicit);
+        $explicitEvidence = preg_replace('~\s+~u', ' ', $explicitEvidence) ?? $explicitEvidence;
+        $professionalEvidence = implode("\n", $professional);
+        $professionalEvidence = preg_replace('~\s+~u', ' ', $professionalEvidence) ?? $professionalEvidence;
+        $weakInNarrative = ['Sales', 'Insurance', 'Recruitment', 'Payroll', 'Colors',
+            'EWS', 'Swift', 'Rust', 'Oracle', 'Workday', 'Marketing', 'PEP', 'Sanctions', 'Java', 'Python', 'Git', 'HTML', 'CSS', 'SQL', 'SAP', 'PMS', 'AIF', 'NPS'];
+        // Opt out of narrative matching for single ambiguous words unless the
+        // actual summary/description explicitly lists or uses them as skills.
+        foreach ($skillsMap as $canonical => $variants) {
+            foreach ($variants as $variant) {
+                if ($this->containsExactTerm($explicitEvidence, $variant)) {
+                    if (in_array($canonical, $weakInNarrative, true)
+                        && !isset($skills[$this->skillKey($canonical)])
+                        && !$this->hasProfessionalSkillContext($explicitEvidence, $variant)
+                        && !preg_match('~(?:^|[,;|\n])\s*' . preg_quote($variant, '~') . '\s*(?:[,;|\n]|$)~imu', implode("\n", $explicit))) continue;
+                    $this->addProfileSkill($skills, $canonical, $metadata);
+                    break;
+                }
+            }
+        }
+        $explicitSkillKeys = array_fill_keys(array_keys($skills), true);
+        $summaryText = implode("\n", $summaryEvidence);
+        $productText = implode("\n", $productEvidence);
+        $protected = $explicitSkillKeys;
+        $supporting = [
+            'Communication', 'Teamwork', 'Time Management', 'Negotiation',
+            'Decision Making', 'Problem Solving', 'Excellent Communicator',
+            'Business Strategy', 'Strategic Development', 'Brand Management',
+            'Marketing', 'Training and Development', 'Target Achievement',
+            'Budget Analysis', 'Team Coordination',
+        ];
+        // Every CV profile is considered even when an explicit skills list
+        // already contains many entries. Only canonical, directly evidenced
+        // competencies may come from summary / role responsibilities.
+        // Product names, personal data and entire responsibility sentences are
+        // never added. Do not stop early at a fixed number of skills.
+        $domainRoleSkills = [
+            'Corporate Banking', 'Corporate Finance', 'Supply Chain Finance',
+            'Working Capital Finance', 'Asset Finance', 'Wealth Management',
+            'Business Banking', 'Retail Banking', 'Branch Banking',
+            'Mortgage Banking', 'Housing Finance', 'Trade Finance', 'Commercial Vehicle Finance',
+            'Construction Equipment Finance', 'Home Loans',
+            'Investment Research', 'Investment Advisory', 'HR Operations',
+            'Talent Acquisition', 'Software Testing', 'Data Engineering',
+        ];
+        $roleText = implode("\n", $roleEvidence);
+        $awardText = implode("\n", $achievementEvidence);
+        foreach ($skillsMap as $canonical => $variants) {
+            if (isset($skills[$this->skillKey($canonical)])) continue;
+            foreach ($variants as $variant) {
+                $match = $this->containsExactTerm($professionalEvidence, $variant);
+                if ($match && in_array($canonical, $weakInNarrative, true)) {
+                    $match = $this->hasProfessionalSkillContext($professionalEvidence, $variant);
+                    // Explicitly enumerated banking products in work experience
+                    // may support specialized, unambiguous product acronyms.
+                    if (!$match && in_array($canonical, ['PMS', 'AIF', 'NPS', 'PEP', 'Sanctions'], true)) {
+                        foreach ($professional as $statement) {
+                            if ($this->containsExactTerm($statement, $variant)
+                                && preg_match('~\b(?:wealth management|investment|equity|mutual funds?|compliance|KYC|AML|EDD|CDD|financial products)\b~iu', $statement)) {
+                                $match = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!$match && in_array($canonical, $domainRoleSkills, true)) {
+                    $match = $this->containsExactTerm($roleText, $variant)
+                        || $this->containsExactTerm($productText, $variant);
+                }
+                if (!$match && $canonical === 'Fraud Detection and Prevention') {
+                    $match = $this->containsExactTerm($awardText, $variant);
+                }
+                if ($match) {
+                    $summaryMatch = $this->containsExactTerm($summaryText, $variant);
+                    if ($summaryMatch) $protected[$this->skillKey($canonical)] = true;
+                    if (!$summaryMatch && in_array($canonical, $supporting, true)) {
+                        $mentions = 0;
+                        foreach ($professional as $statement) {
+                            if ($this->containsExactTerm($statement, $variant)) $mentions++;
+                            if ($mentions >= 2) break;
+                        }
+                        if ($mentions < 2) continue;
+                    }
+                    // An ambiguous CRM acronym in a loan/portfolio amount is
+                    // not sufficient proof of customer-relationship software.
+                    if ($canonical === 'CRM' && !preg_match('~\b(?:CRM\s+(?:software|system|tool|platform)|(?:using|used|proficient in|knowledge of)\s+(?:a\s+)?CRM|customer relationship management (?:software|system|tool|platform))\b~iu', $professionalEvidence)) {
+                        $toolContext = false;
+                        foreach ($professional as $statement) {
+                            if ($this->containsExactTerm($statement, 'CRM')
+                                && preg_match('~\b(?:tools?|systems?|software|platforms?|proficient|Finacle|Salesforce|Microsoft 365|Outlook)\b~iu', $statement)) {
+                                $toolContext = true;
+                                break;
+                            }
+                        }
+                        if (!$toolContext) continue;
+                    }
+                    // Individual financial products mentioned in a catalogue
+                    // are not separate inferred skills unless applied in work.
+                    if (!$summaryMatch && in_array($canonical, ['Bank Guarantee', 'Letter of Credit', 'Cash Credit', 'Overdraft'], true)) {
+                        $applied = false;
+                        foreach ($professional as $statement) {
+                            if ($this->containsExactTerm($statement, $variant)
+                                && preg_match('~\b(?:issu(?:ed|ing|ance)|process(?:ed|ing)|manag(?:ed|ing)|handl(?:ed|ing)|approv(?:ed|ing)|underwrit(?:ing|ten)|disburs(?:ed|ing)|structur(?:ed|ing))\b~iu', $statement)) {
+                                $applied = true;
+                                break;
+                            }
+                        }
+                        if (!$applied) continue;
+                    }
+                    $this->addProfileSkill($skills, $canonical, $metadata);
+                    break;
+                }
+            }
+        }
+
+        // Remove broad duplicates only when a more specific equivalent exists.
+        foreach ([
+            'Decision Making' => 'Strategic Decision Making',
+            'Onboarding' => 'Client Onboarding',
+            'Relationship Management' => 'Client Relationship Management',
+            'Credit Documentation' => 'Credit Documentation Coordination',
+            'Risk Management' => 'Credit Risk Management',
+            'PEP' => 'PEP Screening',
+            'Sanctions' => 'Sanctions Screening',
+            'Customer Onboarding' => 'Client Onboarding',
+            'HNI Client Management' => 'HNI Portfolio Management',
+            'Data Analysis' => 'Data Analytics',
+            'SQL' => 'SQL Server',
+            'Typing' => 'Typing Skills (Good Speed & Accuracy)',
+            'Loan Against Property' => 'Loan Against Property (LAP)',
+        ] as $generic => $specific) {
+            if (isset($skills[$this->skillKey($specific)])) unset($skills[$this->skillKey($generic)]);
+        }
+        if (isset($skills[$this->skillKey('AML')], $skills[$this->skillKey('KYC')])) {
+            unset($skills[$this->skillKey('AML/KYC')]);
+        }
+        $relatedGroups = [
+            'Working Capital Finance' => ['Cash Credit', 'Overdraft', 'Credit Renewal'],
+            'Trade Finance' => ['Bank Guarantee', 'Letter of Credit'],
+            'Wealth Management' => ['PMS', 'AIF', 'NPS'],
+            'Credit Appraisal' => ['Credit Analysis', 'Credit Approval', 'Credit Appraisal Memo'],
+            'Risk Management' => ['Risk Analysis'],
+            'Credit Risk Management' => ['Risk Analysis'],
+            'Financial Analysis' => ['Financial Assessment', 'Business Analysis'],
+            'Collections Management' => ['Debt Settlement', 'Repossession'],
+            'HNI Portfolio Management' => ['HNI Client Management'],
+            'Retail Banking Compliance' => ['Branch Compliance'],
+        ];
+        foreach ($relatedGroups as $broader => $members) {
+            if (!isset($skills[$this->skillKey($broader)])) continue;
+            foreach ($members as $member) {
+                $key = $this->skillKey($member);
+                // CAM, PMS, AIF, etc. remain if the candidate specifically
+                // presents them as skills or summary expertise.
+                if (!isset($protected[$key])) unset($skills[$key]);
+            }
+        }
+        return $this->selectTopProfileSkills(
+            $skills, $skillsMap, $employmentHistory, $roleText, $summaryText,
+            $explicitEvidence, $professionalEvidence, $explicitSkillKeys
+        );
     }
 
+
+    /**
+     * Rank only already validated, resume-evidenced skills. Prefer the most
+     * recent role and its actual responsibilities to older roles and tool lists.
+     * Never pad the list with invented skills; the maximum is ten.
+     */
+    private function selectTopProfileSkills(
+        array $skills, array $skillsMap, array $employmentHistory,
+        string $roleText, string $summaryText, string $explicitEvidence,
+        string $professionalEvidence, array $explicitSkillKeys
+    ): array {
+        $primary = $this->getCurrentEmployment($employmentHistory);
+        if ($primary === null) {
+            $latest = null;
+            foreach ($employmentHistory as $job) {
+                if (!empty($job['_invalid_dates'])) continue;
+                $date = $this->parseResumeDate($job['end_date'] ?? $job['start_date'] ?? null, true);
+                if ($date && ($latest === null || $date > $latest)) {
+                    $latest = $date;
+                    $primary = $job;
+                }
+            }
+        }
+        $title = (string) ($primary['job_title'] ?? '');
+        $responsibilities = (string) ($primary['description'] ?? '');
+        // Use title evidence even for CV layouts that could not yield a row.
+        if ($title === '' && $roleText !== '') $title = trim(explode("\n", $roleText)[0]);
+        $responsibilities = preg_replace('~\s+~u', ' ', $responsibilities) ?? $responsibilities;
+        $summaryText = preg_replace('~\s+~u', ' ', $summaryText) ?? $summaryText;
+        $recentRoles = $this->rankPreviousRoleEvidence($employmentHistory, $primary);
+        // A role with actual responsibilities should dominate history. When
+        // its description is missing, use summary and most recent verified
+        // previous jobs instead of frequency across a long, older career.
+        $hasCurrentResponsibilities = trim($responsibilities) !== '';
+        $generic = array_fill_keys([
+            'Communication', 'Excellent Communicator', 'Teamwork', 'Time Management',
+            'Negotiation', 'Decision Making', 'Problem Solving', 'Strategic Development',
+            'Customer Service', 'MS Office', 'MS Word', 'PowerPoint', 'Excel',
+        ], true);
+        $ranked = [];
+        foreach ($skills as $key => $skill) {
+            $variants = array_unique(array_merge([$skill], $skillsMap[$skill] ?? []));
+            $titleHit = $this->profileSkillMentions($title, $variants) > 0;
+            // A shortened domain phrase in a designation can identify the
+            // specialty, but only for a skill that was already evidenced.
+            if (!$titleHit) {
+                $shortDomain = preg_replace('~\s+(?:Finance|Financing|Management|Operations|Banking)$~iu', '', $skill) ?? $skill;
+                if ($shortDomain !== $skill && str_word_count($shortDomain) >= 2) {
+                    $titleHit = $this->containsExactTerm($title, $shortDomain);
+                }
+            }
+            $currentHits = $this->profileSkillMentions($responsibilities, $variants);
+            $summaryHits = $this->profileSkillMentions($summaryText, $variants);
+            $workHits = $this->profileSkillMentions($professionalEvidence, $variants);
+            $otherRoleHits = $this->profileSkillMentions($roleText, $variants);
+            $explicit = isset($explicitSkillKeys[$key]) || $this->profileSkillMentions($explicitEvidence, $variants) > 0;
+            $recentScore = 0;
+            foreach ($recentRoles as $index => $role) {
+                $hits = $this->profileSkillMentions($role['evidence'], $variants);
+                if (!$hits) continue;
+                $weights = $hasCurrentResponsibilities ? [24, 14, 7, 3] : [72, 50, 14, 5];
+                $weight = $weights[min($index, 3)];
+                // Old repeated responsibilities must not multiply relevance.
+                $recentScore = max($recentScore, $weight + min(3, $hits) * 3);
+            }
+            $score = ($titleHit ? 160 : 0)
+                + ($currentHits ? 105 + 8 * min(4, $currentHits) : 0)
+                + ($summaryHits ? ($hasCurrentResponsibilities ? 43 : 70) + 4 * min(3, $summaryHits) : 0)
+                + $recentScore
+                + ($otherRoleHits ? ($primary !== null ? 5 : 18) : 0)
+                + ($workHits ? 8 + 2 * min(3, $workHits) : 0)
+                + ($explicit ? 14 : 0);
+            // Generic office/soft skills should not crowd out core specialist
+            // competencies. If actually used in the role, retain their evidence.
+            if (isset($generic[$skill]) && !$titleHit) $score -= 16;
+            // A tool listed only under technical proficiency is lower priority
+            // than directly applied competencies in a known professional role.
+            if ($title !== '' && !$titleHit && !$currentHits && !$summaryHits && !$workHits && !$otherRoleHits) $score -= 12;
+            $ranked[] = ['skill'=>$skill, 'score'=>$score, 'order'=>count($ranked)];
+        }
+        usort($ranked, static fn (array $a, array $b): int => ($b['score'] <=> $a['score']) ?: ($a['order'] <=> $b['order']));
+        return array_column(array_slice($ranked, 0, 10), 'skill');
+    }
+
+    private function rankPreviousRoleEvidence(array $employmentHistory, ?array $primary): array
+    {
+        $roles = [];
+        foreach ($employmentHistory as $index => $job) {
+            if (!empty($job['_invalid_dates'])) continue;
+            if ($primary !== null
+                && strcasecmp((string) ($job['company_name'] ?? ''), (string) ($primary['company_name'] ?? '')) === 0
+                && strcasecmp((string) ($job['job_title'] ?? ''), (string) ($primary['job_title'] ?? '')) === 0
+                && ($job['start_date'] ?? null) === ($primary['start_date'] ?? null)) continue;
+            $end = $this->parseResumeDate($job['end_date'] ?? null, true);
+            $start = $this->parseResumeDate($job['start_date'] ?? null, false);
+            if (!$end || !$start || $end < $start) continue;
+            $evidence = trim((string) ($job['job_title'] ?? '') . ' ' . (string) ($job['description'] ?? ''));
+            if ($evidence === '') continue;
+            $roles[] = ['evidence'=>$evidence, 'date'=>$end->getTimestamp(), 'order'=>$index];
+        }
+        usort($roles, static fn (array $a, array $b): int => ($b['date'] <=> $a['date']) ?: ($a['order'] <=> $b['order']));
+        return $roles;
+    }
+
+    private function profileSkillMentions(string $text, array $variants): int
+    {
+        if ($text === '') return 0;
+        // Take the maximum across aliases instead of double-counting the
+        // same wording when canonical and alternate labels overlap.
+        $best = 0;
+        foreach ($variants as $variant) {
+            if ($variant === '') continue;
+            $count = preg_match_all('~(?<![\p{L}\p{N}])' . preg_quote($variant, '~') . '(?![\p{L}\p{N}])~iu', $text);
+            if ($count !== false) $best = max($best, $count);
+        }
+        return $best;
+    }
+
+    private function skillSectionKind(string $line): ?string
+    {
+        $line = trim($line, " \t:");
+        if (preg_match('~^(?:professional accomplishments|responsibilities|key responsibilities|roles? (?:&|and) responsibilities|employment details|professional experience details|career progression|career journey|career timeline|work profile|work experience details|career overview|experience summary|professional history|employment summary|job profile|work details|professional assignments|industry experience|industrial experience|industry exposure|industrial exposure|industrial (?:core )?(?:explorance|exploration|exposure)|industry overview|career experience|employment record|professional engagements|professional journey)$~iu', $line)) return 'work';
+        if (preg_match('~^(?:professional profile|professional overview|career profile|profile overview)$~iu', $line)) return 'summary';
+        if (preg_match('~^(?:skill levels?|proficiency levels?|languages? proficiency|personal particulars|academic records?|academic credentials|professional qualifications?|training (?:&|and) certifications?|hobbies (?:&|and) interests|career achievements|key achievements|affiliations?|research papers?|publications?|personal vitae|personal particulars|personal information|academic awards|professional memberships)$~iu', $line)) return 'other';
+        if (preg_match('~^(?:technical purview|technical proficiency|technical proficiencies|technical knowledge|computer proficiency|computer proficiencies|computer literacy|it proficiency|tools(?: &| and) software|software tools|digital skills|technical capabilities|technology stack|tech stack)$~iu', $line)) return 'skills';
+        if (preg_match('~^(?:achievements?|awards(?: & recognition| and recognition)?|honou?rs(?: & awards| and awards)?)$~iu', $line)) return 'achievements';
+        $kind = $this->resumeSectionType($line);
+        return $kind === 'skill_group' ? 'skills' : $kind;
+    }
+
+    private function skillKey(string $value): string
+    {
+        $value = mb_strtolower(trim($value), 'UTF-8');
+        // Do not strip '+' or '#' (C++, C# must stay distinct from C).
+        $value = preg_replace('~\s+~u', ' ', $value) ?? $value;
+        $value = preg_replace('~\s*[-–—]\s*~u', '-', $value) ?? $value;
+        return $value;
+    }
+
+    private function cleanSkillLabel(string $value): string
+    {
+        $value = rtrim(trim($value), '.');
+        if (strcasecmp($value, 'Visual Basic') === 0) return 'Visual Basic';
+        // A level can qualify a named skill, but is not a skill on its own.
+        $value = preg_replace('~(?:\s+|\s*\(\s*|\s*[-–—:]\s*)(?:upper\s+intermediate|lower\s+intermediate|intermediate|advanced|beginner|basic|expert|proficient)(?:\s*\))?\s*$~iu', '', $value) ?? $value;
+        return rtrim(trim($this->repairJoinedWords($value)), '.-');
+    }
+
+    private function addProfileSkill(array &$skills, string $skill, array $metadata): void
+    {
+        $skill = trim($skill);
+        if ($skill === '' || mb_strlen($skill) > 72 || $this->isSkillContextMetadata($skill, $metadata)) return;
+        $key = $this->skillKey($skill);
+        $skills[$key] ??= $skill;
+    }
+
+    private function hasProfessionalSkillContext(string $text, string $term): bool
+    {
+        // Generic words should not be recovered from a mere job/department
+        // reference. Require a clear competence/usage cue nearby.
+        $term = preg_quote($term, '~');
+        return preg_match('~(?:\b(?:expertise|experience|proficient|skilled|knowledge|speciali[sz]ing|worked|working|using|used|developed|handling|managed|managing|including|across|tools?|technologies|technical skills|technical purview|proficiency|platforms?)\b[^.!?]{0,65}(?<![\p{L}\p{N}])' . $term . '(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])' . $term . '(?![\p{L}\p{N}])\s+(?:skills|management|operations|development|distribution|products|analysis|screening|reporting))~iu', $text) === 1;
+    }
+
+    private function isSkillRoleOrEmployer(string $value): bool
+    {
+        if (preg_match('~^(?:(?:sr\.?|jr\.?|senior|junior|assistant|deputy|chief|regional|branch|location|area|relationship|sales|credit|operations|product|business)\s+)?(?:manager|officer|analyst|executive|director|consultant|engineer|developer|specialist|lead|trainee)\s*:\s*\S~iu', $value)) return true;
+        if (preg_match('~^[\p{L}\p{N}][\p{L}\p{N}.& -]{1,90}\b(?:ltd\.?|limited|llp|inc\.?|bank|securities|corporation|company)\s*[,|]\s*\p{L}~iu', $value)) return true;
+        // Only unambiguous title/company patterns (not loose words such as
+        // finance, sales, management, or development on their own).
+        if (preg_match('~^(?:senior|junior|assistant|deputy|chief|regional|branch|location|area|relationship|sales|product|credit|operations|business|general|management)\s+(?:[\p{L}]+\s+){0,2}(?:manager|officer|analyst|executive|trainee|director|associate|developer|engineer|consultant|recruiter|clerk|supervisor)\b(?:\s*[-–—(/|].*)?$~iu', $value)) return true;
+        if (preg_match('~^(?:vice president|assistant vice president|assistant manager|manager|director|officer|analyst|engineer|developer|consultant|management trainee)\s*[-–—(/|]\s*.+$~iu', $value)) return true;
+        if (preg_match('~\b(?:ltd\.?|limited|pvt\.?|private limited|llp|inc\.?|corporation)\s*(?:\([^)]*\))?$~iu', $value)) return true;
+        if (preg_match('~^[\p{Lu}\p{N}][\p{Lu}\p{N}&.-]{1,15}\s+[^\n]{0,45}\b(?:bank|securities|venture house|group|holdings|corporation)$~u', $value)) return true;
+        if (preg_match('~^[\p{Lu}\p{N}][\p{Lu}\p{N}&.-]{1,15}\s+(?:Securities|Bank|Venture House)\b~u', $value)) return true;
+        return false;
+    }
+
+    private function isSkillContextMetadata(string $value, array $metadata = []): bool
+    {
+        $value = trim($value, " \t.:");
+        if ($value === '' || $this->skillSectionKind($value) !== null
+            || isset($metadata[$this->skillKey($value)])
+            || $this->isNonSkillMetadata($value)
+            || $this->isSkillRoleOrEmployer($value)) return true;
+        if (preg_match('~^(?:(?:upper|lower)\s+)?(?:advanced|intermediate|beginner|basic|expert|proficient|proficiency)(?:\s+(?:(?:upper|lower)\s+)?(?:advanced|intermediate|beginner|basic|expert|proficient|proficiency))*$~iu', $value)) return true;
+        if (preg_match('~^(?:onwards?|present|current|ongoing|till date|from|ratio|rating|loss|management|analysis|development|operations|research|reporting|assessment|appraisal|planning|strategy|documentation|coordination|execution|closure|risk|making|hard[ -]?working|punctual|self[ -]?motivated|new to bank|existing to bank)$~iu', $value)) return true;
+        if (preg_match('~\b(?:succession paths?|venture house|office address|financial year|proficiency level|certified by|certification examination)\b~iu', $value)) return true;
+        $city = $this->extractKnownIndianCity($value);
+        if ($city !== null && (preg_match('~^(?:[\p{L} .-]{2,35}\s*(?:\([^)]*\)|\s*(?:,|&|/|and)\s*[\p{L} .,&/-]+))$~iu', $value)
+            || strcasecmp($city, $value) === 0)) return true;
+        return false;
+    }
+
+    private function isNonSkillMetadata(string $value): bool
+    {
+        $value = trim($value, " \t.:");
+        if ($this->resumeSectionType($value) !== null) return true;
+        if (preg_match('~^(?:personal details|passport details|date of birth|dob|contact address|address|email(?: id)?|mobile|phone|nationality|marital status|gender|sex|father.s name|name|salary|current ctc|expected ctc|notice period|course|college(?:/institute)?|university|institution|year|percentage|marks|grade|location|designation|job title|company(?: name)?|employer)(?:\s*[:=]|$)~iu', $value)) return true;
+        if (preg_match('~^(?:male|female|married|unmarried|single|indian|english|hindi|marathi|kannada|tamil|telugu|gujarati|bengali|punjabi|malayalam|urdu|reading|painting|cooking|gardening|photography|music|singing|cricket)(?:\s*\([^)]*\))?$~iu', $value)) return true;
+        if (preg_match('~^(?:MBA|MCA|BCA|BBA|BBI|BMS|MMS|PGDBM|[BM]\.?\s*(?:Com|Tech|Sc|A|E)|H\.?S\.?C\.?|S\.?S\.?C\.?|PUC|12th|10th|Diploma|Bachelor|Master)\b~iu', $value)) return true;
+        if (preg_match('~@|https?://|\b(?:19|20)\d{2}\b|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b|\b\d{6,}\b|\b\d+\s*(?:cr|crores?|lpa|lakhs?|years?|months?)\b~iu', $value)) return true;
+        if (preg_match('~\b(?:university|college|high school|institute|institution|flat\s*(?:no\.?|number|\d)|pin\s*code|road|street|nationality|passport)\b~iu', $value)) return true;
+        if (!preg_match('~^(?:new|existing) to bank$~iu', $value) && preg_match('~\b(?:bank|ltd\.?|limited|pvt\.?|inc\.?|llp|corp\.?)\s*(?:\(|$)~iu', $value) && $this->looksLikeCompanyName($value)) return true;
+        if (preg_match('~^(?:senior |junior |assistant |deputy |chief |regional |branch |relationship |sales |account |project |product |business |software |credit |operations |general )*(?:manager|officer|analyst|executive|trainee|director|associate|developer|engineer|consultant|recruiter|clerk|cashier|supervisor)(?:\s*\([^)]*\))?$~iu', $value)) return true;
+        return false;
+    }
+
+    private function isPlausibleSkill(string $value): bool
+    {
+        if ($value === '' || mb_strlen($value) > 62 || !preg_match('~\p{L}~u', $value)) return false;
+        if ($this->isSkillContextMetadata($value)) return false;
+        if (substr_count($value, '(') !== substr_count($value, ')')) return false;
+        if (preg_match('~[@:;]|^\d|\d+\s*%|\b(?:etc\.?|i\.e\.|e\.g\.|w\.r\.t\.?|including|as per|for the|of the|to the|with|across|through|from|within|among|along|towards|in organization|of branch|on time|as needed|to customer)\b~iu', $value)) return false;
+        if (preg_match('~^(?:ability to|strong\b|proven\b|responsible\b|worked\b|working (?:at|with|in|on)\b|handling\b|handled\b|managing\b|managed\b|maintaining\b|maintained\b|verifying\b|verified\b|ensuring\b|ensured\b|conducting\b|conducted\b|developing\b|developed\b|performing\b|performed\b|monitoring of\b|monitored\b|providing\b|provided\b|building\b|sourcing the\b|increasing\b|adhered\b|successfully\b|input\b|raising\b|follow up of\b|i\b|we\b|and\b|or\b|of\b|to\b|for\b|with\b)~iu', $value)) return false;
+        if (preg_match('~\b(?:skills?\s*levels?|management\s+cycle|team\s+management\s+team|progression tracking|industrial core|ops\. requirement|competency level)\b~iu', $value)) return false;
+        // Unknown explicit items need positive competence evidence, not merely
+        // a short length. Domain-independent noun phrases remain supported.
+        if (str_word_count($value) > 7) return false;
+        if (preg_match('~\b(?:and|or|of|the|to|for|with)$~iu', $value)) return false;
+        $head = trim(preg_replace('~\s*\([^()]*\)\s*$~u', '', $value) ?? $value);
+        return preg_match('~\b(?:management|analysis|analytics|assessment|appraisal|planning|strategy|forecasting|accounting|auditing|audit|reporting|research|reconciliation|compliance|documentation|coordination|operations|administration|engineering|programming|development|design|testing|debugging|optimization|optimisation|mentoring|training|coaching|communication|negotiation|sourcing|recruitment|acquisition|retention|onboarding|conversion|implementation|integration|processing|screening|verification|underwriting|budgeting|leadership|marketing|networking|security|automation|visualization|modelling|modeling|troubleshooting|support|advisory|financ(?:e|ing)|banking|loans?|investments?|funds?|insurance|transfers?|networks?|channels?|distribution|service|services|selling|sales|skill|skills|quality assurance|problem solving|decision making|risk mitigation|data entry|typing|achievement|coordination|forecasting)\s*$~iu', $head) === 1;
+    }
 
     private function repairJoinedWords(string $value): string
     {
@@ -3113,7 +4156,7 @@ class ResumeParserService
             )
         );
 
-         $endHeadings = array_values(array_diff(array_unique(array_merge($endHeadings, ['KEY SKILLS','CORE SKILLS','TECHNICAL SKILLS','COURSES & CERTIFICATIONS','COURSES AND CERTIFICATIONS','LANGUAGES','HOBBIES & INTERESTS','HOBBIES','STRENGTHS','EDUCATION','CERTIFICATIONS','PROFESSIONAL EXPERIENCE','WORK EXPERIENCE','PROFESSIONAL SUMMARY'])), $startHeadings));
+         $endHeadings = array_values(array_diff(array_unique(array_merge($endHeadings, ['KEY SKILLS','CORE SKILLS','TECHNICAL SKILLS','COURSES & CERTIFICATIONS','COURSES AND CERTIFICATIONS','LANGUAGES','HOBBIES & INTERESTS','HOBBIES','STRENGTHS','EDUCATION','CERTIFICATIONS','PROFESSIONAL EXPERIENCE','WORK EXPERIENCE','PROFESSIONAL SUMMARY','EDUCATIONAL QUALIFICATION','EDUCATIONAL QUALIFICATIONS','ACADEMIC QUALIFICATIONS','COMMUNICATION & PERSONAL DETAILS','COMMUNICATION AND PERSONAL DETAILS','PERSONAL DETAILS','LANGUAGES KNOWN','LANGUAGE KNOWLEDGE','CONTACT ADDRESS','NATIONALITY','MARITAL STATUS','PASSPORT DETAILS','VALUE PROPOSITION & DECLARATION'])), $startHeadings));
         $endPattern = implode(
             '|',
             array_map(

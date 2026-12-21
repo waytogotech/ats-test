@@ -1776,11 +1776,11 @@ public function upload(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -2853,11 +2853,11 @@ private function formatDuration(
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -3286,38 +3286,6 @@ private function formatDuration(
     // fields used by CandidateController validation and bulk classification.
     // A numeric zero is a valid experience value.
     $requestData = $request->all();
-    // Accept the same fields as the single candidate API.
-
-foreach ([
-    'date_of_birth',
-] as $field) {
-
-    if (array_key_exists($field, $requestData)) {
-        data_set(
-            $requestData,
-            'candidate.' . $field,
-            $requestData[$field]
-        );
-    }
-}
-
-foreach ([
-    'variable_pay',
-    'compensation_benefits',
-    'other_benefits',
-    'performance_ratings',
-    'reason_for_job_change',
-    'highest_education',
-] as $field) {
-
-    if (array_key_exists($field, $requestData)) {
-        data_set(
-            $requestData,
-            'professional_details.' . $field,
-            $requestData[$field]
-        );
-    }
-}
     $originalExperienceData = $requestData;
     $experienceSources = [
         'total_experience' => [
@@ -3388,7 +3356,7 @@ foreach ([
             'candidate.current_ctc_currency' => 'nullable|string|max:20',
             'candidate.current_ctc_unit' => 'nullable|string|max:20',
             'candidate.gender' => 'required|string|max:50',
-            'candidate.date_of_birth' => 'required|date|before:today',
+            'candidate.date_of_birth' => 'nullable|date',
             'candidate.linkedin_profile' => 'nullable|string|max:500',
             'candidate.source' => 'required|string|max:100',
             'candidate.current_job_status' => 'nullable|string|max:100',
@@ -3409,26 +3377,6 @@ foreach ([
             'professional_details.expected_ctc_currency' => 'nullable|string|max:20',
             'professional_details.expected_ctc_unit' => 'nullable|string|max:20',
             'professional_details.preferred_location' => 'nullable|string|max:255',
-            'professional_details.variable_pay' => 'nullable|numeric|min:0',
-            'professional_details.compensation_benefits' => 'nullable|array',
-            'professional_details.compensation_benefits.*' => [
-                'required', 'integer', 'distinct',
-                \Illuminate\Validation\Rule::exists('ats_master_entities', 'id')->where('type', 'compensation_benefits'),
-            ],
-            'professional_details.other_benefits' => 'nullable|string',
-            'professional_details.performance_ratings' => 'nullable|array|max:3',
-            'professional_details.performance_ratings.*' => 'required|array:year,rating',
-            'professional_details.performance_ratings.*.year' => 'required|integer|min:1900|max:' . now()->year . '|distinct',
-            'professional_details.performance_ratings.*.rating' => 'required|numeric|min:0|max:5',
-            'professional_details.reason_for_job_change' => 'nullable|string',
-            'previous_experiences' => 'sometimes|array',
-            'previous_experiences.*' => 'required|array:company_name,job_title,experience,experience_year,experience_month',
-            'previous_experiences.*.company_name' => 'required|string|max:255',
-            'previous_experiences.*.job_title' => 'required|string|max:255',
-            'previous_experiences.*.experience' => 'nullable|numeric|min:0|max:999.99',
-            'previous_experiences.*.experience_year' => 'nullable|integer|min:0|max:998',
-            'previous_experiences.*.experience_month' => 'nullable|integer|min:0|max:11',
-
             'skills' => 'nullable|array',
             'skills.*' => 'required|string|max:100|distinct:ignore_case',
             'tags' => 'nullable|array',
@@ -3442,12 +3390,6 @@ foreach ([
             $item->parsed_data ?? [],
             $requestData
         );
-
-        foreach (['professional_details.compensation_benefits', 'professional_details.performance_ratings', 'previous_experiences'] as $path) {
-            if (\Illuminate\Support\Arr::has($requestData, $path)) {
-                data_set($currentParsedData, $path, data_get($requestData, $path));
-            }
-        }
 
         $attentionFields =
             $this->requiredAttentionFields(
@@ -3492,7 +3434,7 @@ foreach ([
 
         return response()->json(
             data_res(
-                201,
+                422,
                 Config::get('api_messages.invalid'),
                 [
                     'validation_errors' =>
@@ -3504,25 +3446,11 @@ foreach ([
                     ),
                 ]
             ),
-            201
+            422
         );
     }
 
     $validatedData = $validator->validated();
-    if (array_key_exists('previous_experiences', $validatedData)) {
-        foreach ($validatedData['previous_experiences'] as &$previous) {
-            if (isset($previous['experience_year']) || isset($previous['experience_month'])) {
-                $previous['experience'] = round((int) ($previous['experience_year'] ?? 0) + (int) ($previous['experience_month'] ?? 0) / 12, 2);
-            }
-            if (isset($previous['experience'])) {
-                $months = (int) round((float) $previous['experience'] * 12);
-                $previous['experience_year'] = intdiv($months, 12);
-                $previous['experience_month'] = $months % 12;
-            }
-        }
-        unset($previous);
-    }
-
 
     // Convert split experience once, after validation and before merging old parsed data.
     foreach (['total_experience', 'relevant_experience'] as $field) {
@@ -3566,16 +3494,17 @@ foreach ([
         $validatedData['candidate']['mobile_country_code'] = '+91';
     }
 
-    $parsedData = array_replace_recursive(
-        $item->parsed_data ?? [],
-        $validatedData
-    );
+$parsedData = array_replace_recursive(
+    $item->parsed_data ?? [],
+    $validatedData
+);
 
-        foreach (['professional_details.compensation_benefits', 'professional_details.performance_ratings', 'previous_experiences'] as $path) {
-            if (\Illuminate\Support\Arr::has($validatedData, $path)) {
-                data_set($parsedData, $path, data_get($validatedData, $path));
-            }
-        }
+// Replace submitted skills completely instead of merging old indexes.
+if (array_key_exists('skills', $validatedData)) {
+    $parsedData['skills'] = array_values(
+        $validatedData['skills']
+    );
+}
 
     $email = strtolower(
         trim(
@@ -3621,7 +3550,6 @@ foreach ([
             'current_location' => 'Current location',
             'notice_period' => 'Notice period',
             'gender' => 'Gender',
-            'date_of_birth' => 'Date of birth',
             'current_ctc' => 'Current CTC',
             'current_job_title' => 'Current job title',
             'current_company' => 'Current company',
@@ -3640,7 +3568,7 @@ foreach ([
 
         return response()->json(
             data_res(
-                201,
+                422,
                 'Candidate details saved, but required fields need attention.',
                 [
                     'validation_errors' => $validationErrors,
@@ -3650,7 +3578,7 @@ foreach ([
                     ),
                 ]
             ),
-            201
+            422
         );
     }
 
@@ -3814,11 +3742,11 @@ foreach ([
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -3988,11 +3916,11 @@ foreach ([
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -4341,11 +4269,11 @@ foreach ([
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -4793,14 +4721,7 @@ foreach ([
                 'highest_education' =>
                     $professional['highest_education']
                     ?? null,
-                'variable_pay' => $professional['variable_pay'] ?? null,
-                'compensation_benefits' => $professional['compensation_benefits'] ?? [],
-                'other_benefits' => $professional['other_benefits'] ?? null,
-                'performance_ratings' => $professional['performance_ratings'] ?? [],
-                'reason_for_job_change' => $professional['reason_for_job_change'] ?? null,
             ],
-
-            'previous_experiences' => $parsed['previous_experiences'] ?? [],
 
             'skills' =>
                 $parsed['skills'] ?? [],

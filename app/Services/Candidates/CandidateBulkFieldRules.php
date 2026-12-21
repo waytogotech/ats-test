@@ -11,23 +11,85 @@ use Illuminate\Validation\Validator as LaravelValidator;
  */
 class CandidateBulkFieldRules
 {
-  public static function flattened(array $parsed): array
-{
-    $candidate = (array) ($parsed['candidate'] ?? []);
-    $professional = (array) ($parsed['professional_details'] ?? []);
+    public static function flattened(array $parsed): array
+    {
+        $candidate = (array) ($parsed['candidate'] ?? []);
+        $professional = (array) ($parsed['professional_details'] ?? []);
 
-    $data = array_merge($candidate, $professional, [
-        'skills' => $parsed['skills'] ?? [],
-        'tags' => $parsed['tags'] ?? [],
-        'resume' => null,
-    ]);
-
-    if (array_key_exists('previous_experiences', $parsed)) {
-        $data['previous_experiences'] = $parsed['previous_experiences'];
+        return array_merge($candidate, $professional, [
+            'skills' => $parsed['skills'] ?? [],
+            'tags' => $parsed['tags'] ?? [],
+            'resume' => null,
+        ]);
     }
 
-    return $data;
-}
+//    public static function rules(?string $status = null): array
+// {
+//     return [
+//         'status' => 'nullable|in:draft,active,inactive',
+
+//         'full_name' => 'required|string|max:150|regex:/^[\p{L}\p{M} .\'\-]+$/u',
+
+//         'email' => 'required|email|max:255|regex:/@[^@\s]+\.(?!www$)[a-z]{2,63}$/iD',
+
+//         'mobile_country_code' => 'required|string|max:10',
+//         'mobile_number' => 'required|string|digits:10',
+
+//         'current_location' => 'required|string|max:255',
+//         'notice_period' => 'required|string|max:100',
+//         'current_ctc' => 'required|numeric|min:0',
+
+//         'current_ctc_currency' => 'nullable|string|max:20',
+//         'current_ctc_unit' => 'nullable|string|max:20',
+
+//         'gender' => 'required|string|max:50',
+//         'date_of_birth' => 'nullable|date|before:today',
+
+//         'linkedin_profile' => 'nullable|string|max:500',
+
+//         'current_job_title' => 'required|string|max:255',
+//         'current_company' => 'required|string|max:255',
+
+//         'total_experience' => 'required|numeric|min:0',
+//         'relevant_experience' => 'nullable|numeric|min:0',
+
+//         'total_experience_month' => 'nullable|integer|min:0|max:12',
+//         'relevant_experience_month' => 'nullable|integer|min:0|max:12',
+
+//         'highest_education' => 'nullable|string|max:255',
+//         'expected_ctc' => 'nullable|numeric|min:0',
+//         'expected_ctc_currency' => 'nullable|string|max:20',
+//         'expected_ctc_unit' => 'nullable|string|max:20',
+
+//         'preferred_location' => 'nullable|string|max:255',
+
+//         'skills' => 'required|array|min:5',
+//         'skills.*' => 'required|string|max:100|distinct:ignore_case',
+
+//         'tags' => 'nullable|array',
+//         'tags.*' => 'string|max:100',
+
+//         'source' => 'required|string|max:100',
+
+//         'current_job_status' => 'nullable|string|max:100',
+//         'relocation_preference' => 'nullable|string|max:100',
+//         'notes' => 'nullable|string|max:500',
+
+//         'resume' => 'nullable|file|mimes:pdf,doc,docx|max:5120',
+
+//         'job_id' => 'nullable|exists:ats_job_basic_details,id',
+//         'job_source' => 'nullable|in:all,ats_jobs_only,ats_posted_workassist_job,workassist_job',
+//         'external_job_id' => 'nullable|numeric',
+
+//         'candidate_source' => 'nullable|in:all,ats_candidate,workassist_candidate,ats_registered,workassist_registered',
+
+//         'pipeline_id' => 'nullable|exists:ats_pipelines,id',
+//         'pipeline_stage_id' => 'nullable|exists:ats_pipeline_stages,id',
+//         'stage_id' => 'nullable|exists:ats_pipeline_stages,id',
+//         'stage' => 'nullable|string|max:100',
+//     ];
+// }
+
 public static function rules(?string $status = null): array
 {
     return [
@@ -35,7 +97,7 @@ public static function rules(?string $status = null): array
 
         'full_name' => 'required|string|max:150|regex:/^[\p{L}\p{M} .\'\-]+$/u',
 
-        'email' => 'required|email|max:255|regex:/@[^@\s]+\.(?!www$)[a-z]{2,63}$/iD',
+       'email' => 'required|email:rfc,dns|max:255|regex:/@[^@\s]+\.[a-z]{2,63}$/iD',
 
         'mobile_country_code' => 'required|string|max:10',
         'mobile_number' => 'required|string|digits:10',
@@ -48,7 +110,7 @@ public static function rules(?string $status = null): array
         'current_ctc_unit' => 'nullable|string|max:20',
 
         'gender' => 'required|string|max:50',
-        'date_of_birth' => 'required|date|before:today',
+        'date_of_birth' => 'nullable|date|before:today',
 
         'linkedin_profile' => 'nullable|string|max:500',
 
@@ -56,72 +118,19 @@ public static function rules(?string $status = null): array
         'current_company' => 'required|string|max:255',
 
         'total_experience' => 'required_without:total_experience_year|nullable|numeric|min:0',
-        'relevant_experience' => 'nullable|numeric|min:0',
-
         'total_experience_year' => 'required_without:total_experience|nullable|integer|min:0',
         'total_experience_month' => 'nullable|integer|min:0|max:12',
 
+        'relevant_experience' => 'nullable|numeric|min:0',
         'relevant_experience_year' => 'nullable|integer|min:0',
         'relevant_experience_month' => 'nullable|integer|min:0|max:12',
 
-        'highest_education' => 'nullable|string|max:255',
+        'highest_education' => 'required|string|max:255',
         'expected_ctc' => 'nullable|numeric|min:0',
         'expected_ctc_currency' => 'nullable|string|max:20',
         'expected_ctc_unit' => 'nullable|string|max:20',
 
         'preferred_location' => 'nullable|string|max:255',
-
-        // Additional professional details
-
-        'variable_pay' => 'nullable|numeric|min:0',
-
-        'compensation_benefits' => 'nullable|array',
-
-        'compensation_benefits.*' => [
-            'required',
-            'integer',
-            'distinct',
-            \Illuminate\Validation\Rule::exists(
-                'ats_master_entities',
-                'id'
-            )->where('type', 'compensation_benefits'),
-        ],
-
-        'other_benefits' => 'nullable|string',
-
-        'performance_ratings' => 'nullable|array|max:3',
-
-        'performance_ratings.*' => 'required|array:year,rating',
-
-        'performance_ratings.*.year' =>
-            'required|integer|min:1900|max:' . now()->year . '|distinct',
-
-        'performance_ratings.*.rating' =>
-            'required|numeric|min:0|max:5',
-
-        'reason_for_job_change' => 'nullable|string',
-
-        // Previous experiences
-
-        'previous_experiences' => 'sometimes|array',
-
-        'previous_experiences.*' =>
-            'required|array:company_name,job_title,experience,experience_year,experience_month',
-
-        'previous_experiences.*.company_name' =>
-            'required|string|max:255',
-
-        'previous_experiences.*.job_title' =>
-            'required|string|max:255',
-
-        'previous_experiences.*.experience' =>
-            'nullable|numeric|min:0|max:999.99',
-
-        'previous_experiences.*.experience_year' =>
-            'nullable|integer|min:0|max:998',
-
-        'previous_experiences.*.experience_month' =>
-            'nullable|integer|min:0|max:11',
 
         'skills' => 'required|array|min:5',
         'skills.*' => 'required|string|max:100|distinct:ignore_case',
@@ -160,6 +169,17 @@ public static function messages(): array
         'email.email' => 'Please enter a valid email address.',
         'email.regex' => 'Please enter a valid email address.',
         'email.max' => 'Email address must not exceed 255 characters.',
+        'total_experience.required_without' => 'Total experience is required.',
+
+'total_experience_year.required_without' => 'Total experience is required.',
+
+'total_experience_year.integer' => 'Total experience in years must be a whole number.',
+
+'total_experience_year.min' => 'Total experience cannot be negative.',
+
+'relevant_experience_year.integer' => 'Relevant experience in years must be a whole number.',
+
+'relevant_experience_year.min' => 'Relevant experience cannot be negative.',
 
         'mobile_country_code.required' => 'Mobile country code is required.',
 
@@ -182,98 +202,6 @@ public static function messages(): array
         'date_of_birth.required' => 'Date of birth is required.',
         'date_of_birth.date' => 'Please enter a valid date of birth.',
         'date_of_birth.before' => 'Date of birth must be before today.',
-        'variable_pay.numeric' => 'Variable pay must be a valid number.',
-'variable_pay.min' => 'Variable pay cannot be negative.',
-
-'compensation_benefits.array' =>
-    'Compensation benefits must be provided as an array.',
-
-'compensation_benefits.*.required' =>
-    'Compensation benefit ID is required.',
-
-'compensation_benefits.*.integer' =>
-    'Compensation benefit ID must be an integer.',
-
-'compensation_benefits.*.distinct' =>
-    'Duplicate compensation benefits are not allowed.',
-
-'compensation_benefits.*.exists' =>
-    'Selected compensation benefit is invalid.',
-
-'other_benefits.string' =>
-    'Other benefits must be a valid string.',
-
-'performance_ratings.array' =>
-    'Performance ratings must be provided as an array.',
-
-'performance_ratings.max' =>
-    'Maximum 3 yearly performance ratings are allowed.',
-
-'performance_ratings.*.year.required' =>
-    'Performance rating year is required.',
-
-'performance_ratings.*.year.integer' =>
-    'Performance rating year must be a valid integer.',
-
-'performance_ratings.*.year.distinct' =>
-    'Duplicate performance rating years are not allowed.',
-
-'performance_ratings.*.rating.required' =>
-    'Performance rating is required.',
-
-'performance_ratings.*.rating.numeric' =>
-    'Performance rating must be a valid number.',
-
-'performance_ratings.*.rating.min' =>
-    'Performance rating cannot be less than 0.',
-
-'performance_ratings.*.rating.max' =>
-    'Performance rating cannot be greater than 5.',
-
-'reason_for_job_change.string' =>
-    'Reason for job change must be a valid string.',
-
-'previous_experiences.array' =>
-    'Previous experiences must be provided as an array.',
-
-'previous_experiences.*.company_name.required' =>
-    'Previous company name is required.',
-
-'previous_experiences.*.job_title.required' =>
-    'Previous job title is required.',
-
-'previous_experiences.*.experience.numeric' =>
-    'Previous experience must be a valid number.',
-
-'previous_experiences.*.experience.min' =>
-    'Previous experience cannot be negative.',
-
-'previous_experiences.*.experience_year.integer' =>
-    'Previous experience years must be a whole number.',
-
-'previous_experiences.*.experience_year.min' =>
-    'Previous experience years cannot be negative.',
-
-'previous_experiences.*.experience_month.integer' =>
-    'Previous experience months must be a whole number.',
-
-'previous_experiences.*.experience_month.min' =>
-    'Previous experience months cannot be negative.',
-
-'previous_experiences.*.experience_month.max' =>
-    'Previous experience months cannot exceed 11.',
-
-'total_experience.required_without' =>
-    'Total experience is required.',
-
-'total_experience_year.required_without' =>
-    'Total experience in years is required.',
-
-'total_experience_year.integer' =>
-    'Total experience in years must be a whole number.',
-
-'total_experience_year.min' =>
-    'Total experience in years cannot be negative.',
 
         'current_job_title.required' => 'Current job title is required.',
         'current_job_title.max' => 'Current job title must not exceed 255 characters.',
@@ -310,7 +238,7 @@ public static function messages(): array
         'resume.max' => 'Resume file size must not exceed 5 MB.',
     ];
 }
-public static function validator(array $parsed): LaravelValidator
+ public static function validator(array $parsed): LaravelValidator
 {
     $data = self::flattened($parsed);
 

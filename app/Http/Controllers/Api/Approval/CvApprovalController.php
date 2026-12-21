@@ -20,6 +20,7 @@ use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\Pipeline\JobPipelineMapping;
 use App\Models\User;
 use App\Services\Candidates\CandidateOwnershipService;
+use App\Services\CandidateApplicationService;
 use Carbon\Carbon;
 
 class CvApprovalController extends Controller
@@ -49,6 +50,8 @@ class CvApprovalController extends Controller
     try {
         $user = $request->user();
         $organizationId = $user->organization_id ?? 1;
+        $isTracking =
+    $request->attributes->get('internal_my_approval_tracking') === true;
 
         /*
         |--------------------------------------------------------------------------
@@ -71,7 +74,10 @@ class CvApprovalController extends Controller
 
         $validator = Validator::make($request->all(), [
             'search' => ['nullable', 'string', 'max:255'],
-            'query_raised' => ['nullable', 'boolean'],
+          'query_status' => [
+    'nullable',
+    'in:Open,In Progress,Closed'
+],
             'job_search' => ['nullable', 'string', 'max:255'],
             'status' => ['nullable', 'in:Pending,Approved,Rejected'],
             'requested_by' => ['nullable', 'integer'],
@@ -87,16 +93,17 @@ class CvApprovalController extends Controller
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
 
-        if ($validator->fails()) {
-            return response()->json(
-                data_res(
-                    201,
-                    Config::get('api_messages.invalid'),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
+       if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            // Config::get('api_messages.invalid'),
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         $perPage = (int) $request->get(
             'per_page',
@@ -229,67 +236,7 @@ $allowedJobIds = array_values(
                 ->unique()
                 ->values();
 
-        /*
-        |--------------------------------------------------------------------------
-        | Job Wise Counts
-        |--------------------------------------------------------------------------
-        */
-
-        $jobCounts =
-            (clone $masterApprovalQuery)
-                ->selectRaw(
-                    'job_id, COUNT(*) as total_count'
-                )
-                ->groupBy('job_id')
-                ->pluck(
-                    'total_count',
-                    'job_id'
-                );
-
-        $pendingJobCounts =
-            (clone $masterApprovalQuery)
-                ->where(
-                    'status',
-                    'Pending'
-                )
-                ->selectRaw(
-                    'job_id, COUNT(*) as total_count'
-                )
-                ->groupBy('job_id')
-                ->pluck(
-                    'total_count',
-                    'job_id'
-                );
-
-        $approvedJobCounts =
-            (clone $masterApprovalQuery)
-                ->where(
-                    'status',
-                    'Approved'
-                )
-                ->selectRaw(
-                    'job_id, COUNT(*) as total_count'
-                )
-                ->groupBy('job_id')
-                ->pluck(
-                    'total_count',
-                    'job_id'
-                );
-
-        $rejectedJobCounts =
-            (clone $masterApprovalQuery)
-                ->where(
-                    'status',
-                    'Rejected'
-                )
-                ->selectRaw(
-                    'job_id, COUNT(*) as total_count'
-                )
-                ->groupBy('job_id')
-                ->pluck(
-                    'total_count',
-                    'job_id'
-                );
+       
 
         /*
         |--------------------------------------------------------------------------
@@ -323,15 +270,7 @@ $allowedJobIds = array_values(
                 )
                 ->get();
 
-        $masterPipelineByJobSource =
-            $masterPipelineMappings
-                ->groupBy(
-                    fn ($mapping) =>
-                        $mapping->job_id .
-                        '|' .
-                        $mapping->job_source
-                );
-
+      
         /*
         |--------------------------------------------------------------------------
         | Job Search Master
@@ -452,124 +391,95 @@ $allowedJobIds = array_values(
         | Requested By Master
         |--------------------------------------------------------------------------
         */
+$masterRequestedBy = collect();
 
-        $requestedByIds =
-            (clone $masterApprovalQuery)
-                ->pluck(
-                    'requested_by'
-                )
-                ->filter()
-                ->unique()
-                ->values();
+if (! $isTracking) {
+    $requestedByIds = (clone $masterApprovalQuery)
+        ->pluck('requested_by')
+        ->filter()
+        ->unique()
+        ->values();
 
-        $masterRequestedBy =
-            User::query()
-                ->whereIn(
-                    'id',
-                    $requestedByIds
-                        ->all()
-                )
-                ->get([
-                    'id',
-                    'first_name',
-                    'last_name',
-                    'email',
-                    'avatar',
-                ])
-                ->map(
-                    fn ($requestedUser) => [
-                        'id' =>
-                            $requestedUser->id,
+    $masterRequestedBy = User::query()
+        ->whereIn('id', $requestedByIds->all())
+        ->get([
+            'id',
+            'first_name',
+            'last_name',
+            'email',
+            'avatar',
+        ])
+        ->map(fn ($requestedUser) => [
+            'id' => $requestedUser->id,
 
-                        'name' =>
-                            trim(
-                                ($requestedUser->first_name ?? '') .
-                                ' ' .
-                                ($requestedUser->last_name ?? '')
-                            ),
+            'name' => trim(
+                ($requestedUser->first_name ?? '') . ' ' .
+                ($requestedUser->last_name ?? '')
+            ),
 
-                        'email' =>
-                            $requestedUser->email,
+            'email' => $requestedUser->email,
 
-                        'avatar' =>
-                            $requestedUser->avatar,
-                    ]
-                )
-                ->sortBy(
-                    'name',
-                    SORT_NATURAL |
-                    SORT_FLAG_CASE
-                )
-                ->values();
-
+            'avatar' => $requestedUser->avatar,
+        ])
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+}
         /*
         |--------------------------------------------------------------------------
         | Internal Recruiters Master
         |--------------------------------------------------------------------------
         */
+$masterInternalRecruiters = collect();
 
-        $masterInternalRecruiterIds =
-            AtsJobInternalRecruiterResponsibility::query()
-                ->whereIn(
-                    'job_basic_detail_id',
-                    $masterJobIds
-                        ->all()
-                )
-                ->where(
-                    'cv_approval',
-                    true
-                )
-                ->pluck(
-                    'user_id'
-                )
-                ->filter()
-                ->unique()
-                ->values();
+if (! $isTracking) {
+    $masterInternalRecruiterIds =
+        AtsJobInternalRecruiterResponsibility::query()
+            ->whereIn(
+                'job_basic_detail_id',
+                $masterJobIds->all()
+            )
+            ->where('cv_approval', true)
+            ->pluck('user_id')
+            ->filter()
+            ->unique()
+            ->values();
 
-        $masterInternalRecruiters =
-            User::query()
-                ->whereIn(
-                    'id',
-                    $masterInternalRecruiterIds
-                        ->all()
-                )
-                ->get([
-                    'id',
-                    'first_name',
-                    'last_name',
-                    'email',
-                    'avatar',
-                    'status',
-                ])
-                ->map(
-                    fn ($internalUser) => [
-                        'id' =>
-                            $internalUser->id,
+    $masterInternalRecruiters = User::query()
+        ->whereIn(
+            'id',
+            $masterInternalRecruiterIds->all()
+        )
+        ->get([
+            'id',
+            'first_name',
+            'last_name',
+            'email',
+            'avatar',
+            'status',
+        ])
+        ->map(fn ($internalUser) => [
+            'id' => $internalUser->id,
 
-                        'name' =>
-                            trim(
-                                ($internalUser->first_name ?? '') .
-                                ' ' .
-                                ($internalUser->last_name ?? '')
-                            ),
+            'name' => trim(
+                ($internalUser->first_name ?? '') . ' ' .
+                ($internalUser->last_name ?? '')
+            ),
 
-                        'email' =>
-                            $internalUser->email,
+            'email' => $internalUser->email,
 
-                        'avatar' =>
-                            $internalUser->avatar,
+            'avatar' => $internalUser->avatar,
 
-                        'status' =>
-                            $internalUser->status,
-                    ]
-                )
-                ->sortBy(
-                    'name',
-                    SORT_NATURAL |
-                    SORT_FLAG_CASE
-                )
-                ->values();
-
+            'status' => $internalUser->status,
+        ])
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+}
         /*
         |--------------------------------------------------------------------------
         | Pipeline Master
@@ -672,14 +582,21 @@ $allowedJobIds = array_values(
         */
 
         $masterData = [
-            'query_raised' => [
+            'query_status' => [
     [
-        'id' => true,
-        'name' => 'Query Raised',
+        'id' => 'Open',
+        'name' => 'Open',
+        'short_code' => 'open',
     ],
     [
-        'id' => false,
-        'name' => 'Query Not Raised',
+        'id' => 'In Progress',
+        'name' => 'In Progress',
+        'short_code' => 'in_progress',
+    ],
+    [
+        'id' => 'Closed',
+        'name' => 'Closed',
+        'short_code' => 'closed',
     ],
 ],
             'statuses' =>
@@ -746,7 +663,7 @@ $allowedJobIds = array_values(
 
         $query =
             clone $accessQuery;
-            // START: CV Approval Query Filter
+          // START: CV Approval Query Status Filter
 
 $queryViewer = $request->attributes->get(
     'internal_approval_query_viewer',
@@ -758,35 +675,35 @@ $visibleApprovalQueries = app(
 )->scope($queryViewer)
     ->where('approval_type', 'cv');
 
-if ($request->filled('query_raised')) {
+if ($request->filled('query_status')) {
 
-    $queryFilter = function ($approvalQuery) use (
-        $visibleApprovalQueries
-    ) {
-        $approvalQuery->whereIn(
-            'ats_approval_queries.id',
-            (clone $visibleApprovalQueries)
-                ->select('ats_approval_queries.id')
-        );
-    };
+    $queryStatus = $request->input('query_status');
 
-    if ($request->boolean('query_raised')) {
-
-        $query->whereHas(
-            'approvalQueries',
-            $queryFilter
-        );
-
-    } else {
-
-        $query->whereDoesntHave(
-            'approvalQueries',
-            $queryFilter
-        );
-    }
+    $query->whereHas(
+        'approvalQueries',
+        function ($approvalQuery) use (
+            $visibleApprovalQueries,
+            $queryStatus
+        ) {
+            $approvalQuery
+                ->where(
+                    'ats_approval_queries.status',
+                    $queryStatus
+                )
+                ->whereIn(
+                    'ats_approval_queries.id',
+                    (clone $visibleApprovalQueries)
+                        ->where(
+                            'status',
+                            $queryStatus
+                        )
+                        ->select('ats_approval_queries.id')
+                );
+        }
+    );
 }
 
-// END: CV Approval Query Filter
+// END: CV Approval Query Status Filter
 
         /*
         |--------------------------------------------------------------------------
@@ -1485,24 +1402,20 @@ $workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
         |--------------------------------------------------------------------------
         */
 
-        $responsibilityRows =
-            AtsJobInternalRecruiterResponsibility::query()
-                ->with([
-                    'user:id,first_name,last_name,email,avatar,status',
-                ])
-                ->whereIn(
-                    'job_basic_detail_id',
-                    $pageJobIds
-                        ->all()
-                )
-                ->where(
-                    'cv_approval',
-                    true
-                )
-                ->get()
-                ->groupBy(
-                    'job_basic_detail_id'
-                );
+       $responsibilityRows =
+    AtsJobInternalRecruiterResponsibility::query()
+        ->when(! $isTracking, function ($query) {
+            $query->with([
+                'user:id,first_name,last_name,email,avatar,status',
+            ]);
+        })
+        ->whereIn(
+            'job_basic_detail_id',
+            $pageJobIds->all()
+        )
+        ->where('cv_approval', true)
+        ->get()
+        ->groupBy('job_basic_detail_id');
 
         /*
         |--------------------------------------------------------------------------
@@ -1555,14 +1468,15 @@ $workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
                 $paginated->items()
             )
                 ->map(
-                    function ($approval) use (
+                   function ($approval) use (
     $user,
     $isSuperAdmin,
     $organizationId,
     $responsibilityRows,
     $pipelineMappings,
     $workassistCandidatesById,
-    $workManageApprovalIds
+    $workManageApprovalIds,
+    $isTracking
 ) {
                         $job =
                             $approval->job;
@@ -2004,53 +1918,37 @@ $workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
                                 )
                             );
 
-                        $internalRecruiters =
-                            $jobResponsibilities
-                                ->map(
-                                    function (
-                                        $responsibility
-                                    ) {
-                                        $recruiter =
-                                            $responsibility
-                                                ->user;
+                       $internalRecruiters = collect();
 
-                                        if (
-                                            ! $recruiter
-                                        ) {
-                                            return null;
-                                        }
+if (! $isTracking) {
+    $internalRecruiters = $jobResponsibilities
+        ->map(function ($responsibility) {
+            $recruiter = $responsibility->user;
 
-                                        return [
-                                            'id' =>
-                                                $recruiter
-                                                    ->id,
+            if (! $recruiter) {
+                return null;
+            }
 
-                                            'name' =>
-                                                trim(
-                                                    ($recruiter->first_name ?? '') .
-                                                    ' ' .
-                                                    ($recruiter->last_name ?? '')
-                                                ),
+            return [
+                'id' => $recruiter->id,
 
-                                            'email' =>
-                                                $recruiter
-                                                    ->email,
+                'name' => trim(
+                    ($recruiter->first_name ?? '') . ' ' .
+                    ($recruiter->last_name ?? '')
+                ),
 
-                                            'avatar' =>
-                                                $recruiter
-                                                    ->avatar,
+                'email' => $recruiter->email,
 
-                                            'status' =>
-                                                $recruiter
-                                                    ->status,
+                'avatar' => $recruiter->avatar,
 
-                                            'cv_approval' =>
-                                                true,
-                                        ];
-                                    }
-                                )
-                                ->filter()
-                                ->values();
+                'status' => $recruiter->status,
+
+                'cv_approval' => true,
+            ];
+        })
+        ->filter()
+        ->values();
+}
 
                         /*
                         |--------------------------------------------------------------------------
@@ -2459,21 +2357,14 @@ $workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
                                 'Approved',
 
                             'audit_log' =>
-                                $isSuperAdmin
-                                    ? AuditLogService::getEntityLog(
-                                        organizationId:
-                                            $organizationId,
-
-                                        module:
-                                            'cv_approvals',
-
-                                        entityType:
-                                            'cv_approval',
-
-                                        entityId:
-                                            $approval->id
-                                    )
-                                    : null,
+    ($isSuperAdmin && ! $isTracking)
+        ? AuditLogService::getEntityLog(
+            organizationId: $organizationId,
+            module: 'cv_approvals',
+            entityType: 'cv_approval',
+            entityId: $approval->id
+        )
+        : null,
                         ];
                     }
                 )
@@ -2911,18 +2802,19 @@ $allowedJobIds = array_values(
             ],
         ]);
 
-        if ($validator->fails()) {
-            DB::rollBack();
+       if ($validator->fails()) {
+    DB::rollBack();
 
-            return response()->json(
-                data_res(
-                    201,
-                    Config::get('api_messages.invalid'),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
+    return response()->json(
+        data_res(
+            422,
+            // Config::get('api_messages.invalid'),
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         /*
         |--------------------------------------------------------------------------
@@ -3521,11 +3413,26 @@ $allowedJobIds = array_values(
                                     ->job_source,
                         ],
                     ]
-                );
+                               );
             }
-        }
 
-        $auditNewState = [
+   // Create or synchronize approved ATS application.
+app(CandidateApplicationService::class)->sync(
+    $candidatePipelineMapping,
+    $cvApproval
+);
+
+} elseif (
+    $request->action === 'Rejected'
+) {
+
+    // Rejected CV application without pipeline assignment.
+    app(CandidateApplicationService::class)->syncRejectedCv(
+        $cvApproval
+    );
+}
+
+$auditNewState = [
             'status' =>
                 $cvApproval->status,
 
@@ -4046,20 +3953,32 @@ public function requestApproval(Request $request)
             }
         );
 
-        if ($validator->fails()) {
-            DB::rollBack();
+        // if ($validator->fails()) {
+        //     DB::rollBack();
 
-            return response()->json(
-                data_res(
-                    201,
-                    Config::get(
-                        'api_messages.invalid'
-                    ),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
+        //     return response()->json(
+        //         data_res(
+        //             201,
+        //             Config::get(
+        //                 'api_messages.invalid'
+        //             ),
+        //             $validator->errors()
+        //         ),
+        //         201
+        //     );
+        // }
+       if ($validator->fails()) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         /*
         |--------------------------------------------------------------------------
@@ -4293,52 +4212,75 @@ public function requestApproval(Request $request)
                     ->external_job_id
                 : null;
 
-        /*
-        |--------------------------------------------------------------------------
-        | ATS Candidate Validation
-        |--------------------------------------------------------------------------
-        */
+   /*
+|--------------------------------------------------------------------------
+| ATS Candidate Validation
+|--------------------------------------------------------------------------
+*/
 
-        $candidate = null;
+$candidate = null;
 
-        if (
-            $request->candidate_source ===
-            'ats_candidate'
-        ) {
-            $candidate =
-                Candidate::query()
-                    ->where(
-                        'id',
-                        $request->candidate_id
-                    )
-                    ->where(
-                        'organization_id',
-                        $organizationId
-                    )
-                    ->first();
+if (
+    $request->candidate_source ===
+    'ats_candidate'
+) {
+    $candidate =
+        Candidate::query()
+            ->where(
+                'id',
+                $request->candidate_id
+            )
+            ->where(
+                'organization_id',
+                $organizationId
+            )
+            ->first();
 
-            if (! $candidate) {
-                DB::rollBack();
+    if (! $candidate) {
+        DB::rollBack();
 
-                return response()->json(
-                    data_res(
-                        404,
-                        'ATS candidate not found.',
-                        [
-                            'candidate_id' =>
-                                $request->candidate_id,
-                        ]
-                    ),
-                    404
-                );
-            }
-        }
+        return response()->json(
+            data_res(
+                404,
+                'ATS candidate not found.',
+                [
+                    'candidate_id' =>
+                        $request->candidate_id,
+                ]
+            ),
+            404
+        );
+    }
 
-        /*
-        |--------------------------------------------------------------------------
-        | Workassist Candidate Validation
-        |--------------------------------------------------------------------------
-        */
+    /*
+    |--------------------------------------------------------------------------
+    | Candidate DOB Validation
+    |--------------------------------------------------------------------------
+    */
+
+  if (blank($candidate->date_of_birth)) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            'DOB is required before sending approval.',
+            [
+                'date_of_birth' => [
+                    'DOB is required before sending approval.'
+                ]
+            ]
+        ),
+        422
+    );
+}
+}
+
+/*
+|--------------------------------------------------------------------------
+| Workassist Candidate Validation
+|--------------------------------------------------------------------------
+*/
 
         if (
             $request->candidate_source ===
@@ -4837,6 +4779,10 @@ try {
                 'rejection_reason' =>
                     null,
             ]);
+            // Create or update ATS application with Under Review status.
+
+app(CandidateApplicationService::class)
+    ->syncPendingCv($cvApproval);
 
         AuditLogService::log(
             module: 'cv_approvals',
@@ -5493,7 +5439,10 @@ public function destroy(
         |--------------------------------------------------------------------------
         */
 
-        $cvApproval->delete();
+      app(CandidateApplicationService::class)
+    ->removePendingCv($cvApproval);
+
+$cvApproval->delete();
 
         AuditLogService::log(
             module: 'cv_approvals',

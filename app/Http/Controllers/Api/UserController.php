@@ -90,7 +90,7 @@ class UserController extends Controller
 
         $url = env(
             'WORKASSIST_ATS_RECRUITERS_URL',
-            'https://dev-api.workassist.tech/api/v1/ats-recruiters'
+            'https://web.workassist.in/api/v1/ats-recruiters'
         );
 
         $authKey = env('WORKASSIST_ATS_AUTH_KEY');
@@ -397,16 +397,13 @@ public function store(StoreUserRequest $request)
     |--------------------------------------------------------------------------
     */
 
-    $plainPassword = Str::password(12);
+   $plainPassword = $request->filled('password')
+    ? $request->input('password')
+    : ucfirst(
+        strtolower(trim($data['first_name'] ?? 'User'))
+    ) . '@123';
 
-    /*
-    |--------------------------------------------------------------------------
-    | Store Hashed Password
-    |--------------------------------------------------------------------------
-    */
-
-    $data['password'] = Hash::make($plainPassword);
-
+$data['password'] = Hash::make($plainPassword);
     /*
     |--------------------------------------------------------------------------
     | Avatar
@@ -451,7 +448,7 @@ public function store(StoreUserRequest $request)
 
         $url = env(
             'WORKASSIST_ATS_RECRUITER_CHECK_URL',
-            'https://dev-api.workassist.tech/api/v1/ats-recruiter-check'
+            'https://web.workassist.in/api/v1/ats-recruiter-check'
         );
 
         $authKey = env(
@@ -1263,6 +1260,19 @@ public function update(
     */
 
     $data = $request->validated();
+    /*
+|--------------------------------------------------------------------------
+| Update Password Only When Provided
+|--------------------------------------------------------------------------
+*/
+
+if ($request->filled('password')) {
+    $data['password'] = Hash::make(
+        $request->input('password')
+    );
+} else {
+    unset($data['password']);
+}
 
     /*
     |--------------------------------------------------------------------------
@@ -1361,7 +1371,7 @@ public function update(
 
         $url = env(
             'WORKASSIST_ATS_RECRUITER_CHECK_URL',
-            'https://dev-api.workassist.tech/api/v1/ats-recruiter-check'
+            'https://web.workassist.in/api/v1/ats-recruiter-check'
         );
 
         $authKey = env(
@@ -1548,7 +1558,7 @@ public function update(
 
         $url = env(
             'WORKASSIST_ATS_RECRUITER_CHECK_URL',
-            'https://dev-api.workassist.tech/api/v1/ats-recruiter-check'
+            'https://web.workassist.in/api/v1/ats-recruiter-check'
         );
 
         $authKey = env(

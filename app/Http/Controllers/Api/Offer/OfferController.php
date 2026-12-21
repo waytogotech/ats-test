@@ -12,6 +12,7 @@ use App\Models\Job\JobBasicDetail;
 use App\Models\Offer\AtsOffer;
 use App\Models\Offer\AtsOfferAttachment;
 use App\Models\Offer\AtsOfferCompensationComponent;
+use App\Services\CandidateApplicationService;
 use App\Models\Offer\AtsOfferLetterTemplate;
 use App\Models\Pipeline\JobPipelineMapping;
 use App\Models\Pipeline\PipelineStage;
@@ -2355,13 +2356,18 @@ class OfferController extends Controller
             ) {
                 $fromStage = $offerEligibilityMapping->pipelineStage;
 
-                $offerEligibilityMapping->update([
+                             $offerEligibilityMapping->update([
                     'pipeline_stage_id' => $offerStage->id,
                     'stage' => $offerStage->slug,
                     'status' => 'active',
                 ]);
 
                 $offerEligibilityMapping->refresh();
+
+                // Synchronize application with offer stage.
+                app(CandidateApplicationService::class)->sync(
+                    $offerEligibilityMapping
+                );
 
                 $movementData = [
                     'offer_id' => (int) $offer->id,
