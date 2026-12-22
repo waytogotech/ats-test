@@ -1,8 +1,14 @@
 <?php
 
+use App\Http\Controllers\Api\Approval\ApprovalController;
+use App\Http\Controllers\Api\Approval\ApprovalQueryController;
+use App\Http\Controllers\Api\Approval\BulkEmailApprovalController;
+use App\Http\Controllers\Api\Approval\CvApprovalController;
+use App\Http\Controllers\Api\Approval\EmailApprovalController;
+use App\Http\Controllers\Api\Audit\AuditLogController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\Candidates\CandidateActivityController;
-use App\Http\Controllers\Api\Candidates\CandidateController;    
+use App\Http\Controllers\Api\Candidates\CandidateController;
 use App\Http\Controllers\Api\Candidates\CandidateResumeParserController;
 use App\Http\Controllers\Api\Candidates\ResumeBulkImportController;
 use App\Http\Controllers\Api\Common\CompetencyMasterDataController;
@@ -11,33 +17,28 @@ use App\Http\Controllers\Api\Common\MasterDataController;
 use App\Http\Controllers\Api\Common\ScreeningQuestionsController;
 use App\Http\Controllers\Api\Company\CompanyController;
 use App\Http\Controllers\Api\Company\CompanyHrContactController;
+use App\Http\Controllers\Api\Corphive\CorphiveApplicationIntegrationController;
+use App\Http\Controllers\Api\Corphive\CorphiveJobIntegrationController;
+use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\DepartmentController;
-use App\Http\Controllers\Api\Notification\AtsNotificationController;
 use App\Http\Controllers\Api\GoogleCalendarController;
 use App\Http\Controllers\Api\Interview\InterviewController;
 use App\Http\Controllers\Api\Job\JobApplicationsController;
 use App\Http\Controllers\Api\Job\JobDetailsController;
+use App\Http\Controllers\Api\Job\JobMergeController;
+use App\Http\Controllers\Api\Mis\AtsMisController;
+use App\Http\Controllers\Api\Notification\AtsNotificationController;
 use App\Http\Controllers\Api\Offer\OfferController;
 use App\Http\Controllers\Api\PermissionController;
 use App\Http\Controllers\Api\Pipeline\PipelineController;
 use App\Http\Controllers\Api\RoleController;
 use App\Http\Controllers\Api\UserController;
-use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\Api\Approval\ApprovalController;
-use App\Http\Controllers\Api\Approval\CvApprovalController;
+use App\Http\Controllers\Api\WorkManage\WorkManageController;
+use App\Mail\UserCredentialsMail;
 use App\Models\User;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
-use App\Mail\UserCredentialsMail;
-use App\Http\Controllers\Api\Corphive\CorphiveJobIntegrationController;
-use App\Http\Controllers\Api\Corphive\CorphiveApplicationIntegrationController; 
-use App\Http\Controllers\Api\DashboardController;
-use App\Http\Controllers\Api\Audit\AuditLogController;
-use App\Http\Controllers\Api\Mis\AtsMisController;
-use App\Http\Controllers\Api\Job\JobMergeController;
-use App\Http\Controllers\Api\WorkManage\WorkManageController;
-use App\Http\Controllers\Api\Approval\ApprovalQueryController;
-use App\Http\Controllers\Api\Approval\EmailApprovalController;
+use Illuminate\Support\Facades\Route;
 
 /*
 |--------------------------------------------------------------------------
@@ -58,7 +59,7 @@ Route::get('/test-user-credentials-mail', function () {
         |--------------------------------------------------------------------------
         */
 
-        $user = new User();
+        $user = new User;
 
         $user->first_name = 'Jaina';
         $user->last_name = 'Ruparel';
@@ -80,7 +81,7 @@ Route::get('/test-user-credentials-mail', function () {
 
         $loginUrl = env(
             'ATS_LOGIN_URL',
-            config('app.url') . '/login'
+            config('app.url').'/login'
         );
 
         /*
@@ -107,7 +108,7 @@ Route::get('/test-user-credentials-mail', function () {
             'login_url' => $loginUrl,
         ], 200);
 
-    } catch (\Throwable $e) {
+    } catch (Throwable $e) {
 
         return response()->json([
             'status' => 500,
@@ -125,7 +126,7 @@ Route::get('/temporary-reset-user-passwords', function () {
         ->each(function ($user) use (&$updatedUsers) {
 
             $plainPassword =
-                ucfirst(strtolower(trim($user->first_name))) . '@123';
+                ucfirst(strtolower(trim($user->first_name))).'@123';
 
             $user->password = Hash::make($plainPassword);
             $user->save();
@@ -145,9 +146,8 @@ Route::get('/temporary-reset-user-passwords', function () {
     ]);
 });
 
-
 Route::middleware('auth:sanctum')->group(function () {
-    
+
     /*
     |--------------------------------------------------------------------------
     | Google Calendar
@@ -170,24 +170,24 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/change-password', [AuthController::class, 'changePassword']);
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/dashboard', [
-    DashboardController::class,
-    'index',
-]);
-Route::get('/dashboard/overview', [
-    DashboardController::class,
-    'dashboardOverview',
-]);
-Route::get(
-    '/audit-logs',
-    [
-        AuditLogController::class,
-        'show',
-    ]
-);
-Route::get(
-    '/module-audit-logs',
-    [AuditLogController::class, 'index']
-);
+        DashboardController::class,
+        'index',
+    ]);
+    Route::get('/dashboard/overview', [
+        DashboardController::class,
+        'dashboardOverview',
+    ]);
+    Route::get(
+        '/audit-logs',
+        [
+            AuditLogController::class,
+            'show',
+        ]
+    );
+    Route::get(
+        '/module-audit-logs',
+        [AuditLogController::class, 'index']
+    );
     /*
     |--------------------------------------------------------------------------
     | Users, permissions, roles and departments
@@ -198,8 +198,7 @@ Route::get(
     Route::post('/users/{user}', [UserController::class, 'update']);
     Route::post('/users/{user}/assign-role', [UserController::class, 'assignRole']);
     Route::post('/admin/workassist-recruiters', [UserController::class, 'workassistRecruiters'])
-    ->name('workassist-recruiters');
-    
+        ->name('workassist-recruiters');
 
     Route::get('/permissions', [PermissionController::class, 'index']);
 
@@ -208,11 +207,41 @@ Route::get(
     Route::post('/roles/{role}/permissions', [RoleController::class, 'syncPermissions']);
 
     Route::apiResource('/departments', DepartmentController::class);
-      /*
+    /*
 |--------------------------------------------------------------------------
 | Email Approval
 |--------------------------------------------------------------------------
 */
+    Route::prefix('bulk-email-approvals')->group(function () {
+
+        Route::get('/master', [BulkEmailApprovalController::class, 'master']);
+
+        Route::get('/eligible-candidates', [BulkEmailApprovalController::class, 'eligibleCandidates']);
+
+        Route::get('/recipients', [BulkEmailApprovalController::class, 'recipients']);
+        Route::post('/tracker-preview', [
+    BulkEmailApprovalController::class,
+    'trackerPreview'
+]);
+
+        Route::get('/summary', [BulkEmailApprovalController::class, 'summary']);
+
+        Route::get('/', [BulkEmailApprovalController::class, 'index']);
+
+        Route::post('/store', [BulkEmailApprovalController::class, 'store']);
+
+        Route::post('/skip', [BulkEmailApprovalController::class, 'skip']);
+
+        Route::get('/{id}', [BulkEmailApprovalController::class, 'show'])
+            ->whereNumber('id');
+
+        Route::post('/{id}/resend', [BulkEmailApprovalController::class, 'resend'])
+            ->whereNumber('id');
+            Route::post(
+    '{id}/manual-response',
+    [BulkEmailApprovalController::class, 'manualResponse']
+);
+    });
 
     Route::prefix('email-approvals')->group(function () {
 
@@ -260,13 +289,13 @@ Route::get(
 |--------------------------------------------------------------------------
 */
 
-Route::get(
-    '/mis/daily-preview',
-    [
-        AtsMisController::class,
-        'dailyPreview',
-    ]
-);
+    Route::get(
+        '/mis/daily-preview',
+        [
+            AtsMisController::class,
+            'dailyPreview',
+        ]
+    );
 
     /*
     |--------------------------------------------------------------------------
@@ -323,179 +352,174 @@ Route::get(
         ->whereNumber('job_id');
     Route::get('/jobs/{id}', [JobDetailsController::class, 'job_detail'])
         ->whereNumber('id');
-        
+
+    Route::get(
+        'jobs/{jobId}/internal-recruiters',
+        [JobDetailsController::class, 'getJobInternalRecruiters']
+    )->whereNumber('jobId');
+
+    Route::post(
+        'jobs/{jobId}/internal-recruiters',
+        [JobDetailsController::class, 'saveJobInternalRecruiters']
+    )->whereNumber('jobId');
+
+    // Approval
+    Route::get(
+        '/approvals/jobs',
+        [
+            ApprovalController::class,
+            'jobApprovals',
+        ]
+    );
+    Route::get(
+        '/my-job-sourcing',
+        [ApprovalController::class, 'myJobSourcing']
+    );
+    Route::get(
+        '/my-approval-status',
+        [
+            ApprovalController::class,
+            'myApprovalStatus',
+        ]
+    );
+    Route::post(
+        '/approvals/jobs/{jobId}/status',
+        [
+            ApprovalController::class,
+            'changeJobApprovalStatus',
+        ]
+    )->whereNumber('jobId');
+
+    Route::prefix('approval-queries')->group(function () {
+
         Route::get(
-    'jobs/{jobId}/internal-recruiters',
-    [JobDetailsController::class, 'getJobInternalRecruiters']
-)->whereNumber('jobId');
-
-Route::post(
-    'jobs/{jobId}/internal-recruiters',
-    [JobDetailsController::class, 'saveJobInternalRecruiters']
-)->whereNumber('jobId');
-        
-        // Approval
+            '/',
+            [ApprovalQueryController::class, 'index']
+        );
         Route::get(
-    '/approvals/jobs',
-    [
-        ApprovalController::class,
-        'jobApprovals',
-    ]
-);
-Route::get(
-    '/my-job-sourcing',
-    [ApprovalController::class, 'myJobSourcing']
-);
-Route::get(
-    '/my-approval-status',
-    [
-        ApprovalController::class,
-        'myApprovalStatus',
-    ]
-);
-Route::post(
-    '/approvals/jobs/{jobId}/status',
-    [
-        ApprovalController::class,
-        'changeJobApprovalStatus',
-    ]
-)->whereNumber('jobId');
+            '/my-queries',
+            [ApprovalQueryController::class, 'myQueries']
+        );
 
-Route::prefix('approval-queries')->group(function () {
-
-    Route::get(
-        '/',
-        [ApprovalQueryController::class, 'index']
-    );
-    Route::get(
-        '/my-queries',
-        [ApprovalQueryController::class, 'myQueries']
-    );
-
-    Route::get(
-        '/summary',
-        [ApprovalQueryController::class, 'summary']
-    );
-
-    Route::get(
-        '/status-master',
-        [ApprovalQueryController::class, 'statusMaster']
-    );
-
-    Route::post(
-        '/',
-        [ApprovalQueryController::class, 'store']
-    );
-
-    Route::get(
-        '/{id}',
-        [ApprovalQueryController::class, 'show']
-    )->whereNumber('id');
-
-    Route::post(
-        '/{id}/reply',
-        [ApprovalQueryController::class, 'reply']
-    )->whereNumber('id');
-
-    Route::post(
-        '/{id}/close',
-        [ApprovalQueryController::class, 'close']
-    )->whereNumber('id');
-});
-
-Route::prefix('work-manage')->group(function () {
-
-    Route::get('/master-data', [WorkManageController::class, 'masterData']);
-
-    Route::get('/candidate-search', [WorkManageController::class, 'candidateSearch']);
-
-    Route::post('/tasks', [WorkManageController::class, 'store']);
-
-    Route::post('/tasks/{id}/candidates', [WorkManageController::class, 'addCandidate'])
-        ->whereNumber('id');
-
-    Route::post('/tasks/{id}/candidates/{entryId}', [WorkManageController::class, 'updateCandidate'])
-        ->whereNumber('id')
-        ->whereNumber('entryId');
-
-    Route::post('/tasks/{id}/candidates/{entryId}', [WorkManageController::class, 'updateCandidate'])
-        ->whereNumber('id')
-        ->whereNumber('entryId');
-
-    Route::delete('/tasks/{id}/candidates/{entryId}', [WorkManageController::class, 'removeCandidate'])
-        ->whereNumber('id')
-        ->whereNumber('entryId');
         Route::get(
-    '/tasks/{id}/candidates/{entryId}',
-    [WorkManageController::class, 'showCandidate']
-)->whereNumber('id')->whereNumber('entryId');
+            '/summary',
+            [ApprovalQueryController::class, 'summary']
+        );
 
-    Route::delete('/tasks/{id}', [WorkManageController::class, 'destroy'])
-        ->whereNumber('id');
+        Route::get(
+            '/status-master',
+            [ApprovalQueryController::class, 'statusMaster']
+        );
 
-});
+        Route::post(
+            '/',
+            [ApprovalQueryController::class, 'store']
+        );
 
-// CV Approval
+        Route::get(
+            '/{id}',
+            [ApprovalQueryController::class, 'show']
+        )->whereNumber('id');
 
-Route::prefix('cv-approvals')->group(function () {
+        Route::post(
+            '/{id}/reply',
+            [ApprovalQueryController::class, 'reply']
+        )->whereNumber('id');
 
-    /*
-    |--------------------------------------------------------------------------
-    | CV Approval Master Data
-    |--------------------------------------------------------------------------
-    */
+        Route::post(
+            '/{id}/close',
+            [ApprovalQueryController::class, 'close']
+        )->whereNumber('id');
+    });
 
-    Route::get(
-        '/master',
-        [CvApprovalController::class, 'master']
-    );
+    Route::prefix('work-manage')->group(function () {
 
-    /*
-    |--------------------------------------------------------------------------
-    | CV Approval Listing
-    |--------------------------------------------------------------------------
-    */
+        Route::get('/master-data', [WorkManageController::class, 'masterData']);
 
-    Route::get(
-        '/',
-        [CvApprovalController::class, 'index']
-    );
+        Route::get('/candidate-search', [WorkManageController::class, 'candidateSearch']);
 
-    /*
-    |--------------------------------------------------------------------------
-    | Send Candidate For CV Approval
-    |--------------------------------------------------------------------------
-    */
+        Route::post('/tasks', [WorkManageController::class, 'store']);
 
-    Route::post(
-        '/request',
-        [CvApprovalController::class, 'requestApproval']
-    );
+        Route::post('/tasks/{id}/candidates', [WorkManageController::class, 'addCandidate'])
+            ->whereNumber('id');
 
-    /*
-    |--------------------------------------------------------------------------
-    | Review CV Approval
-    |--------------------------------------------------------------------------
-    */
+        Route::post('/tasks/{id}/candidates/{entryId}', [WorkManageController::class, 'updateCandidate'])
+            ->whereNumber('id')
+            ->whereNumber('entryId');
 
-    Route::post(
-        '/{approvalId}/review',
-        [CvApprovalController::class, 'review']
-    )->whereNumber('approvalId');
+        Route::delete('/tasks/{id}/candidates/{entryId}', [WorkManageController::class, 'removeCandidate'])
+            ->whereNumber('id')
+            ->whereNumber('entryId');
+        Route::get(
+            '/tasks/{id}/candidates/{entryId}',
+            [WorkManageController::class, 'showCandidate']
+        )->whereNumber('id')->whereNumber('entryId');
 
-    /*
-    |--------------------------------------------------------------------------
-    | Remove Pending CV Approval
-    |--------------------------------------------------------------------------
-    */
+        Route::delete('/tasks/{id}', [WorkManageController::class, 'destroy'])
+            ->whereNumber('id');
 
-    Route::delete(
-        '/{approvalId}',
-        [CvApprovalController::class, 'destroy']
-    )->whereNumber('approvalId');
-});
-// 
-        
+    });
+
+    // CV Approval
+
+    Route::prefix('cv-approvals')->group(function () {
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval Master Data
+        |--------------------------------------------------------------------------
+        */
+
+        Route::get(
+            '/master',
+            [CvApprovalController::class, 'master']
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval Listing
+        |--------------------------------------------------------------------------
+        */
+
+        Route::get(
+            '/',
+            [CvApprovalController::class, 'index']
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Send Candidate For CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        Route::post(
+            '/request',
+            [CvApprovalController::class, 'requestApproval']
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Review CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        Route::post(
+            '/{approvalId}/review',
+            [CvApprovalController::class, 'review']
+        )->whereNumber('approvalId');
+
+        /*
+        |--------------------------------------------------------------------------
+        | Remove Pending CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        Route::delete(
+            '/{approvalId}',
+            [CvApprovalController::class, 'destroy']
+        )->whereNumber('approvalId');
+    });
+    //
 
     /*
     |--------------------------------------------------------------------------
@@ -514,7 +538,6 @@ Route::prefix('cv-approvals')->group(function () {
 
     Route::get('/candidates', [CandidateController::class, 'index']);
     Route::post('/candidates', [CandidateController::class, 'store']);
-    
 
     Route::post('/candidates/import', [CandidateController::class, 'importCandidates']);
     Route::post('/candidates/export', [CandidateController::class, 'exportCandidates']);
@@ -534,10 +557,10 @@ Route::prefix('cv-approvals')->group(function () {
     ])
         ->whereNumber('processId')
         ->name('candidates.file-process.status');
-Route::get('/candidates/{id}/form-details', [
-    CandidateController::class,
-    'formDetails'
-])->whereNumber('id');
+    Route::get('/candidates/{id}/form-details', [
+        CandidateController::class,
+        'formDetails',
+    ])->whereNumber('id');
     /*
     |--------------------------------------------------------------------------
     | Bulk resume import
@@ -606,7 +629,7 @@ Route::get('/candidates/{id}/form-details', [
         'index',
     ])->whereNumber('batchId')->name('candidates.resume-imports.index');
 
-  /*
+    /*
 |--------------------------------------------------------------------------
 | Fast Resume Import V2
 |--------------------------------------------------------------------------
@@ -614,8 +637,6 @@ Route::get('/candidates/{id}/form-details', [
 | Keep all fast resume import routes before /candidates/{id}.
 |
 */
-
-
 
     /*
     |--------------------------------------------------------------------------
@@ -633,10 +654,10 @@ Route::get('/candidates/{id}/form-details', [
         ->whereNumber('id');
     Route::post('/candidates/{id}/stage', [CandidateController::class, 'stageChange'])
         ->whereNumber('id');
-        Route::delete(
-    '/candidates/{id}',
-    [CandidateController::class, 'destroy']
-)->whereNumber('id');
+    Route::delete(
+        '/candidates/{id}',
+        [CandidateController::class, 'destroy']
+    )->whereNumber('id');
 
     /*
     |--------------------------------------------------------------------------
@@ -695,11 +716,11 @@ Route::get('/candidates/{id}/form-details', [
 
     Route::delete('/pipelines/{id}', [PipelineController::class, 'destroy'])
         ->whereNumber('id');
-        
-        Route::get(
-    '/pipelines/jobs/{job_id}/tracking',
-    [PipelineController::class, 'jobTracking']
-)->whereNumber('job_id');
+
+    Route::get(
+        '/pipelines/jobs/{job_id}/tracking',
+        [PipelineController::class, 'jobTracking']
+    )->whereNumber('job_id');
 
     /*
     |--------------------------------------------------------------------------
@@ -721,6 +742,10 @@ Route::get('/candidates/{id}/form-details', [
         ->whereNumber('id');
     Route::post('/interview-feedback/{id}', [InterviewController::class, 'feedback'])
         ->whereNumber('id');
+        Route::get(
+    '{id}/preparation-attachment',
+    [InterviewController::class, 'downloadPreparationAttachment']
+)->name('ats.interviews.preparation-attachment');
 
     /*
     |--------------------------------------------------------------------------
@@ -761,9 +786,9 @@ Route::get('/candidates/{id}/form-details', [
         'save',
     ]);
     Route::post('/offers/{id}/send', [
-    OfferController::class,
-    'sendOffer',
-])->whereNumber('id');
+        OfferController::class,
+        'sendOffer',
+    ])->whereNumber('id');
 
     /*
     |--------------------------------------------------------------------------
@@ -934,7 +959,6 @@ Route::get('/candidates/{id}/form-details', [
     ])
         ->whereNumber('companyId')
         ->whereNumber('hrId');
-        
 
     /*
     |--------------------------------------------------------------------------
@@ -982,215 +1006,214 @@ Route::get('/candidates/{id}/form-details', [
         CompanyController::class,
         'destroy',
     ])->whereNumber('id');
-    
-  /*
+
+    /*
 |--------------------------------------------------------------------------
 | Corphive Integration
 |--------------------------------------------------------------------------
 */
 
-/*
-|--------------------------------------------------------------------------
-| Corphive User Bulk Check And Mapping
-|--------------------------------------------------------------------------
-*/
-
-Route::post(
-    '/corphive/users/bulk-check-and-map',
-    [
-        CorphiveJobIntegrationController::class,
-        'bulkCheckAndMapCorphiveUsers',
-    ]
-);
-
-/*
-|--------------------------------------------------------------------------
-| Corphive Job Approval List
-|--------------------------------------------------------------------------
-*/
-
-Route::get(
-    '/corphive/job-approval-list',
-    [
-        CorphiveJobIntegrationController::class,
-        'approvalList',
-    ]
-);
-
-Route::prefix('corphive/jobs')->group(function () {
+    /*
+    |--------------------------------------------------------------------------
+    | Corphive User Bulk Check And Mapping
+    |--------------------------------------------------------------------------
+    */
 
     Route::post(
-        '/save',
+        '/corphive/users/bulk-check-and-map',
         [
             CorphiveJobIntegrationController::class,
-            'save',
+            'bulkCheckAndMapCorphiveUsers',
         ]
     );
+
+    /*
+    |--------------------------------------------------------------------------
+    | Corphive Job Approval List
+    |--------------------------------------------------------------------------
+    */
 
     Route::get(
-        '/',
+        '/corphive/job-approval-list',
         [
             CorphiveJobIntegrationController::class,
+            'approvalList',
+        ]
+    );
+
+    Route::prefix('corphive/jobs')->group(function () {
+
+        Route::post(
+            '/save',
+            [
+                CorphiveJobIntegrationController::class,
+                'save',
+            ]
+        );
+
+        Route::get(
+            '/',
+            [
+                CorphiveJobIntegrationController::class,
+                'index',
+            ]
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Status Change
+        |--------------------------------------------------------------------------
+        */
+
+        Route::post(
+            '/status',
+            [
+                CorphiveJobIntegrationController::class,
+                'changeStatus',
+            ]
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Delete
+        |--------------------------------------------------------------------------
+        */
+
+        Route::delete(
+            '/delete',
+            [
+                CorphiveJobIntegrationController::class,
+                'destroy',
+            ]
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Single Details
+        |--------------------------------------------------------------------------
+        */
+
+        Route::get(
+            '/{id}',
+            [
+                CorphiveJobIntegrationController::class,
+                'show',
+            ]
+        )->whereNumber('id');
+    });
+
+    Route::prefix('corphive/applications')->group(function () {
+
+        /*
+        |--------------------------------------------------------------------------
+        | Applications Listing
+        |--------------------------------------------------------------------------
+        */
+
+        Route::get(
+            '/',
+            [
+                CorphiveApplicationIntegrationController::class,
+                'index',
+            ]
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Application / Applicant Details
+        |--------------------------------------------------------------------------
+        */
+
+        Route::get(
+            '/details',
+            [
+                CorphiveApplicationIntegrationController::class,
+                'show',
+            ]
+        );
+
+    });
+    Route::prefix('notifications')->group(function () {
+
+        Route::get(
+            '/',
+            [AtsNotificationController::class, 'index']
+        );
+
+        Route::get(
+            '/unread-count',
+            [AtsNotificationController::class, 'unreadCount']
+        );
+
+        Route::post(
+            '/read-all',
+            [AtsNotificationController::class, 'markAllAsRead']
+        );
+
+        Route::post(
+            '/{id}/read',
+            [AtsNotificationController::class, 'markAsRead']
+        );
+
+        Route::delete(
+            '/clear-read',
+            [AtsNotificationController::class, 'clearRead']
+        );
+
+        Route::delete(
+            '/{id}',
+            [AtsNotificationController::class, 'destroy']
+        );
+    });
+
+    Route::prefix('job-merging')->group(function () {
+
+        // Job matching list with percentage
+        Route::get('/suggestions', [
+            JobMergeController::class,
+            'suggestions',
+        ]);
+
+        // Create / Update merge request
+        Route::post('/requests', [
+            JobMergeController::class,
+            'store',
+        ]);
+
+        // Merge request listing
+        Route::get('/requests', [
+            JobMergeController::class,
             'index',
-        ]
-    );
+        ]);
 
-    /*
-    |--------------------------------------------------------------------------
-    | Status Change
-    |--------------------------------------------------------------------------
-    */
+        // Merge request details
+        Route::get('/requests/{id}', [
+            JobMergeController::class,
+            'show',
+        ])->whereNumber('id');
 
-    Route::post(
-        '/status',
-        [
-            CorphiveJobIntegrationController::class,
-            'changeStatus',
-        ]
-    );
+        // NEW: Single job details within merge request
+        Route::get('/requests/{id}/jobs/{jobId}', [
+            JobMergeController::class,
+            'jobDetails',
+        ])->whereNumber('id')->whereNumber('jobId');
 
-    /*
-    |--------------------------------------------------------------------------
-    | Delete
-    |--------------------------------------------------------------------------
-    */
+        // Approve / Reject merge request
+        Route::post('/approvals/{id}/decision', [
+            JobMergeController::class,
+            'decision',
+        ])->whereNumber('id');
 
-    Route::delete(
-        '/delete',
-        [
-            CorphiveJobIntegrationController::class,
+        // Cancel pending merge request
+        Route::post('/requests/{id}/cancel', [
+            JobMergeController::class,
+            'cancel',
+        ])->whereNumber('id');
+        // Delete merge request (creator only)
+        Route::delete('/requests/{id}', [
+            JobMergeController::class,
             'destroy',
-        ]
-    );
+        ])->whereNumber('id');
 
-    /*
-    |--------------------------------------------------------------------------
-    | Single Details
-    |--------------------------------------------------------------------------
-    */
-
-    Route::get(
-        '/{id}',
-        [
-            CorphiveJobIntegrationController::class,
-            'show',
-        ]
-    )->whereNumber('id');
-});
-
-Route::prefix('corphive/applications')->group(function () {
-
-    /*
-    |--------------------------------------------------------------------------
-    | Applications Listing
-    |--------------------------------------------------------------------------
-    */
-
-    Route::get(
-        '/',
-        [
-            CorphiveApplicationIntegrationController::class,
-            'index',
-        ]
-    );
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | Application / Applicant Details
-    |--------------------------------------------------------------------------
-    */
-
-    Route::get(
-        '/details',
-        [
-            CorphiveApplicationIntegrationController::class,
-            'show',
-        ]
-    );
-    
-});
-  Route::prefix('notifications')->group(function () {
-
-    Route::get(
-        '/',
-        [AtsNotificationController::class, 'index']
-    );
-
-    Route::get(
-        '/unread-count',
-        [AtsNotificationController::class, 'unreadCount']
-    );
-
-    Route::post(
-        '/read-all',
-        [AtsNotificationController::class, 'markAllAsRead']
-    );
-
-    Route::post(
-        '/{id}/read',
-        [AtsNotificationController::class, 'markAsRead']
-    );
-
-    Route::delete(
-        '/clear-read',
-        [AtsNotificationController::class, 'clearRead']
-    );
-
-    Route::delete(
-        '/{id}',
-        [AtsNotificationController::class, 'destroy']
-    );
-});
-
-Route::prefix('job-merging')->group(function () {
-
-    // Job matching list with percentage
-    Route::get('/suggestions', [
-        JobMergeController::class,
-        'suggestions'
-    ]);
-
-    // Create / Update merge request
-    Route::post('/requests', [
-        JobMergeController::class,
-        'store'
-    ]);
-
-    // Merge request listing
-    Route::get('/requests', [
-        JobMergeController::class,
-        'index'
-    ]);
-
-    // Merge request details
-    Route::get('/requests/{id}', [
-        JobMergeController::class,
-        'show'
-    ])->whereNumber('id');
-
-    // NEW: Single job details within merge request
-    Route::get('/requests/{id}/jobs/{jobId}', [
-        JobMergeController::class,
-        'jobDetails'
-    ])->whereNumber('id')->whereNumber('jobId');
-
-    // Approve / Reject merge request
-    Route::post('/approvals/{id}/decision', [
-        JobMergeController::class,
-        'decision'
-    ])->whereNumber('id');
-
-    // Cancel pending merge request
-    Route::post('/requests/{id}/cancel', [
-        JobMergeController::class,
-        'cancel'
-    ])->whereNumber('id');
-    // Delete merge request (creator only)
-Route::delete('/requests/{id}', [
-    JobMergeController::class,
-    'destroy'
-])->whereNumber('id');
-
-});
+    });
 });

@@ -28,6 +28,8 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -99,6 +101,10 @@ class InterviewController extends Controller
         Request $request,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -619,6 +625,11 @@ class InterviewController extends Controller
                 }
             }
 
+            $newPreparationPath = $this->storePreparationAttachment(
+                $request,
+                (int) ($user->organization_id ?? 1)
+            );
+
             $interview = AtsInterview::create([
                 'candidate_id' => $mapping->candidate_id,
 
@@ -692,6 +703,9 @@ class InterviewController extends Controller
                 ),
 
                 'candidate_note' => $request->candidate_note,
+
+                'preparation_instructions' => $request->input('preparation_instructions'),
+                'preparation_attachment' => $newPreparationPath,
 
                 /*
             |--------------------------------------------------------------------------
@@ -857,6 +871,7 @@ class InterviewController extends Controller
             );
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -978,6 +993,12 @@ class InterviewController extends Controller
                 ),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -1039,6 +1060,10 @@ class InterviewController extends Controller
         $id,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -1536,6 +1561,19 @@ class InterviewController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            $oldPreparationPath = $interview->preparation_attachment;
+
+            if ($request->hasFile('preparation_attachment')) {
+                $newPreparationPath = $this->storePreparationAttachment(
+                    $request,
+                    (int) ($user->organization_id ?? 1)
+                );
+            } elseif (empty($oldPreparationPath) || ! Storage::disk('local')->exists($oldPreparationPath)) {
+                throw ValidationException::withMessages([
+                    'preparation_attachment' => 'An interview preparation attachment is required.',
+                ]);
+            }
+
             $interview->update([
                 'pipeline_stage_id' => $stage->id,
 
@@ -1588,6 +1626,9 @@ class InterviewController extends Controller
                 ),
 
                 'candidate_note' => $request->candidate_note,
+
+                'preparation_instructions' => $request->input('preparation_instructions'),
+                'preparation_attachment' => $newPreparationPath ?? $oldPreparationPath,
 
                 'updated_by' => $userId,
             ]);
@@ -1816,6 +1857,7 @@ class InterviewController extends Controller
             }
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -1932,6 +1974,12 @@ class InterviewController extends Controller
                 ),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -2788,6 +2836,11 @@ class InterviewController extends Controller
 
                         'candidate_note' => $interview->candidate_note,
 
+                        'preparation_instructions' => $interview->preparation_instructions,
+                        'preparation_attachment' => $interview->preparation_attachment,
+                        'preparation_attachment_name' => $interview->preparation_attachment_name,
+                        'preparation_attachment_url' => $interview->preparation_attachment_url,
+
                         'candidate_pipeline_mapping_id' => $interview->candidate_pipeline_mapping_id,
 
                         'pipeline_id' => $interview->pipeline_id,
@@ -2932,13 +2985,18 @@ class InterviewController extends Controller
     public function show($id)
     {
         try {
-            $interview = $this->getInterviewDetails($id);
+            $user = request()->user();
 
-            if (! $interview) {
-                return response()->json(data_res(404, 'Interview not found.', null), 404);
+            if (! $user) {
+                return response()->json(data_res(401, 'Unauthenticated.', null), 401);
             }
 
-            $user = request()->user();
+            $interview = $this->getInterviewDetails($id);
+
+            if (! $interview || ! $interview->pipeline
+                || (int) $interview->pipeline->organization_id !== (int) ($user->organization_id ?? 1)) {
+                return response()->json(data_res(404, 'Interview not found.', null), 404);
+            }
 
             $interview->setAttribute(
                 'audit_log',
@@ -3553,6 +3611,10 @@ class InterviewController extends Controller
         $id,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -3644,6 +3706,8 @@ class InterviewController extends Controller
                 'location_added' => 'nullable|boolean',
                 'location' => 'nullable|string|max:1000',
                 'candidate_note' => 'nullable|string|max:2000',
+                'preparation_instructions' => 'sometimes|required|string|max:5000',
+                'preparation_attachment' => 'sometimes|required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120',
                 'candidate_calendar_invite' => 'nullable|boolean',
                 'interviewer_calendar_invite' => 'nullable|boolean',
                 'candidate_email' => 'nullable|email|max:255',
@@ -3820,6 +3884,19 @@ class InterviewController extends Controller
                 $payload['location'] = null;
             }
 
+            if ($request->has('preparation_instructions')) {
+                $payload['preparation_instructions'] = $request->input('preparation_instructions');
+            }
+
+            if ($request->hasFile('preparation_attachment')) {
+                $oldPreparationPath = $interview->preparation_attachment;
+                $newPreparationPath = $this->storePreparationAttachment(
+                    $request,
+                    (int) ($user->organization_id ?? 1)
+                );
+                $payload['preparation_attachment'] = $newPreparationPath;
+            }
+
             $interview->update($payload);
             $interview->refresh();
 
@@ -3987,6 +4064,7 @@ class InterviewController extends Controller
             );
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -4079,6 +4157,12 @@ class InterviewController extends Controller
                 data_res(500, Config::get('api_messages.went_wrong'), null),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -4475,6 +4559,9 @@ class InterviewController extends Controller
 
             'candidate_note' => $interview->candidate_note,
 
+            'preparation_instructions' => $interview->preparation_instructions,
+            'preparation_attachment' => $interview->preparation_attachment,
+
             'status' => $interview->status,
 
             'result' => $interview->result,
@@ -4630,6 +4717,10 @@ class InterviewController extends Controller
             'candidate_calendar_invite' => 'nullable|boolean',
             'interviewer_calendar_invite' => 'nullable|boolean',
             'candidate_note' => 'nullable|string|max:2000',
+            'preparation_instructions' => 'required|string|max:5000',
+            'preparation_attachment' => $isStore
+                ? 'required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120'
+                : 'sometimes|required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120',
         ];
 
         $validator = Validator::make($request->all(), $rules);
@@ -4695,6 +4786,90 @@ class InterviewController extends Controller
         });
 
         return $validator;
+    }
+
+    /**
+     * Store interview preparation files outside public storage.
+     * The download endpoint enforces the interview organization scope.
+     */
+    private function storePreparationAttachment(Request $request, int $organizationId): string
+    {
+        $file = $request->file('preparation_attachment');
+
+        if (! $file || ! $file->isValid()) {
+            throw ValidationException::withMessages([
+                'preparation_attachment' => 'A valid interview preparation attachment is required.',
+            ]);
+        }
+
+        $baseName = substr(
+            Str::slug(pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)),
+            0,
+            120
+        ) ?: 'preparation';
+
+        $extension = strtolower($file->extension() ?: '');
+
+        // The shared validator checks MIME content. Only a supported suffix is stored.
+        if (! in_array($extension, ['pdf', 'doc', 'docx', 'ppt', 'pptx'], true)) {
+            throw ValidationException::withMessages([
+                'preparation_attachment' => 'Please upload a PDF, DOC, DOCX, PPT or PPTX file.',
+            ]);
+        }
+
+        $path = $file->storeAs(
+            'interview-preparation/'.$organizationId.'/'.Str::uuid(),
+            $baseName.'.'.$extension,
+            'local'
+        );
+
+        if (! $path) {
+            throw new RuntimeException('Unable to save the interview preparation attachment.');
+        }
+
+        return $path;
+    }
+
+    private function deletePreparationAttachment(?string $path): void
+    {
+        if (! $path || ! str_starts_with($path, 'interview-preparation/')) {
+            return;
+        }
+
+        try {
+            if (! Storage::disk('local')->delete($path)) {
+                Log::warning('Interview preparation attachment cleanup failed.', ['path' => $path]);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Interview preparation attachment cleanup failed.', [
+                'path' => $path,
+                'message' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    public function downloadPreparationAttachment(Request $request, $id)
+    {
+        $user = $request->user();
+
+        if (! $user) {
+            return response()->json(data_res(401, 'Unauthenticated.', null), 401);
+        }
+
+        $interview = AtsInterview::query()
+            ->whereHas('pipeline', function ($query) use ($user) {
+                $query->where('organization_id', $user->organization_id ?? 1);
+            })
+            ->find($id);
+
+        $path = $interview?->preparation_attachment;
+
+        if (! $path || ! str_starts_with($path, 'interview-preparation/'.($user->organization_id ?? 1).'/')
+            || ! Storage::disk('local')->exists($path)) {
+            return response()->json(data_res(404, 'Interview preparation attachment not found.', null), 404);
+        }
+
+        return Storage::disk('local')->download($path, basename($path));
     }
 
     private function getInterviewMasterData(Request $request): array

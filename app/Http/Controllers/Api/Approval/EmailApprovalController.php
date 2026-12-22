@@ -17,8 +17,8 @@ use App\Models\User;
 use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
-use App\Services\Pipeline\CandidateRecruitmentStatusService;
 use App\Services\CandidateApplicationService;
+use App\Services\Pipeline\CandidateRecruitmentStatusService;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
@@ -813,37 +813,37 @@ class EmailApprovalController extends Controller
         }
     }
 
-  private function runAction(callable $callback)
-{
-    try {
-        return $callback();
-    } catch (ValidationException $e) {
-        return response()->json(
-            data_res(
-                422,
-                'Invalid data provided.',
-                $e->errors()
-            ),
-            422
-        );
-    } catch (HttpExceptionInterface $e) {
-        return response()->json(
-            data_res(
-                $e->getStatusCode(),
-                $e->getMessage(),
-                null
-            ),
-            $e->getStatusCode()
-        );
-    } catch (\Throwable $e) {
-        Log::error('Email approval action failed: '.get_class($e));
+    private function runAction(callable $callback)
+    {
+        try {
+            return $callback();
+        } catch (ValidationException $e) {
+            return response()->json(
+                data_res(
+                    422,
+                    'Invalid data provided.',
+                    $e->errors()
+                ),
+                422
+            );
+        } catch (HttpExceptionInterface $e) {
+            return response()->json(
+                data_res(
+                    $e->getStatusCode(),
+                    $e->getMessage(),
+                    null
+                ),
+                $e->getStatusCode()
+            );
+        } catch (\Throwable $e) {
+            Log::error('Email approval action failed: '.get_class($e));
 
-        return response()->json(
-            data_res(500, 'Email approval action failed.', null),
-            500
-        );
+            return response()->json(
+                data_res(500, 'Email approval action failed.', null),
+                500
+            );
+        }
     }
-}
 
     private function ok($data, $message = 'Success')
     {
@@ -1320,7 +1320,7 @@ class EmailApprovalController extends Controller
 
         $fromStageId = (int) $currentStage->id;
 
-            $mapping->update([
+        $mapping->update([
             'pipeline_stage_id' => $targetStage->id,
             'stage' => $targetStage->slug,
         ]);
@@ -1401,7 +1401,7 @@ class EmailApprovalController extends Controller
             'stage' => $rejectionStage->slug ?: $rejectionStage->name,
         ]);
 
-                $mapping = CandidateRecruitmentStatusService::updateStatus(
+        $mapping = CandidateRecruitmentStatusService::updateStatus(
             $mapping,
             'rejected',
             $actor,
@@ -2307,29 +2307,29 @@ class EmailApprovalController extends Controller
                     $request->user()
                 );
 
-              if ($sent === 0 && $failed > 0) {
-    return response()->json(
-        data_res(
-            502,
-            'All emails failed to send. Please retry failed recipients.',
-            [
-                'sent' => $sent,
-                'failed' => $failed,
-                'approval' => $this->details($id),
-            ]
-        ),
-        502
-    );
-}
+                if ($sent === 0 && $failed > 0) {
+                    return response()->json(
+                        data_res(
+                            502,
+                            'All emails failed to send. Please retry failed recipients.',
+                            [
+                                'sent' => $sent,
+                                'failed' => $failed,
+                                'approval' => $this->details($id),
+                            ]
+                        ),
+                        502
+                    );
+                }
 
-return $this->ok(
-    [
-        'sent' => $sent,
-        'failed' => $failed,
-        'approval' => $this->details($id),
-    ],
-    'Test email delivery processed.'
-);
+                return $this->ok(
+                    [
+                        'sent' => $sent,
+                        'failed' => $failed,
+                        'approval' => $this->details($id),
+                    ],
+                    'Test email delivery processed.'
+                );
             });
         });
     }

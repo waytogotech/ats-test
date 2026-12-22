@@ -16,6 +16,7 @@ class AtsJobInternalRecruiterResponsibility extends Model
         'job_approval',
         'sourcing',
         'cv_approval',
+        'email_approval',
     ];
 
     protected $casts = [
@@ -33,7 +34,38 @@ class AtsJobInternalRecruiterResponsibility extends Model
 
         'cv_approval' =>
             'boolean',
+
+        'email_approval' =>
+            'boolean',
     ];
+
+    // Filter ATS jobs for email approval sending, not manual HR decisions.
+    public static function restrictEmailApprovalJobs($query, User $user)
+    {
+        $query->whereHas('atsRecruiter', function ($owner) use ($user) {
+            $owner->where('organization_id', $user->organization_id);
+        });
+
+        if (! $user->hasRole('super-admin')) {
+            $query->where(function ($job) use ($user) {
+                $job->where('recruiter_id', $user->id)
+                    ->orWhereHas('internalRecruiterResponsibilities', function ($responsibility) use ($user) {
+                        $responsibility->where('user_id', $user->id)
+                            ->where('email_approval', true);
+                    });
+            });
+        }
+
+        return $query;
+    }
+
+    public static function canSendEmailApproval(User $user, int $jobId): bool
+    {
+        return static::restrictEmailApprovalJobs(
+            JobBasicDetail::query()->whereKey($jobId),
+            $user
+        )->exists();
+    }
 
     public function job()
     {

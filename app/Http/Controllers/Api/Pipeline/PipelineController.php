@@ -70,8 +70,8 @@ class PipelineController extends Controller
                 $query->where('status', $request->status);
             }
             if ($request->filled('company_id')) {
-    $query->where('company_id', $request->company_id);
-}
+                $query->where('company_id', $request->company_id);
+            }
 
             if ($request->filled('sort_by')) {
                 match ($request->sort_by) {
@@ -91,7 +91,7 @@ class PipelineController extends Controller
             });
 
             return response()->json(data_res(200, 'Pipelines fetched successfully.', [
-               
+
                 'master_data' => [
                     'sort_by' => [
                         ['id' => 'new_to_old', 'name' => 'New to Old'],
@@ -1890,35 +1890,35 @@ class PipelineController extends Controller
         return $errors;
     }
 
-   private function checkDuplicateStages(array $stages)
-{
-    $slugs = [];
+    private function checkDuplicateStages(array $stages)
+    {
+        $slugs = [];
 
-    foreach ($stages as $stage) {
+        foreach ($stages as $stage) {
 
-        $slug = Str::slug($stage['name'], '_');
+            $slug = Str::slug($stage['name'], '_');
 
-        if (in_array($slug, $slugs)) {
+            if (in_array($slug, $slugs)) {
 
-            return response()->json(
-                data_res(
-                    422,
-                    Config::get('api_messages.invalid'),
-                    [
-                        'stages' => [
-                            'Duplicate stage name found: '.$stage['name']
-                        ],
-                    ]
-                ),
-                422
-            );
+                return response()->json(
+                    data_res(
+                        422,
+                        Config::get('api_messages.invalid'),
+                        [
+                            'stages' => [
+                                'Duplicate stage name found: '.$stage['name'],
+                            ],
+                        ]
+                    ),
+                    422
+                );
+            }
+
+            $slugs[] = $slug;
         }
 
-        $slugs[] = $slug;
+        return null;
     }
-
-    return null;
-}
 
     private function hasUnchangedPipelineStages(Pipeline $pipeline, $submittedStages): bool
     {
@@ -2218,19 +2218,19 @@ class PipelineController extends Controller
                     false
                 );
             });
-          if ($validator->fails()) {
+            if ($validator->fails()) {
 
-    DB::rollBack();
+                DB::rollBack();
 
-    return response()->json(
-        data_res(
-            422,
-            Config::get('api_messages.invalid'),
-            $validator->errors()
-        ),
-        422
-    );
-}
+                return response()->json(
+                    data_res(
+                        422,
+                        Config::get('api_messages.invalid'),
+                        $validator->errors()
+                    ),
+                    422
+                );
+            }
 
             $duplicateCheck = $this->checkDuplicateStages($request->stages);
 
@@ -2432,27 +2432,27 @@ class PipelineController extends Controller
             DB::commit();
             Log::info('Pipeline create verification', [
 
-    'pipeline_id' => $pipeline->id,
+                'pipeline_id' => $pipeline->id,
 
-    'pipeline_name' => $pipeline->name,
+                'pipeline_name' => $pipeline->name,
 
-    'organization_id' => $organizationId,
+                'organization_id' => $organizationId,
 
-    'company_id' => $companyId,
+                'company_id' => $companyId,
 
-    'database' => $pipeline->getConnection()->getDatabaseName(),
+                'database' => $pipeline->getConnection()->getDatabaseName(),
 
-    'transaction_database' => DB::connection()->getDatabaseName(),
+                'transaction_database' => DB::connection()->getDatabaseName(),
 
-    'transaction_level' => DB::transactionLevel(),
+                'transaction_level' => DB::transactionLevel(),
 
-    'record_exists' => $pipeline->getConnection()
-        ->table('ats_pipelines')
-        ->useWritePdo()
-        ->where('id', $pipeline->id)
-        ->exists(),
+                'record_exists' => $pipeline->getConnection()
+                    ->table('ats_pipelines')
+                    ->useWritePdo()
+                    ->where('id', $pipeline->id)
+                    ->exists(),
 
-]);
+            ]);
 
             return response()->json(
                 data_res(
@@ -3578,22 +3578,22 @@ class PipelineController extends Controller
     {
         try {
             $boardStartTime = microtime(true);
-$boardLastTime = $boardStartTime;
-$boardTimings = [];
+            $boardLastTime = $boardStartTime;
+            $boardTimings = [];
 
-$markBoardTime = function ($section) use (
-    &$boardLastTime,
-    &$boardTimings
-) {
-    $currentTime = microtime(true);
+            $markBoardTime = function ($section) use (
+                &$boardLastTime,
+                &$boardTimings
+            ) {
+                $currentTime = microtime(true);
 
-    $boardTimings[$section] = round(
-        ($currentTime - $boardLastTime) * 1000,
-        2
-    );
+                $boardTimings[$section] = round(
+                    ($currentTime - $boardLastTime) * 1000,
+                    2
+                );
 
-    $boardLastTime = $currentTime;
-};
+                $boardLastTime = $currentTime;
+            };
             $user = $request->user();
             $organizationId = $user->organization_id ?? 1;
 
@@ -3649,6 +3649,10 @@ $markBoardTime = function ($section) use (
                 'group_by' => 'nullable|in:job,pipeline,stage',
                 'view' => 'nullable|in:pipeline,list',
                 'sort_by' => 'nullable|in:new_to_old,old_to_new,a_to_z,z_to_a',
+                'page' => 'nullable|integer|min:1|max:2147483647',
+                'per_page' => 'nullable|integer|min:1|max:100',
+                'stage_key' => 'nullable|string|max:255',
+                'masters_only' => 'nullable|boolean',
             ]);
 
             if ($validator->fails()) {
@@ -3669,6 +3673,13 @@ $markBoardTime = function ($section) use (
             | If pipeline_id is not passed, existing behaviour is kept: default active
             | pipeline is selected first and the board combines active pipelines.
             */
+            $boardPage = (int) ($request->input('page') ?? 1);
+            $boardPerPage = (int) ($request->input('per_page') ?? 10);
+            $requestedStageKey = $request->filled('stage_key')
+                ? (string) $request->input('stage_key')
+                : null;
+            $mastersOnly = $request->boolean('masters_only');
+
             $selectedPipelineId = $request->pipeline_id;
             // START: DEFAULT WAY TO GO PIPELINE
 
@@ -3815,17 +3826,17 @@ $markBoardTime = function ($section) use (
             |--------------------------------------------------------------------------
             */
 
-           $allPipelineJobs = JobBasicDetail::query()
-    ->select([
-        'id',
-        'recruiter_id',
-        'job_title',
-        'num_open_position',
-    ])
-    ->with([
-        'companyDetail.company',
-        'jobLocation',
-    ])
+            $allPipelineJobs = JobBasicDetail::query()
+                ->select([
+                    'id',
+                    'recruiter_id',
+                    'job_title',
+                    'num_open_position',
+                ])
+                ->with([
+                    'companyDetail.company',
+                    'jobLocation',
+                ])
                 ->whereIn('id', $pipelineMappings->keys()->all())
                 ->whereIn(
                     'recruiter_id',
@@ -4076,11 +4087,11 @@ $markBoardTime = function ($section) use (
             |--------------------------------------------------------------------------
             */
 
-         $jobOptionsAll = $ownPipelineJobs
-    ->map(function ($job) use (
-        $pipelineMappings,
-        $wayToGoPipelineId
-    ) {
+            $jobOptionsAll = $ownPipelineJobs
+                ->map(function ($job) use (
+                    $pipelineMappings,
+                    $wayToGoPipelineId
+                ) {
 
                     $mapping = $pipelineMappings->get($job->id);
 
@@ -4089,7 +4100,6 @@ $markBoardTime = function ($section) use (
                     $effectivePipelineId = $mappedPipelineId === 0
                         ? $wayToGoPipelineId
                         : $mappedPipelineId;
-
 
                     $companyId = (int) (
                         $job->companyDetail?->company_id ?? 0
@@ -4185,7 +4195,7 @@ $markBoardTime = function ($section) use (
                 ? $eligibleJobOptions
                     ->where('company_id', (int) $request->company_id)
                     ->values()
-                : $eligibleJobOptions->values();
+                : ($mastersOnly ? collect() : $eligibleJobOptions->values());
 
             /*
             |--------------------------------------------------------------------------
@@ -4229,7 +4239,9 @@ $markBoardTime = function ($section) use (
                 )
                 ->values();
 
-            $masterJobs = $locationJobs
+            $masterJobs = ($mastersOnly && ! $request->filled('location')
+                ? collect()
+                : $locationJobs)
                 ->map(fn ($job) => [
                     'id' => (int) $job['id'],
                     'job_title' => $job['job_title'],
@@ -4554,13 +4566,76 @@ $markBoardTime = function ($section) use (
 
             // END: SELECTED JOB DETAILS
 
-          $mappingQuery = CandidatePipelineMapping::with([
-    'candidate:id,organization_id,created_by,full_name,email,mobile_country_code,mobile_number,current_location,status,created_at',
-    'candidate.professionalDetail:candidate_id,current_job_title,current_company,total_experience',
-    'job:id,job_title,slug',
-])
-    ->whereIn('pipeline_id', $pipelineIdsForBoard)
-    ->where('status', 'active');
+            $stagePool = collect();
+
+            foreach ($pipelinesForBoard as $pipe) {
+                foreach ($pipe->stages as $stage) {
+                    /*
+                    |------------------------------------------------------------------
+                    | Stage visibility
+                    |------------------------------------------------------------------
+                    | Active pipeline: preserve existing behaviour and show active stages.
+                    | Inactive pipeline: show its inactive stages as well, otherwise an
+                    | inactive pipeline board would appear empty.
+                    */
+                    if ($pipe->status === 'active' && $stage->status !== 'active') {
+                        continue;
+                    }
+
+                    if ($request->filled('pipeline_stage_id') && (int) $stage->id !== (int) $request->pipeline_stage_id) {
+                        continue;
+                    }
+                    $stagePool->push([
+                        'stage_key' => $stage->slug,
+                        'stage_id' => $stage->id,
+                        'stage_name' => $stage->name,
+                        'stage_slug' => $stage->slug,
+                        'sort_order' => $stage->sort_order,
+                        'is_required' => $stage->is_required,
+                        'status' => $stage->status,
+                        'pipeline_id' => $pipe->id,
+                        'pipeline_name' => $pipe->name,
+                    ]);
+                }
+            }
+
+            $uniqueStages = $stagePool
+                ->groupBy('stage_key')
+                ->map(function ($items, $stageKey) {
+                    $first = $items->sortBy('sort_order')->first();
+
+                    return [
+                        'stage_key' => $stageKey,
+                        'stage_name' => $first['stage_name'],
+                        'stage_slug' => $first['stage_slug'],
+                        'sort_order' => $first['sort_order'],
+                        'is_required' => (bool) $items->contains('is_required', true),
+                        'status' => 'active',
+                        'pipeline_stages' => $items->map(function ($item) {
+                            return [
+                                'pipeline_id' => $item['pipeline_id'],
+                                'pipeline_name' => $item['pipeline_name'],
+                                'stage_id' => $item['stage_id'],
+                                'stage_name' => $item['stage_name'],
+                                'stage_slug' => $item['stage_slug'],
+                                'sort_order' => $item['sort_order'],
+                                'is_required' => $item['is_required'],
+                                'status' => $item['status'],
+                            ];
+                        })->values(),
+                    ];
+                })
+                ->sortBy('sort_order')
+                ->values();
+            // The default board pages each displayed (combined) stage independently.
+            $boardCandidateRelations = [
+                'candidate:id,organization_id,created_by,full_name,email,mobile_country_code,mobile_number,current_location,status,created_at',
+                'candidate.professionalDetail:candidate_id,current_job_title,current_company,total_experience',
+                'job:id,job_title,slug',
+            ];
+            $mappingQuery = CandidatePipelineMapping::query()
+                ->whereIn('pipeline_id', $pipelineIdsForBoard)
+                ->where('status', 'active');
             // START: CANDIDATE BOARD JOB SCOPE
 
             $mappingQuery->where(function ($query) use ($boardJobOptions) {
@@ -4683,6 +4758,7 @@ $markBoardTime = function ($section) use (
                 'z_to_a' => $mappingQuery->orderByRaw('COALESCE(candidate_id, external_candidate_id) DESC'),
                 default => $mappingQuery->latest(),
             };
+            $mappingQuery->orderByDesc('id');
             /*
 |--------------------------------------------------------------------------
 | Candidate Pipeline Date Filters
@@ -4705,57 +4781,74 @@ $markBoardTime = function ($section) use (
                 );
             }
 
-            $mappings = $mappingQuery->get();
-$markBoardTime('masters_and_mapping_query');
-           
+            $markBoardTime('masters_and_mapping_query');
 
-            $externalJobIds = $mappings
-                ->where('job_source', 'workassist_job')
-                ->pluck('external_job_id')
-                ->filter()
-                ->unique()
-                ->values()
-                ->toArray();
+            $fetchBoardExternalData = function ($mappings) {
+                $externalJobIds = $mappings
+                    ->where('job_source', 'workassist_job')
+                    ->pluck('external_job_id')
+                    ->filter()
+                    ->unique()
+                    ->values()
+                    ->toArray();
 
-            $workassistJobsById = collect();
+                $workassistJobsById = collect();
 
-            if (! empty($externalJobIds)) {
-                $jobResponse = Http::withHeaders([
-                    'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
-                    'Accept' => 'application/json',
-                ])->post('https://dev-api.workassist.tech/api/v1/ats/job-status-details', [
-                    'external_job_ids' => $externalJobIds,
-                ]);
+                if (! empty($externalJobIds)) {
+                    $jobResponse = Http::withHeaders([
+                        'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
+                        'Accept' => 'application/json',
+                    ])->post('https://dev-api.workassist.tech/api/v1/ats/job-status-details', [
+                        'external_job_ids' => $externalJobIds,
+                    ]);
 
-                if ($jobResponse->successful() && (($jobResponse->json()['status'] ?? null) == 200)) {
-                    $workassistJobsById = collect(data_get($jobResponse->json(), 'data.jobs', []))
-                        ->keyBy('external_job_id');
+                    if ($jobResponse->successful() && (($jobResponse->json()['status'] ?? null) == 200)) {
+                        $workassistJobsById = collect(data_get($jobResponse->json(), 'data.jobs', []))
+                            ->keyBy('external_job_id');
+                    }
                 }
-            }
 
-            $externalCandidateIds = $mappings
-                ->where('candidate_source', 'workassist_candidate')
-                ->pluck('external_candidate_id')
-                ->filter()
-                ->unique()
-                ->values()
-                ->toArray();
+                $externalCandidateIds = $mappings
+                    ->where('candidate_source', 'workassist_candidate')
+                    ->pluck('external_candidate_id')
+                    ->filter()
+                    ->unique()
+                    ->values()
+                    ->toArray();
 
+                $workassistCandidatesById = collect();
+
+                if (! empty($externalCandidateIds)) {
+                    $waResponse = Http::withHeaders([
+                        'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
+                        'Accept' => 'application/json',
+                    ])->post('https://dev-api.workassist.tech/api/v1/ats/job-seekers-details', [
+                        'job_seeker_ids' => $externalCandidateIds,
+                    ]);
+
+                    if ($waResponse->successful() && (($waResponse->json()['status'] ?? null) == 200)) {
+                        $workassistCandidatesById = collect($waResponse->json()['data'] ?? [])
+                            ->keyBy('id');
+                    }
+                }
+
+                return [$workassistJobsById, $workassistCandidatesById];
+            };
+
+            $hasBoardSearch = $request->filled('search')
+                && trim((string) $request->search) !== '';
+
+            $mappings = (new CandidatePipelineMapping)->newCollection();
+            $workassistJobsById = collect();
             $workassistCandidatesById = collect();
 
-            if (! empty($externalCandidateIds)) {
-                $waResponse = Http::withHeaders([
-                    'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
-                    'Accept' => 'application/json',
-                ])->post('https://dev-api.workassist.tech/api/v1/ats/job-seekers-details', [
-                    'job_seeker_ids' => $externalCandidateIds,
-                ]);
-
-                if ($waResponse->successful() && (($waResponse->json()['status'] ?? null) == 200)) {
-                    $workassistCandidatesById = collect($waResponse->json()['data'] ?? [])
-                        ->keyBy('id');
-                }
+            // External candidate fields must still be searchable across ALL eligible rows.
+            // For normal requests we never hydrate all candidate records.
+            if ($hasBoardSearch) {
+                $mappings = (clone $mappingQuery)->with($boardCandidateRelations)->get();
+                [$workassistJobsById, $workassistCandidatesById] = $fetchBoardExternalData($mappings);
             }
+
             $markBoardTime('workassist_external_apis');
 
             // START: PIPELINE BOARD COMMON SEARCH
@@ -4912,27 +5005,188 @@ $markBoardTime('masters_and_mapping_query');
 
             // END: PIPELINE BOARD COMMON SEARCH
             $markBoardTime('candidate_search');
-        $mappings->loadMissing([
-    'candidate.resumes:id,candidate_id,file_name,file_path',
-    'pipeline:id,organization_id,name,description,is_default,status',
-    'pipelineStage:id,pipeline_id,name,slug,sort_order,is_required,is_email_approval_stage,requires_email_approval,requires_email_approval_completion,requires_interview_schedule,requires_interview_completion,is_rejection_stage,is_hired_stage,is_offer_stage,requires_offer_completion,status',
-    'creator:id,first_name,last_name,email,mobile_number',
-    'interviews:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
-    'offers:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
-    'recruitmentStatusUpdatedBy:id,first_name,last_name',
-    'latestActivity.actor:id,first_name,last_name,email',
-    'latestActivity.fromStage:id,name,slug',
-    'latestActivity.toStage:id,name,slug',
-    'activities.actor:id,first_name,last_name,email',
-    'activities.fromStage:id,name,slug',
-    'activities.toStage:id,name,slug',
-]);
-$markBoardTime('candidate_relations');
- /*
-            |--------------------------------------------------------------------------
-            | Candidate CV Approvals For Board Candidates
-            |--------------------------------------------------------------------------
-            */
+
+            // Keep totals independent from the loaded page. With no search, aggregate
+            // the original permission-filtered query in SQL, rather than loading CVs.
+            $weekStart = now()->startOfWeek();
+            if ($hasBoardSearch) {
+                $boardTotalRows = $mappings->map(fn ($mapping) => (object) [
+                    'pipeline_stage_id' => $mapping->pipeline_stage_id,
+                    'job_source' => $mapping->job_source,
+                    'job_id' => $mapping->job_id,
+                    'external_job_id' => $mapping->external_job_id,
+                    'candidate_source' => $mapping->candidate_source,
+                    'mapping_count' => 1,
+                    'week_count' => $mapping->created_at
+                        && Carbon::parse($mapping->created_at)->gte($weekStart) ? 1 : 0,
+                ]);
+            } else {
+                $boardTotalRows = (clone $mappingQuery)
+                    ->reorder()
+                    ->toBase()
+                    ->select([
+                        'pipeline_stage_id',
+                        'job_source',
+                        'job_id',
+                        'external_job_id',
+                        'candidate_source',
+                    ])
+                    ->selectRaw('COUNT(*) AS mapping_count')
+                    ->selectRaw(
+                        'SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS week_count',
+                        [$weekStart->toDateTimeString()]
+                    )
+                    ->groupBy(
+                        'pipeline_stage_id',
+                        'job_source',
+                        'job_id',
+                        'external_job_id',
+                        'candidate_source'
+                    )
+                    ->get();
+            }
+
+            // Preserve the previous grouping rule: stage ID first, stage slug fallback.
+            $stageKeysById = [];
+            foreach ($uniqueStages as $stageData) {
+                foreach ($stageData['pipeline_stages'] as $stageItem) {
+                    $stageKeysById[(int) $stageItem['stage_id']] = $stageData['stage_key'];
+                }
+            }
+
+            $unresolvedStageIds = $boardTotalRows->pluck('pipeline_stage_id')
+                ->filter()
+                ->unique()
+                ->reject(fn ($id) => array_key_exists((int) $id, $stageKeysById))
+                ->values();
+
+            if ($unresolvedStageIds->isNotEmpty()) {
+                foreach (PipelineStage::query()
+                    ->whereIn('id', $unresolvedStageIds)
+                    ->pluck('slug', 'id') as $stageId => $slug) {
+                    $stageKeysById[(int) $stageId] = $slug ?? '';
+                }
+            }
+
+            $resolveBoardStageKey = static fn ($mapping) => $stageKeysById[(int) $mapping->pipeline_stage_id] ?? '';
+
+            $boardSummary = [
+                'total_candidates' => (int) $boardTotalRows->sum('mapping_count'),
+                'ats_candidates' => (int) $boardTotalRows->where('candidate_source', 'ats_candidate')->sum('mapping_count'),
+                'workassist_candidates' => (int) $boardTotalRows->where('candidate_source', 'workassist_candidate')->sum('mapping_count'),
+                'ats_jobs_only' => $boardTotalRows->where('job_source', 'ats_jobs_only')->pluck('job_id')->filter()->unique()->count(),
+                'ats_posted_workassist_jobs' => $boardTotalRows->where('job_source', 'ats_posted_workassist_job')->pluck('job_id')->filter()->unique()->count(),
+                'workassist_jobs' => $boardTotalRows->where('job_source', 'workassist_job')->pluck('external_job_id')->filter()->unique()->count(),
+                'active_jobs' => $boardTotalRows->map(function ($mapping) {
+                    return $mapping->job_source.'-'.($mapping->job_id ?? $mapping->external_job_id);
+                })->unique()->count(),
+            ];
+
+            $totalsByStage = $boardTotalRows->groupBy($resolveBoardStageKey);
+            $searchMappingsByStage = $hasBoardSearch
+                ? $mappings->unique('id')->groupBy($resolveBoardStageKey)
+                : collect();
+
+            $boardStagePages = [];
+            $boardPageMappingIds = [];
+
+            foreach ($uniqueStages as $stageData) {
+                $stageKey = $stageData['stage_key'];
+                $stageTotalRows = $totalsByStage->get($stageKey, collect());
+                $total = (int) $stageTotalRows->sum('mapping_count');
+                $thisWeek = (int) $stageTotalRows->sum('week_count');
+
+                $requested = ! $mastersOnly
+                    && ($requestedStageKey === null || $requestedStageKey === (string) $stageKey);
+                $lastPage = max(1, (int) ceil($total / $boardPerPage));
+
+                $pageIds = [];
+                if ($requested && $total > 0 && $boardPage <= $lastPage) {
+                    if ($hasBoardSearch) {
+                        $pageIds = $searchMappingsByStage->get($stageKey, collect())
+                            ->forPage($boardPage, $boardPerPage)
+                            ->pluck('id')->values()->all();
+                    } else {
+                        $stageIds = $stageTotalRows->pluck('pipeline_stage_id')
+                            ->unique()->values();
+                        $nonNullStageIds = $stageIds->filter(fn ($id) => $id !== null)->all();
+
+                        $pageIds = (clone $mappingQuery)
+                            ->where(function ($stageQuery) use ($stageIds, $nonNullStageIds) {
+                                $stageQuery->whereIn('pipeline_stage_id', $nonNullStageIds);
+
+                                if ($stageIds->containsStrict(null)) {
+                                    $stageQuery->orWhereNull('pipeline_stage_id');
+                                }
+                            })
+                            ->forPage($boardPage, $boardPerPage)
+                            ->pluck('id')->all();
+                    }
+                }
+
+                $boardPageMappingIds = array_merge($boardPageMappingIds, $pageIds);
+
+                $boardStagePages[$stageKey] = [
+                    'total' => $total,
+                    'this_week_count' => $thisWeek,
+                    'mapping_ids' => $pageIds,
+                    'pagination' => [
+                        'current_page' => $requested ? $boardPage : null,
+                        'per_page' => $boardPerPage,
+                        'total' => $total,
+                        'last_page' => $lastPage,
+                        'loaded_count' => count($pageIds),
+                        'has_more' => $requested ? $boardPage < $lastPage : $total > 0,
+                        'next_page' => $requested
+                            ? ($boardPage < $lastPage ? $boardPage + 1 : null)
+                            : ($total > 0 ? 1 : null),
+                        'prev_page' => $requested && $boardPage > 1 ? $boardPage - 1 : null,
+                        'loaded' => $requested,
+                    ],
+                ];
+            }
+
+            $boardPageMappingIds = array_values(array_unique($boardPageMappingIds));
+
+            if ($hasBoardSearch) {
+                $mappings = $mappings->whereIn('id', $boardPageMappingIds)->values();
+            } else {
+                $mappings = empty($boardPageMappingIds)
+                    ? (new CandidatePipelineMapping)->newCollection()
+                    : (clone $mappingQuery)
+                        ->whereIn('id', $boardPageMappingIds)
+                        ->with($boardCandidateRelations)
+                        ->get();
+            }
+
+            $markBoardTime('stage_candidate_pagination');
+
+            if (! $hasBoardSearch) {
+                [$workassistJobsById, $workassistCandidatesById] = $fetchBoardExternalData($mappings);
+                $markBoardTime('page_workassist_external_apis');
+            }
+
+            $mappings->loadMissing([
+                'candidate.resumes:id,candidate_id,file_name,file_path',
+                'pipeline:id,organization_id,name,description,is_default,status',
+                'pipelineStage:id,pipeline_id,name,slug,sort_order,is_required,is_email_approval_stage,requires_email_approval,requires_email_approval_completion,requires_interview_schedule,requires_interview_completion,is_rejection_stage,is_hired_stage,is_offer_stage,requires_offer_completion,status',
+                'creator:id,first_name,last_name,email,mobile_number',
+                'interviews:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
+                'offers:id,candidate_pipeline_mapping_id,pipeline_stage_id,status,result',
+                'recruitmentStatusUpdatedBy:id,first_name,last_name',
+                'latestActivity.actor:id,first_name,last_name,email',
+                'latestActivity.fromStage:id,name,slug',
+                'latestActivity.toStage:id,name,slug',
+                'activities.actor:id,first_name,last_name,email',
+                'activities.fromStage:id,name,slug',
+                'activities.toStage:id,name,slug',
+            ]);
+            $markBoardTime('candidate_relations');
+            /*
+                       |--------------------------------------------------------------------------
+                       | Candidate CV Approvals For Board Candidates
+                       |--------------------------------------------------------------------------
+                       */
 
             $atsCandidateIdsForCvApproval = $mappings
                 ->where('candidate_source', 'ats_candidate')
@@ -4959,24 +5213,24 @@ $markBoardTime('candidate_relations');
                 ||
                 ! empty($workassistCandidateIdsForCvApproval)
             ) {
-           $cvApprovalsByKey = AtsCandidateCvApproval::query()
-    ->with([
-        'requester:id,first_name,last_name,email',
-        'reviewer:id,first_name,last_name,email',
-    ])
-    ->where('organization_id', $organizationId)
-    ->whereIn('job_source', [
-        'ats_jobs_only',
-        'ats_posted_workassist_job',
-    ])
-    ->whereIn(
-        'job_id',
-        $mappings->pluck('job_id')
-            ->filter()
-            ->unique()
-            ->values()
-            ->all()
-    )
+                $cvApprovalsByKey = AtsCandidateCvApproval::query()
+                    ->with([
+                        'requester:id,first_name,last_name,email',
+                        'reviewer:id,first_name,last_name,email',
+                    ])
+                    ->where('organization_id', $organizationId)
+                    ->whereIn('job_source', [
+                        'ats_jobs_only',
+                        'ats_posted_workassist_job',
+                    ])
+                    ->whereIn(
+                        'job_id',
+                        $mappings->pluck('job_id')
+                            ->filter()
+                            ->unique()
+                            ->values()
+                            ->all()
+                    )
                     ->where(function ($q) use (
                         $atsCandidateIdsForCvApproval,
                         $workassistCandidateIdsForCvApproval
@@ -5054,67 +5308,6 @@ $markBoardTime('candidate_relations');
                     ];
                 });
 
-            $stagePool = collect();
-
-            foreach ($pipelinesForBoard as $pipe) {
-                foreach ($pipe->stages as $stage) {
-                    /*
-                    |------------------------------------------------------------------
-                    | Stage visibility
-                    |------------------------------------------------------------------
-                    | Active pipeline: preserve existing behaviour and show active stages.
-                    | Inactive pipeline: show its inactive stages as well, otherwise an
-                    | inactive pipeline board would appear empty.
-                    */
-                    if ($pipe->status === 'active' && $stage->status !== 'active') {
-                        continue;
-                    }
-
-                    if ($request->filled('pipeline_stage_id') && (int) $stage->id !== (int) $request->pipeline_stage_id) {
-                        continue;
-                    }
-$stagePool->push([
-    'stage_key' => $stage->slug,
-    'stage_id' => $stage->id,
-    'stage_name' => $stage->name,
-    'stage_slug' => $stage->slug,
-    'sort_order' => $stage->sort_order,
-    'is_required' => $stage->is_required,
-    'status' => $stage->status,
-    'pipeline_id' => $pipe->id,
-    'pipeline_name' => $pipe->name,
-]);
-                }
-            }
-
-            $uniqueStages = $stagePool
-                ->groupBy('stage_key')
-                ->map(function ($items, $stageKey) {
-                    $first = $items->sortBy('sort_order')->first();
-
-                    return [
-                        'stage_key' => $stageKey,
-                        'stage_name' => $first['stage_name'],
-                        'stage_slug' => $first['stage_slug'],
-                        'sort_order' => $first['sort_order'],
-                        'is_required' => (bool) $items->contains('is_required', true),
-                        'status' => 'active',
-                        'pipeline_stages' => $items->map(function ($item) {
-                            return [
-                                'pipeline_id' => $item['pipeline_id'],
-                                'pipeline_name' => $item['pipeline_name'],
-                                'stage_id' => $item['stage_id'],
-                                'stage_name' => $item['stage_name'],
-                                'stage_slug' => $item['stage_slug'],
-                                'sort_order' => $item['sort_order'],
-                                'is_required' => $item['is_required'],
-                                'status' => $item['status'],
-                            ];
-                        })->values(),
-                    ];
-                })
-                ->sortBy('sort_order')
-                ->values();
             // START: EMAIL APPROVAL BOARD DATA
             $emailApprovalsByMapping = AtsEmailApproval::with('recipients')
                 ->where('organization_id', $organizationId)
@@ -5125,31 +5318,31 @@ $stagePool->push([
                 ->orderByDesc('id')
                 ->get()
                 ->groupBy('candidate_pipeline_mapping_id');
-                $markBoardTime('approvals_and_pipeline_master');
+            $markBoardTime('approvals_and_pipeline_master');
 
-          $boardEmailFlags = function ($mapping, $stage) use ($emailApprovalsByMapping) {
-    $isEmailApprovalStage =
-        $this->isEmailApprovalStage($stage)
-        && in_array(
-            $mapping->job_source,
-            ['ats_jobs_only', 'ats_posted_workassist_job'],
-            true
-        );
+            $boardEmailFlags = function ($mapping, $stage) use ($emailApprovalsByMapping) {
+                $isEmailApprovalStage =
+                    $this->isEmailApprovalStage($stage)
+                    && in_array(
+                        $mapping->job_source,
+                        ['ats_jobs_only', 'ats_posted_workassist_job'],
+                        true
+                    );
 
-    if (! $isEmailApprovalStage) {
-        return [
-            'is_email_approval_stage' => false,
-            'requires_email_approval' => false,
-            'requires_email_approval_completion' => false,
-            'email_approval_status' => null,
-            'is_email_approval_completed' => false,
-            'is_email_approval_rejected' => false,
-            'is_email_approval_skipped' => false,
-            'is_approval_condition_met' => false,
-        ];
-    }
+                if (! $isEmailApprovalStage) {
+                    return [
+                        'is_email_approval_stage' => false,
+                        'requires_email_approval' => false,
+                        'requires_email_approval_completion' => false,
+                        'email_approval_status' => null,
+                        'is_email_approval_completed' => false,
+                        'is_email_approval_rejected' => false,
+                        'is_email_approval_skipped' => false,
+                        'is_approval_condition_met' => false,
+                    ];
+                }
 
-    $approval = null;
+                $approval = null;
                 $isFinalized = false;
 
                 if ($isEmailApprovalStage) {
@@ -5195,11 +5388,11 @@ $stagePool->push([
             };
 
             $emailDetailsCache = [];
-          $formatEmailApproval = function ($mapping, $stage) use (
-    $emailApprovalsByMapping,
-    $pipelineRecordsById,
-    &$emailDetailsCache
-) {
+            $formatEmailApproval = function ($mapping, $stage) use (
+                $emailApprovalsByMapping,
+                $pipelineRecordsById,
+                &$emailDetailsCache
+            ) {
 
                 if (
                     ! $stage ||
@@ -5256,27 +5449,26 @@ $stagePool->push([
                 $conditionMet = $started && ! $skipped && ! $isRejected && $recipients->isNotEmpty()
                     && ($required > 0 ? $mandatoryApproved === $required : $allEmailsSent);
 
-         $nextStage = null;
+                $nextStage = null;
 
-if (
-    ($completed || $skipped)
-    && $current
-    && $mapping->status === 'active'
-    && ! $mapping->is_process_completed
-) {
-    $nextStage = $pipelineRecordsById
-        ->get((int) $mapping->pipeline_id)
-        ?->stages->where('status', 'active')
-        ->filter(
-            fn ($item) =>
-                $item->sort_order > $stage->sort_order
-        )
-        ->sortBy([
-            ['sort_order', 'asc'],
-            ['id', 'asc'],
-        ])
-        ->first();
-}
+                if (
+                    ($completed || $skipped)
+                    && $current
+                    && $mapping->status === 'active'
+                    && ! $mapping->is_process_completed
+                ) {
+                    $nextStage = $pipelineRecordsById
+                        ->get((int) $mapping->pipeline_id)
+                        ?->stages->where('status', 'active')
+                        ->filter(
+                            fn ($item) => $item->sort_order > $stage->sort_order
+                        )
+                        ->sortBy([
+                            ['sort_order', 'asc'],
+                            ['id', 'asc'],
+                        ])
+                        ->first();
+                }
                 // Match the same current/next stage requirements used by automatic movement.
                 $canMoveNext = ($completed || $skipped)
                     && $current
@@ -5373,30 +5565,30 @@ if (
                 ];
             };
 
-$boardStagesByPipelineId = $pipelineRecords->mapWithKeys(
-    function ($pipeline) {
-        return [
-            (int) $pipeline->id => $pipeline->stages
-                ->filter(function ($stage) use ($pipeline) {
-                    return $pipeline->status === 'inactive'
-                        || $stage->status === 'active';
-                })
-                ->sortBy('sort_order')
-                ->values(),
-        ];
-    }
-);
-$formatCandidate = function ($mapping) use (
-    $workassistCandidatesById,
-    $workassistJobsById,
-    $pipelineRecordsById,
-    $boardStagesByPipelineId,
-    $cvApprovalsByKey,
-    $formatEmailApproval,
-    $boardEmailFlags,
-    $boardProcessFlags
-) {
-            $resume = $mapping->candidate?->resumes?->first();
+            $boardStagesByPipelineId = $pipelineRecords->mapWithKeys(
+                function ($pipeline) {
+                    return [
+                        (int) $pipeline->id => $pipeline->stages
+                            ->filter(function ($stage) use ($pipeline) {
+                                return $pipeline->status === 'inactive'
+                                    || $stage->status === 'active';
+                            })
+                            ->sortBy('sort_order')
+                            ->values(),
+                    ];
+                }
+            );
+            $formatCandidate = function ($mapping) use (
+                $workassistCandidatesById,
+                $workassistJobsById,
+                $pipelineRecordsById,
+                $boardStagesByPipelineId,
+                $cvApprovalsByKey,
+                $formatEmailApproval,
+                $boardEmailFlags,
+                $boardProcessFlags
+            ) {
+                $resume = $mapping->candidate?->resumes?->first();
 
                 $waCandidate = $mapping->external_candidate_id
                     ? $workassistCandidatesById->get($mapping->external_candidate_id)
@@ -5405,9 +5597,9 @@ $formatCandidate = function ($mapping) use (
                 $waJob = $mapping->external_job_id
                     ? $workassistJobsById->get($mapping->external_job_id)
                     : null;
-$candidatePipeline = $pipelineRecordsById->get(
-    (int) $mapping->pipeline_id
-);
+                $candidatePipeline = $pipelineRecordsById->get(
+                    (int) $mapping->pipeline_id
+                );
 
                 $cvApprovalCandidateKey = $mapping->candidate_source === 'ats_candidate'
                     ? (int) $mapping->candidate_id
@@ -5429,15 +5621,15 @@ $candidatePipeline = $pipelineRecordsById->get(
 
                 $pipelineStages = collect();
 
-               if ($candidatePipeline) {
-    $pipelineStages = $boardStagesByPipelineId
-        ->get((int) $mapping->pipeline_id, collect())
-        ->map(function ($stage) use (
-            $mapping,
-            $formatEmailApproval,
-            $boardEmailFlags,
-            $boardProcessFlags
-        ) {
+                if ($candidatePipeline) {
+                    $pipelineStages = $boardStagesByPipelineId
+                        ->get((int) $mapping->pipeline_id, collect())
+                        ->map(function ($stage) use (
+                            $mapping,
+                            $formatEmailApproval,
+                            $boardEmailFlags,
+                            $boardProcessFlags
+                        ) {
                             $emailApprovalDetails = $formatEmailApproval($mapping, $stage);
 
                             return [
@@ -5727,7 +5919,7 @@ $candidatePipeline = $pipelineRecordsById->get(
 
                     'stage_name' => $mapping->pipelineStage?->name,
 
-                   'activity_history_count' => $activityHistory->count(),
+                    'activity_history_count' => $activityHistory->count(),
                     'activity_history' => $activityHistory,
                     'notes_count' => $notes->count(),
                     'notes' => $notes,
@@ -5774,26 +5966,73 @@ $candidatePipeline = $pipelineRecordsById->get(
                     'added_on_display' => $mapping->created_at
                         ? Carbon::parse($mapping->created_at)->format('M d')
                         : null,
-'audit_log' => null,
+                    'audit_log' => null,
                 ];
             };
 
-            $stageKeysById = [];
-            foreach ($uniqueStages as $stageData) {
-                foreach ($stageData['pipeline_stages'] as $stageItem) {
-                    $stageKeysById[(int) $stageItem['stage_id']] = $stageData['stage_key'];
-                }
-            }
-            $mappingsByStage = $mappings->unique('id')->groupBy(function ($mapping) use ($stageKeysById) {
-                return $stageKeysById[(int) $mapping->pipeline_stage_id] ?? $mapping->pipelineStage?->slug ?? '';
-            });
-            $stages = $uniqueStages->map(function ($stageData) use ($mappingsByStage, $formatCandidate) {
-                $stageMappings = $mappingsByStage->get($stageData['stage_key'], collect())->values();
+            $pageMappingsById = $mappings->keyBy('id');
 
-                $thisWeekCount = $stageMappings->filter(function ($mapping) {
-                    return $mapping->created_at &&
-                        Carbon::parse($mapping->created_at)->gte(now()->startOfWeek());
-                })->count();
+            $stages = $uniqueStages->map(function ($stageData) use (
+                $boardStagePages,
+                $pageMappingsById,
+                $formatCandidate,
+                $request
+            ) {
+                $stagePage = $boardStagePages[$stageData['stage_key']];
+                $thisWeekCount = $stagePage['this_week_count'];
+
+                $stageMappings = collect($stagePage['mapping_ids'])
+                    ->map(fn ($id) => $pageMappingsById->get($id))
+                    ->filter()
+                    ->values();
+
+                // Format only the already selected stage page, exactly as before.
+                $candidates = $stageMappings
+                    ->map(function ($mapping) use ($formatCandidate) {
+                        return $formatCandidate($mapping);
+                    })
+                    ->values();
+
+                $stagePagination = $stagePage['pagination'];
+                $stagePagination['loaded_count'] = $candidates->count();
+
+                // Use the same Laravel paginator metadata as JobDetailsController.
+                // The total is already computed from the permission-filtered query;
+                // constructing the paginator does not execute another count query.
+                $query = $request->except(['page', 'masters_only']);
+                $query['stage_key'] = (string) $stageData['stage_key'];
+                $query['per_page'] = $stagePagination['per_page'];
+
+                $paginator = new LengthAwarePaginator(
+                    $candidates,
+                    $stagePage['total'],
+                    $stagePagination['per_page'],
+                    $stagePagination['current_page'] ?? 1,
+                    ['path' => $request->url(), 'query' => $query]
+                );
+
+                $pagination = $paginator->toArray();
+                // Preserve stages[].candidates as the existing array, without
+                // sending a second copy of every CV in pagination.data.
+                unset($pagination['data']);
+
+                // Preserve the existing stage-level load-more flags and semantics.
+                $pagination = array_merge($pagination, $stagePagination);
+
+                if (! $stagePagination['loaded']) {
+                    $pagination['from'] = null;
+                    $pagination['to'] = null;
+                    $pagination['prev_page_url'] = null;
+                    $pagination['next_page_url'] = $stagePagination['next_page'] !== null
+                        ? $paginator->url($stagePagination['next_page'])
+                        : null;
+
+                    // An unrequested stage has no currently loaded page.
+                    foreach ($pagination['links'] as &$link) {
+                        $link['active'] = false;
+                    }
+                    unset($link);
+                }
 
                 return [
                     'stage_key' => $stageData['stage_key'],
@@ -5805,21 +6044,19 @@ $candidatePipeline = $pipelineRecordsById->get(
 
                     'pipeline_stages' => $stageData['pipeline_stages'],
 
-                    'count' => $stageMappings->count(),
+                    'count' => $stagePage['total'],
                     'this_week_count' => $thisWeekCount,
                     'this_week_text' => $thisWeekCount.' this week',
 
-                    'candidates' => $stageMappings
-                        ->map(function ($mapping) use ($formatCandidate) {
-                            return $formatCandidate($mapping);
-                        })
-                        ->values(),
+                    'candidates' => $candidates,
+
+                    'pagination' => $pagination,
                 ];
             })->values();
 
-          $markBoardTime('candidate_and_stage_formatting');
+            $markBoardTime('candidate_and_stage_formatting');
 
-$response = response()->json(data_res(200, 'Pipeline board fetched successfully.', [
+            $response = response()->json(data_res(200, 'Pipeline board fetched successfully.', [
                 'master_data' => [
                     ...($isSuperAdmin ? [
                         'users' => $masterUsers,
@@ -5877,44 +6114,35 @@ $response = response()->json(data_res(200, 'Pipeline board fetched successfully.
                 'job_details' => $selectedJob,
                 'summary' => [
 
-                    'total_candidates' => $mappings->count(),
-                    'ats_candidates' => $mappings->where('candidate_source', 'ats_candidate')->count(),
-                    'workassist_candidates' => $mappings->where('candidate_source', 'workassist_candidate')->count(),
-
-                    'ats_jobs_only' => $mappings->where('job_source', 'ats_jobs_only')->pluck('job_id')->filter()->unique()->count(),
-                    'ats_posted_workassist_jobs' => $mappings->where('job_source', 'ats_posted_workassist_job')->pluck('job_id')->filter()->unique()->count(),
-                    'workassist_jobs' => $mappings->where('job_source', 'workassist_job')->pluck('external_job_id')->filter()->unique()->count(),
-
-                    'active_jobs' => $mappings->map(function ($m) {
-                        return $m->job_source.'-'.($m->job_id ?? $m->external_job_id);
-                    })->unique()->count(),
+                    ...$boardSummary,
 
                     'stages_count' => $stages->count(),
                     'avg_time_to_hire' => null,
                     'conversion_rate' => null,
                 ],
-    'stages' => $stages,
-]), 200);
+                'stages' => $stages,
+            ]), 200);
 
-$markBoardTime('json_response_encoding');
+            $markBoardTime('json_response_encoding');
 
-Log::info('PIPELINE_BOARD_PERFORMANCE', [
-    'total_time_ms' => round(
-        (microtime(true) - $boardStartTime) * 1000,
-        2
-    ),
-    'total_candidates' => $mappings->count(),
-    'total_stages' => $stages->count(),
-    'response_size_mb' => round(
-        strlen($response->getContent()) / 1048576,
-        2
-    ),
-    'timings_ms' => $boardTimings,
-]);
+            Log::info('PIPELINE_BOARD_PERFORMANCE', [
+                'total_time_ms' => round(
+                    (microtime(true) - $boardStartTime) * 1000,
+                    2
+                ),
+                'total_candidates' => $boardSummary['total_candidates'],
+                'loaded_candidates' => $mappings->count(),
+                'total_stages' => $stages->count(),
+                'response_size_mb' => round(
+                    strlen($response->getContent()) / 1048576,
+                    2
+                ),
+                'timings_ms' => $boardTimings,
+            ]);
 
-return $response;
+            return $response;
 
-} catch (Exception $e) {
+        } catch (Exception $e) {
             Log::error('Pipeline board error: '.$e->getMessage(), [
                 'line' => $e->getLine(),
                 'file' => $e->getFile(),

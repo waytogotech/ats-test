@@ -3741,7 +3741,65 @@ private function formatAtsCandidateListItem($candidate, $user, Request $request,
             }
         }
     }
+private function saveAdditionalProfessionalDetails(
+    Request $request,
+    Candidate $candidate
+): void {
+    $additional = $request->only([
+        'variable_pay',
+        'compensation_benefits',
+        'other_benefits',
+        'performance_ratings',
+        'reason_for_job_change',
+    ]);
 
+    if ($additional !== []) {
+        CandidateProfessionalDetail::updateOrCreate(
+            [
+                'candidate_id' => $candidate->id,
+            ],
+            $additional
+        );
+    }
+
+    if ($request->has('previous_experiences')) {
+        $candidate->previousExperiences()->delete();
+
+        foreach (
+            $request->input('previous_experiences', [])
+            as $item
+        ) {
+            $experience = $item['experience'] ?? null;
+
+            if (isset($item['experience_year'])) {
+                $experience = round(
+                    (int) $item['experience_year']
+                    + (int) ($item['experience_month'] ?? 0) / 12,
+                    2
+                );
+            } elseif (
+                isset($item['experience_month'])
+                && (
+                    $experience === null
+                    || floor((float) $experience)
+                        === (float) $experience
+                )
+            ) {
+                $experience = round(
+                    (float) $experience
+                    + (int) $item['experience_month'] / 12,
+                    2
+                );
+            }
+
+            $candidate->previousExperiences()->create([
+                'company_name' => $item['company_name'],
+                'job_title' => $item['job_title'],
+                'experience' => $experience,
+            ]);
+        }
+    }
+}
 private function validationRules(Request $request): array
 {
     return [
@@ -3762,7 +3820,7 @@ private function validationRules(Request $request): array
         'current_ctc_unit' => 'nullable|string|max:20',
 
         'gender' => 'required|string|max:50',
-        'date_of_birth' => 'nullable|date|before:today',
+        'date_of_birth' => 'required|date|before:today',
 
         'linkedin_profile' => 'nullable|string|max:500',
 
@@ -3785,6 +3843,89 @@ private function validationRules(Request $request): array
         'expected_ctc_unit' => 'nullable|string|max:20',
 
         'preferred_location' => 'nullable|string|max:255',
+        'variable_pay' => 'nullable|numeric|min:0',
+
+'compensation_benefits' => 'nullable|array',
+
+'compensation_benefits.*' => [
+    'required',
+    'integer',
+    'distinct',
+    \Illuminate\Validation\Rule::exists(
+        'ats_master_entities',
+        'id'
+    )->where('type', 'compensation_benefits'),
+],
+
+'other_benefits' => 'nullable|string',
+
+'performance_ratings' => 'nullable|array',
+
+'performance_ratings.*' => 'required|array:year,rating',
+
+'performance_ratings.*.year' =>
+    'required|integer|min:1900|max:' . now()->year . '|distinct',
+
+'performance_ratings.*.rating' =>
+    'required|string|max:100',
+
+'reason_for_job_change' => 'nullable|string',
+
+'previous_experiences' => 'sometimes|array',
+
+'previous_experiences.*' =>
+    'required|array:id,company_name,job_title,experience,experience_year,experience_month',
+
+'previous_experiences.*.id' =>
+    'nullable|integer|min:1',
+
+'previous_experiences.*.company_name' =>
+    'required|string|max:255',
+
+'previous_experiences.*.job_title' =>
+    'required|string|max:255',
+
+'previous_experiences.*.experience' =>
+    'nullable|numeric|min:0|max:999.99',
+
+'previous_experiences.*.experience_year' =>
+    'nullable|integer|min:0|max:998',
+
+'previous_experiences.*.experience_month' => [
+    'nullable',
+    'integer',
+    'min:0',
+    'max:12',
+    function ($attribute, $value, $fail) use ($request) {
+        $path = substr(
+            $attribute,
+            0,
+            strrpos($attribute, '.')
+        );
+
+        $year = $request->input(
+            $path . '.experience_year'
+        );
+
+        $decimal = $request->input(
+            $path . '.experience'
+        );
+
+        if (
+            $year === null
+            && is_numeric($decimal)
+            && floor((float) $decimal) === (float) $decimal
+            && round(
+                (float) $decimal + (int) $value / 12,
+                2
+            ) > 999.99
+        ) {
+            $fail(
+                'The previous experience exceeds the supported maximum.'
+            );
+        }
+    },
+],
 
         'skills' => 'required|array|min:5',
         'skills.*' => 'required|string|max:100|distinct:ignore_case',
@@ -4136,12 +4277,13 @@ private function syncCandidateApplication(
         $isSuperAdmin = (int) $user->id === 1
             || $user->hasRole('super-admin');
 
-        $candidate = Candidate::with([
-            'professionalDetail',
-            'skills',
-            'tags',
-            'resumes',
-        ])
+       $candidate = Candidate::with([
+    'professionalDetail',
+    'previousExperiences',
+    'skills',
+    'tags',
+    'resumes',
+])
             ->where('organization_id', $organizationId)
             ->where('id', $id)
             ->first();
@@ -4200,6 +4342,36 @@ private function syncCandidateApplication(
                 $professional?->expected_ctc_unit ?? 'LPA',
             'preferred_location' =>
                 $professional?->preferred_location,
+                'variable_pay' =>
+    $professional?->variable_pay,
+
+'compensation_benefits' =>
+    $professional?->compensation_benefits ?? [],
+
+'compensation_benefit_details' =>
+    $professional?->compensation_benefit_details ?? [],
+
+'other_benefits' =>
+    $professional?->other_benefits,
+
+'performance_ratings' =>
+    $professional?->performance_ratings ?? [],
+
+'reason_for_job_change' =>
+    $professional?->reason_for_job_change,
+
+'previous_experiences' =>
+    $candidate->previousExperiences
+        ->map(function ($item) {
+            return [
+                'id' => $item->id,
+                'company_name' => $item->company_name,
+                'job_title' => $item->job_title,
+                'experience' => $item->experience,
+            ];
+        })
+        ->values()
+        ->all(),
 
             'source' => $candidate->source,
             'current_job_status' => $candidate->current_job_status,
@@ -4554,6 +4726,7 @@ public function store(Request $request)
                     'preferred_location' => $request->preferred_location,
                 ]
             );
+            $this->saveAdditionalProfessionalDetails($request, $candidate);
             CandidateSkill::where('candidate_id', $candidate->id)->delete();
             foreach ($request->skills ?? [] as $skill) {
                 CandidateSkill::create(['candidate_id' => $candidate->id, 'skill_name' => $skill]);
@@ -4595,6 +4768,7 @@ public function store(Request $request)
                 [
                     'candidate' => $candidate->fresh()->load([
                     'professionalDetail',
+                    'previousExperiences',
                     'skills',
                     'tags',
                     'resumes',
@@ -4647,17 +4821,19 @@ if (! $request->hasFile('resume')) {
         ]);
 
         CandidateProfessionalDetail::create([
-            'candidate_id' => $candidate->id,
-            'current_job_title' => $request->current_job_title,
-            'current_company' => $request->current_company,
-            'total_experience' => $request->total_experience,
-            'relevant_experience' => $request->relevant_experience,
-            'highest_education' => $request->highest_education,
-            'expected_ctc' => $request->expected_ctc,
-            'expected_ctc_currency' => $request->expected_ctc_currency ?? 'INR',
-            'expected_ctc_unit' => $request->expected_ctc_unit ?? 'LPA',
-            'preferred_location' => $request->preferred_location,
-        ]);
+    'candidate_id' => $candidate->id,
+    'current_job_title' => $request->current_job_title,
+    'current_company' => $request->current_company,
+    'total_experience' => $request->total_experience,
+    'relevant_experience' => $request->relevant_experience,
+    'highest_education' => $request->highest_education,
+    'expected_ctc' => $request->expected_ctc,
+    'expected_ctc_currency' => $request->expected_ctc_currency ?? 'INR',
+    'expected_ctc_unit' => $request->expected_ctc_unit ?? 'LPA',
+    'preferred_location' => $request->preferred_location,
+]);
+
+$this->saveAdditionalProfessionalDetails($request, $candidate);
 
         foreach ($request->skills ?? [] as $skill) {
             CandidateSkill::create([
@@ -4705,6 +4881,7 @@ if (! $request->hasFile('resume')) {
                 [
                     'candidate' => $candidate->fresh()->load([
                 'professionalDetail',
+                'previousExperiences',
                 'skills',
                 'tags',
                 'resumes',
@@ -4842,6 +5019,8 @@ public function update(Request $request, $id)
                 'preferred_location' => $request->preferred_location,
             ]
         );
+        $this->saveAdditionalProfessionalDetails($request, $candidate);
+
 
         CandidateSkill::where('candidate_id', $candidate->id)->delete();
 
@@ -4898,6 +5077,7 @@ public function update(Request $request, $id)
                 [
                     'candidate' => $candidate->fresh()->load([
                 'professionalDetail',
+                'previousExperiences',
                 'skills',
                 'tags',
                 'resumes',

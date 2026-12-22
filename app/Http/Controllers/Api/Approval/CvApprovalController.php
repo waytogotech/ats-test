@@ -5191,6 +5191,26 @@ public function destroy(
     Request $request,
     $approvalId
 ) {
+    // Public CV approval DELETE API keeps its existing job creator / Super Admin rules.
+    return $this->destroyPendingCvApproval($request, $approvalId);
+}
+
+/**
+ * Internal Work Manage cancellation only. Do not register a route for this method.
+ */
+public function destroyFromWorkManage(
+    Request $request,
+    $approvalId,
+    int $workManageEntryId
+) {
+    return $this->destroyPendingCvApproval($request, $approvalId, $workManageEntryId);
+}
+
+private function destroyPendingCvApproval(
+    Request $request,
+    $approvalId,
+    ?int $workManageEntryId = null
+) {
     DB::beginTransaction();
 
     try {
@@ -5298,10 +5318,85 @@ public function destroy(
             (int) $job->recruiter_id ===
             (int) $user->id;
 
+        // Work Manage can cancel only the exact Pending approval created
+        // by its own task candidate. This internal context is never read from request input.
+        $workManageEntry = null;
+        $isWorkManageRequester = false;
+
+        if ($workManageEntryId !== null) {
+            $workManageEntry = \App\Models\WorkManage\WorkManageTaskCandidate::query()
+                ->whereKey($workManageEntryId)
+                ->where('organization_id', $organizationId)
+                ->where('cv_approval_id', $cvApproval->id)
+                ->lockForUpdate()
+                ->first();
+
+            $workManageTask = $workManageEntry
+                ? \App\Models\WorkManage\WorkManageTask::query()
+                    ->whereKey($workManageEntry->work_manage_task_id)
+                    ->where('organization_id', $organizationId)
+                    ->lockForUpdate()
+                    ->first()
+                : null;
+
+            $sameCandidate = $workManageEntry
+                && in_array($workManageEntry->candidate_source, ['ats_candidate', 'workassist_candidate'], true)
+                && $workManageEntry->candidate_source === $cvApproval->candidate_source
+                && (
+                    $workManageEntry->candidate_source === 'workassist_candidate'
+                        ? (int) $workManageEntry->external_candidate_id > 0
+                            && (int) $workManageEntry->external_candidate_id === (int) $cvApproval->external_candidate_id
+                        : (int) $workManageEntry->candidate_id > 0
+                            && (int) $workManageEntry->candidate_id === (int) $cvApproval->candidate_id
+                );
+
+            $sameTask = $workManageTask
+                && (int) $workManageTask->job_id === (int) $cvApproval->job_id
+                && $workManageTask->job_source === $cvApproval->job_source
+                && $sameCandidate;
+
+            $isWorkManageRequester = $sameTask
+                && (int) $workManageTask->user_id === (int) $user->id
+                && (int) $workManageEntry->created_by === (int) $user->id
+                && (int) $cvApproval->requested_by === (int) $user->id;
+
+            if (
+                ! $sameTask
+                || (! $isSuperAdmin && ! $isWorkManageRequester)
+            ) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(403, 'You cannot remove this task candidate CV approval.', [
+                        'cv_approval_id' => $cvApproval->id,
+                    ]),
+                    403
+                );
+            }
+
+            if (\App\Models\WorkManage\WorkManageTaskCandidate::query()
+                ->where('cv_approval_id', $cvApproval->id)
+                ->where('id', '!=', $workManageEntry->id)
+                ->lockForUpdate()
+                ->first()
+            ) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(403, 'CV approval is linked to another task candidate.', [
+                        'cv_approval_id' => $cvApproval->id,
+                    ]),
+                    403
+                );
+            }
+        }
+
         if (
             ! $isSuperAdmin
             &&
             ! $isJobCreator
+            &&
+            ! $isWorkManageRequester
         ) {
             DB::rollBack();
 
@@ -5439,10 +5534,63 @@ public function destroy(
         |--------------------------------------------------------------------------
         */
 
-      app(CandidateApplicationService::class)
-    ->removePendingCv($cvApproval);
+        if ($workManageEntry) {
+            // Check that any linked application belongs to this exact request
+            // and has not entered a pipeline. Never remove a progressed application.
+            $applications = \App\Models\Job\AtsJobApplication::query()
+                ->where('cv_approval_id', $cvApproval->id)
+                ->lockForUpdate()
+                ->get();
 
-$cvApproval->delete();
+            $referenceId = $cvApproval->candidate_source === 'workassist_candidate'
+                ? (int) $cvApproval->external_candidate_id
+                : (int) $cvApproval->candidate_id;
+
+            if ($applications->count() > 1) {
+                throw new \RuntimeException('Multiple applications are linked to this CV approval.');
+            }
+
+            foreach ($applications as $application) {
+                if (
+                    (int) $application->organization_id !== (int) $cvApproval->organization_id
+                    || (int) $application->job_id !== (int) $cvApproval->job_id
+                    || $application->job_source !== $cvApproval->job_source
+                    || $application->candidate_source !== $cvApproval->candidate_source
+                    || (int) $application->candidate_reference_id !== $referenceId
+                    || (int) $application->application_status_id !== CandidateApplicationService::UNDER_REVIEW
+                    || $application->candidate_pipeline_mapping_id !== null
+                ) {
+                    throw new \RuntimeException('Linked application is not eligible for pending CV removal.');
+                }
+            }
+
+            // Detach only after ownership, approval and application checks.
+            $workManageEntry->cv_approval_id = null;
+
+            if (! $workManageEntry->save()) {
+                throw new \RuntimeException('Unable to detach pending CV approval.');
+            }
+        }
+
+        // Existing application sync: delete the first pending application, or
+        // restore the previous Rejected application on cancellation of a resend.
+        app(CandidateApplicationService::class)->removePendingCv($cvApproval);
+
+        if ($workManageEntry && \App\Models\Job\AtsJobApplication::query()
+            ->where('cv_approval_id', $cvApproval->id)
+            ->exists()
+        ) {
+            throw new \RuntimeException('Pending CV application was not removed or restored.');
+        }
+
+        if ($workManageEntry) {
+            if (! $cvApproval->delete()) {
+                throw new \RuntimeException('Unable to remove pending CV approval.');
+            }
+        } else {
+            // Preserve existing direct CV approval deletion.
+            $cvApproval->delete();
+        }
 
         AuditLogService::log(
             module: 'cv_approvals',
