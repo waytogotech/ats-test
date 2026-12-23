@@ -29,6 +29,8 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
@@ -622,10 +624,24 @@ class BulkEmailApprovalController extends Controller
             ->forPage($page, $perPage)
             ->values();
 
-        $lastPage = max(
-            1,
-            (int) ceil($total / $perPage)
+        $pagination = new LengthAwarePaginator(
+            $pageRecords,
+            $total,
+            $perPage,
+            $page,
+            [
+                'path' => $request->url(),
+                'query' => Arr::except(
+                    $validator->validated(),
+                    ['page']
+                ),
+            ]
         );
+
+        $paginationData = $pagination->toArray();
+
+        // Keep the existing records key rather than duplicating the candidates.
+        unset($paginationData['data']);
 
         /*
         |--------------------------------------------------------------------------
@@ -636,20 +652,18 @@ class BulkEmailApprovalController extends Controller
         return $this->responseData(
             200,
             'Eligible candidates fetched successfully.',
-            [
-                'job_details' => $jobDetails,
+            array_merge(
+                [
+                    'job_details' => $jobDetails,
 
-                'summary' => $summary,
+                    'summary' => $summary,
 
-                'master_data' => $masterData,
+                    'master_data' => $masterData,
 
-                'records' => $pageRecords,
-
-                'total' => $total,
-                'current_page' => $page,
-                'per_page' => $perPage,
-                'last_page' => $lastPage,
-            ]
+                    'records' => $pageRecords,
+                ],
+                $paginationData
+            )
         );
     }
 

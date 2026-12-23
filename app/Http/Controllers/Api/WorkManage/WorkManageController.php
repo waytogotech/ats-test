@@ -1979,6 +1979,14 @@ class WorkManageController extends Controller
                         && $approval->status === 'Rejected'
                     )
                 ) {
+                    // Revalidate active job and sourcing permission
+                    // before creating a new CV approval request.
+                    $this->jobForOwner(
+                        User::query()->findOrFail($lockedTask->user_id),
+                        $lockedTask->job_source,
+                        (int) $lockedTask->job_id
+                    );
+
                     $approvalId =
                         $entry->candidate_source === 'workassist_candidate'
 

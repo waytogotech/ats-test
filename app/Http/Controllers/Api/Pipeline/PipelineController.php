@@ -6188,28 +6188,26 @@ class PipelineController extends Controller
             }
 
             // All active tagged mappings for super-admin; own mappings for other users.
-            $mappingQuery = JobPipelineMapping::with([
-                'pipeline:id,name,status,created_by,created_at',
-            ])->where('status', 'active');
+            $mappingQuery = JobPipelineMapping::query()
+                ->where('status', 'active');
             // Only active ATS jobs are eligible for the pipeline job list.
-$mappingQuery->where(function ($query) {
+            $mappingQuery->where(function ($query) {
 
-    $query->where('job_source', 'workassist_job')
+                $query->where('job_source', 'workassist_job')
+                    ->orWhere(function ($atsQuery) {
 
-        ->orWhere(function ($atsQuery) {
-
-            $atsQuery->whereIn('job_source', [
-                'ats_jobs_only',
-                'ats_posted_workassist_job',
-            ])
-            ->whereIn(
-                'job_id',
-                JobBasicDetail::query()
-                    ->select('id')
-                    ->where('status_id', 26)
-            );
-        });
-});
+                        $atsQuery->whereIn('job_source', [
+                            'ats_jobs_only',
+                            'ats_posted_workassist_job',
+                        ])
+                            ->whereIn(
+                                'job_id',
+                                JobBasicDetail::query()
+                                    ->select('id')
+                                    ->where('status_id', 26)
+                            );
+                    });
+            });
 
             if (! $isSuperAdmin) {
                 $accessibleAtsJobIds = JobBasicDetail::query()
@@ -6257,7 +6255,60 @@ $mappingQuery->where(function ($query) {
                 $mappingQuery->where('job_source', $request->job_source);
             }
 
-            $mappings = $mappingQuery->orderByDesc('id')->get();
+            $perPage = (int) ($request->input('per_page') ?? 5);
+            $currentPage = (int) ($request->input('page') ?? 1);
+
+            // Text/company/location filters use resolved local and external job data.
+            // Keep them before pagination so the filtered totals remain accurate.
+            $requiresLocationForFilters = $request->filled('search')
+                || $request->filled('location');
+
+            $canPaginateInDatabase = ! $requiresLocationForFilters
+                && ! $request->filled('company_search')
+                && ! $request->filled('company_id');
+
+            $mappingQuery->orderByDesc('id');
+
+            $mappingColumns = [
+                'id', 'pipeline_id', 'job_source', 'job_id',
+                'external_job_id', 'created_at',
+            ];
+
+            $mappingPage = null;
+
+            if ($canPaginateInDatabase) {
+                // Keep the dropdowns complete, independent of the current page.
+                $masterMappings = (clone $mappingQuery)->get([
+                    'pipeline_id', 'job_source', 'job_id', 'external_job_id',
+                ]);
+
+                $pageQuery = clone $mappingQuery;
+
+                if ($request->filled('job_id')) {
+                    $jobId = (int) $request->job_id;
+
+                    $pageQuery->where(function ($query) use ($jobId) {
+                        $query->where(function ($atsQuery) use ($jobId) {
+                            $atsQuery->whereIn('job_source', [
+                                'ats_jobs_only',
+                                'ats_posted_workassist_job',
+                            ])->where('job_id', $jobId);
+                        })->orWhere(function ($workassistQuery) use ($jobId) {
+                            $workassistQuery->where('job_source', 'workassist_job')
+                                ->where('external_job_id', $jobId);
+                        });
+                    });
+                }
+
+                $mappingPage = $pageQuery->paginate(
+                    $perPage, $mappingColumns, 'page', $currentPage
+                );
+
+                $mappings = $mappingPage->getCollection();
+            } else {
+                $mappings = $mappingQuery->get($mappingColumns);
+                $masterMappings = $mappings;
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -6265,7 +6316,7 @@ $mappingQuery->where(function ($query) {
             |--------------------------------------------------------------------------
             */
 
-            $pipelineIds = $mappings
+            $pipelineIds = $masterMappings
                 ->pluck('pipeline_id')
                 ->filter()
                 ->unique()
@@ -6310,7 +6361,7 @@ $mappingQuery->where(function ($query) {
             |--------------------------------------------------------------------------
             */
 
-            $atsJobIds = $mappings
+            $atsJobIds = $masterMappings
                 ->whereIn('job_source', [
                     'ats_jobs_only',
                     'ats_posted_workassist_job',
@@ -6327,7 +6378,7 @@ $mappingQuery->where(function ($query) {
             |--------------------------------------------------------------------------
             */
 
-            $workassistJobIds = $mappings
+            $workassistJobIds = $masterMappings
                 ->where('job_source', 'workassist_job')
                 ->pluck('external_job_id')
                 ->filter()
@@ -6337,8 +6388,13 @@ $mappingQuery->where(function ($query) {
 
             // Select optional columns only when present in the ATS job table.
             $atsJobColumns = ['id', 'job_title', 'slug'];
+            $availableJobColumns = array_map(
+                'strtolower',
+                Schema::getColumnListing((new JobBasicDetail)->getTable())
+            );
+
             foreach (['company_id', 'company_name', 'location', 'job_location'] as $column) {
-                if (Schema::hasColumn((new JobBasicDetail)->getTable(), $column)) {
+                if (in_array($column, $availableJobColumns, true)) {
                     $atsJobColumns[] = $column;
                 }
             }
@@ -6347,12 +6403,16 @@ $mappingQuery->where(function ($query) {
                 ->with([
                     'companyDetail:id,job_basic_detail_id,company_id',
                     'companyDetail.company:id,company_name',
-                    'jobLocation',
                 ])
                 ->whereIn(
                     'id',
                     $atsJobIds
                 );
+
+            // Load all locations only when a filter actually searches them.
+            if ($requiresLocationForFilters) {
+                $atsJobsQuery->with('jobLocation');
+            }
 
             $atsJobsById = $atsJobsQuery
                 ->get()
@@ -6414,11 +6474,34 @@ $mappingQuery->where(function ($query) {
             |--------------------------------------------------------------------------
             */
 
+            $resolveCompanyName = function ($mapping) use (
+                $atsJobsById,
+                $workassistJobsById,
+                $atsCompanyNames
+            ) {
+                if (in_array($mapping->job_source, [
+                    'ats_jobs_only',
+                    'ats_posted_workassist_job',
+                ], true)) {
+                    $job = $atsJobsById->get($mapping->job_id);
+
+                    return data_get($job, 'companyDetail.company.company_name')
+                        ?? $atsCompanyNames->get($job->company_id ?? null)
+                        ?? $job?->company_name ?? null;
+                }
+
+                $job = $workassistJobsById->get($mapping->external_job_id);
+
+                return $job['company_name'] ?? data_get($job, 'company.name')
+                    ?? data_get($job, 'company_details.company_name') ?? null;
+            };
+
             $jobs = $mappings->map(
                 function ($mapping) use (
                     $atsJobsById,
                     $workassistJobsById,
-                    $atsCompanyNames
+                    $resolveCompanyName,
+                    $requiresLocationForFilters
                 ) {
                     if (
                         in_array(
@@ -6441,14 +6524,14 @@ $mappingQuery->where(function ($query) {
                             'job_title' => $job?->job_title ?? ('ATS Job #'.$mapping->job_id),
                             'slug' => $job?->slug,
                             'job_source' => $mapping->job_source,
-                            'job_location' => ($job?->jobLocation ?? collect())
+                            'job_location' => ($requiresLocationForFilters
+                                ? ($job?->jobLocation ?? collect())
+                                : collect())
                                 ->pluck('city_name')
                                 ->filter()
                                 ->unique()
                                 ->implode(', ') ?: ($job?->job_location ?? $job?->location ?? null),
-                            'company_name' => data_get($job, 'companyDetail.company.company_name')
-                                ?? $atsCompanyNames->get($job->company_id ?? null)
-                                ?? $job?->company_name ?? null,
+                            'company_name' => $resolveCompanyName($mapping),
                             'pipeline_tagged_at' => $mapping->created_at
                                 ? $mapping->created_at->format('Y-m-d H:i:s') : null,
                         ];
@@ -6472,8 +6555,7 @@ $mappingQuery->where(function ($query) {
                             ?? null,
                         'job_source' => 'workassist_job',
                         'job_location' => $job['job_location'] ?? $job['location'] ?? null,
-                        'company_name' => $job['company_name'] ?? data_get($job, 'company.name')
-                            ?? data_get($job, 'company_details.company_name') ?? null,
+                        'company_name' => $resolveCompanyName($mapping),
                         'pipeline_tagged_at' => $mapping->created_at
                             ? $mapping->created_at->format('Y-m-d H:i:s') : null,
                     ];
@@ -6538,7 +6620,11 @@ str_contains(
             }
 
             // Unique company dropdown from all accessible mapped jobs, before pagination.
-            $masterCompanies = $jobs->pluck('company_name')
+            $masterCompanyNames = $mappingPage !== null
+                ? $masterMappings->toBase()->map($resolveCompanyName)
+                : $jobs->pluck('company_name');
+
+            $masterCompanies = $masterCompanyNames
                 ->filter(fn ($name) => is_string($name) && trim($name) !== '')
                 ->map(fn ($name) => trim($name))
                 ->unique(fn ($name) => mb_strtolower($name))
@@ -6626,35 +6712,53 @@ str_contains(
             |--------------------------------------------------------------------------
             */
 
-            $perPage = (int)
-                $request->get(
-                    'per_page',
-                    10
-                );
-
-            $currentPage = (int)
-                $request->get(
-                    'page',
-                    1
-                );
-
             $paginatedJobs = new LengthAwarePaginator(
-                $jobs
-                    ->slice(
-                        ($currentPage - 1)
-                        * $perPage,
-                        $perPage
-                    )
-                    ->values(),
-                $jobs->count(),
+                $mappingPage !== null
+                    ? $jobs->values()
+                    : $jobs->forPage($currentPage, $perPage)->values(),
+                $mappingPage !== null ? $mappingPage->total() : $jobs->count(),
                 $perPage,
                 $currentPage,
                 [
                     'path' => $request->url(),
-
                     'query' => $request->query(),
                 ]
             );
+
+            if (! $requiresLocationForFilters) {
+                // Hydrate ATS locations only for records returned on this page.
+                $pageAtsIds = $paginatedJobs->getCollection()
+                    ->whereIn('job_source', [
+                        'ats_jobs_only',
+                        'ats_posted_workassist_job',
+                    ])
+                    ->pluck('job_id')
+                    ->filter()
+                    ->unique()
+                    ->all();
+
+                $pageAtsJobs = $atsJobsById->only($pageAtsIds)->keyBy('id');
+                $pageAtsJobs->loadMissing('jobLocation');
+
+                $paginatedJobs->setCollection(
+                    $paginatedJobs->getCollection()->map(function ($job) use ($pageAtsJobs) {
+                        if (in_array($job['job_source'], [
+                            'ats_jobs_only',
+                            'ats_posted_workassist_job',
+                        ], true)) {
+                            $localJob = $pageAtsJobs->get($job['job_id']);
+
+                            $job['job_location'] = ($localJob?->jobLocation ?? collect())
+                                ->pluck('city_name')
+                                ->filter()
+                                ->unique()
+                                ->implode(', ') ?: ($localJob?->job_location ?? $localJob?->location ?? null);
+                        }
+
+                        return $job;
+                    })
+                );
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -6664,24 +6768,15 @@ str_contains(
 
             $masterUsers = User::whereIn(
                 'id',
-                JobPipelineMapping::where(
-                    'status',
-                    'active'
-                )
-                    ->whereHas(
-                        'pipeline'
+                Pipeline::query()
+                    ->select('created_by')
+                    ->whereNotNull('created_by')
+                    ->whereIn(
+                        'id',
+                        JobPipelineMapping::query()
+                            ->where('status', 'active')
+                            ->select('pipeline_id')
                     )
-                    ->with(
-                        'pipeline:id,created_by'
-                    )
-                    ->get()
-                    ->pluck(
-                        'pipeline.created_by'
-                    )
-                    ->filter()
-                    ->unique()
-                    ->values()
-                    ->toArray()
             )
                 ->select(
                     'id',
