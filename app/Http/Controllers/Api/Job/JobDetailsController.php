@@ -8342,6 +8342,27 @@ public function job_detail(Request $request, $id)
 
         $job->setAttribute('industry_name', $job->industry?->name ?? null);
         $job->setAttribute('functional_area_name', $job->functionalArea?->name ?? null);
+        /*
+|--------------------------------------------------------------------------
+| Saved Job Pipeline ID
+|--------------------------------------------------------------------------
+*/
+
+$pipelineId = JobPipelineMapping::query()
+    ->where('job_id', $job->id)
+    ->where('organization_id', $request->user()->organization_id ?? 1)
+    ->whereIn('job_source', [
+        'ats_jobs_only',
+        'ats_posted_workassist_job',
+    ])
+    ->where('status', 'active')
+    ->orderByDesc('id')
+    ->value('pipeline_id');
+
+$job->setAttribute(
+    'pipeline_id',
+    $pipelineId !== null ? (int) $pipelineId : null
+);
 
         // Format only existing city_name values; preserve the jobLocation response structure.
         $job->jobLocation->each(function ($location) {
