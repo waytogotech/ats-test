@@ -6191,6 +6191,25 @@ class PipelineController extends Controller
             $mappingQuery = JobPipelineMapping::with([
                 'pipeline:id,name,status,created_by,created_at',
             ])->where('status', 'active');
+            // Only active ATS jobs are eligible for the pipeline job list.
+$mappingQuery->where(function ($query) {
+
+    $query->where('job_source', 'workassist_job')
+
+        ->orWhere(function ($atsQuery) {
+
+            $atsQuery->whereIn('job_source', [
+                'ats_jobs_only',
+                'ats_posted_workassist_job',
+            ])
+            ->whereIn(
+                'job_id',
+                JobBasicDetail::query()
+                    ->select('id')
+                    ->where('status_id', 26)
+            );
+        });
+});
 
             if (! $isSuperAdmin) {
                 $accessibleAtsJobIds = JobBasicDetail::query()

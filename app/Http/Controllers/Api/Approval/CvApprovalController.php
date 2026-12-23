@@ -4113,6 +4113,24 @@ public function requestApproval(Request $request)
                 403
             );
         }
+        // CV approval requests are allowed only for active jobs.
+if ((int) $job->status_id !== 26) {
+
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            'CV approval can only be requested for an active job.',
+            [
+                'job_id' => $job->id,
+                'job_title' => $job->job_title,
+                'status_id' => $job->status_id,
+            ]
+        ),
+        422
+    );
+}
 
         /*
         |--------------------------------------------------------------------------
