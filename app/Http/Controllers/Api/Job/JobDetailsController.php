@@ -1406,17 +1406,35 @@ $mappedJobs = collect($mappedJobs)
                         $statusUpdateGroups[$groupKey]['values'] = $values;
                         $statusUpdateGroups[$groupKey]['ids'][] = $mapping->ats_job_id;
                     }
-                    foreach ($statusUpdateGroups as $group) {
-                        foreach (array_chunk(array_unique($group['ids']), 500) as $ids) {
-                            JobBasicDetail::whereIn('id', $ids)
-                                ->where(function ($query) use ($group) {
-                                    foreach ($group['values'] as $column => $value) {
-                                        $query->orWhereRaw("NOT (`{$column}` <=> ?)", [$value]);
-                                    }
-                                })
-                                ->update($group['values']);
-                        }
-                    }
+                   $mappingsByAtsId = $mappedJobsForSync->keyBy('ats_job_id');
+
+foreach ($statusUpdateGroups as $group) {
+
+    foreach (
+        array_chunk(array_unique($group['ids']), 500) as $ids
+    ) {
+
+        $statusQuery = JobBasicDetail::whereIn('id', $ids)
+            ->where(function ($query) use ($group) {
+
+                foreach ($group['values'] as $column => $value) {
+
+                    $query->orWhereRaw(
+                        "NOT (`{$column}` <=> ?)",
+                        [$value]
+                    );
+                }
+            });
+
+        $this->updateSyncedJobStatusesWithAudit(
+            $statusQuery,
+            $group['values'],
+            $user,
+            $mappingsByAtsId,
+            'job_list'
+        );
+    }
+}
                 }
             } catch (Exception $e) {
                 Log::error('ATS job list status sync error: ' . $e->getMessage());
@@ -8007,7 +8025,117 @@ if (!empty($permissionErrors)) {
         );
     }
 }
+private function updateSyncedJobStatusesWithAudit(
+    \Illuminate\Database\Eloquent\Builder $query,
+    array $values,
+    User $actor,
+    \Illuminate\Support\Collection $mappingsByAtsId,
+    string $trigger
+): void {
 
+    DB::transaction(function () use (
+        $query,
+        $values,
+        $actor,
+        $mappingsByAtsId,
+        $trigger
+    ) {
+
+        $jobs = (clone $query)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get([
+                'id',
+                'job_title',
+                'recruiter_id',
+                'status_id',
+                'admin_status_id',
+                'is_published',
+            ]);
+
+        if ($jobs->isEmpty()) {
+            return;
+        }
+
+        // Preserve existing bulk status update.
+        $query->whereIn('id', $jobs->modelKeys())
+            ->update($values);
+
+        foreach ($jobs as $job) {
+
+            $changedFields = [];
+
+            foreach ([
+                'status_id',
+                'admin_status_id',
+                'is_published',
+            ] as $field) {
+
+                if (! array_key_exists($field, $values)) {
+                    continue;
+                }
+
+                $oldValue = $job->getAttribute($field);
+                $newValue = $values[$field];
+
+                $oldValue = $oldValue === null
+                    ? null
+                    : (int) $oldValue;
+
+                $newValue = $newValue === null
+                    ? null
+                    : (int) $newValue;
+
+                if ($oldValue !== $newValue) {
+
+                    $changedFields[$field] = [
+                        'old' => $oldValue,
+                        'new' => $newValue,
+                    ];
+                }
+            }
+
+            // Do not create duplicate logs for unchanged status.
+            if (empty($changedFields)) {
+                continue;
+            }
+
+            $mapping = $mappingsByAtsId->get($job->id);
+
+            AuditLogService::log(
+                module: 'jobs',
+                entityType: 'job',
+                entityId: $job->id,
+                action: 'status_updated',
+                actor: $actor,
+                data: [
+                    'job' => [
+                        'ats_job_id' => $job->id,
+
+                        'workassist_job_id' =>
+                            $mapping?->external_job_id,
+
+                        'job_title' => $job->job_title,
+
+                        'recruiter_id' => $job->recruiter_id,
+                    ],
+
+                    'changed_fields' => $changedFields,
+
+                    'source' => 'workassist_status_sync',
+
+                    'trigger' => $trigger,
+                ],
+
+                organizationId: (int) (
+                    $mapping?->organization_id
+                    ?? $actor->organization_id
+                    ?? 1
+                )
+            );
+        }
+    });
+}
 
 public function job_status_change(Request $request)
 {
@@ -8248,13 +8376,27 @@ public function job_status_change(Request $request)
                 continue;
             }
 
-            JobBasicDetail::where('id', $mapping->ats_job_id)
-                ->whereIn('recruiter_id', $visibleUserIds)
-                ->update([
-                    'status_id' => $workassistJob['status_id'],
-                    'admin_status_id' => $workassistJob['admin_status_id'] ?? $workassistJob['status_id'],
-                    'is_published' => $workassistJob['is_published'] ?? null,
-                ]);
+           $statusQuery = JobBasicDetail::where(
+    'id',
+    $mapping->ats_job_id
+)->whereIn('recruiter_id', $visibleUserIds);
+
+$this->updateSyncedJobStatusesWithAudit(
+    $statusQuery,
+    [
+        'status_id' => $workassistJob['status_id'],
+
+        'admin_status_id' =>
+            $workassistJob['admin_status_id']
+            ?? $workassistJob['status_id'],
+
+        'is_published' =>
+            $workassistJob['is_published'] ?? null,
+    ],
+    $user,
+    collect([$mapping])->keyBy('ats_job_id'),
+    'sync_workassist_job_status'
+);
         }
 
         return response()->json(data_res(200, 'Job status synced successfully.', [
