@@ -4112,17 +4112,12 @@ private function resolveJobCompanyPipelineId(
 ): ?int {
 
     $pipelineError = null;
-
     $companyId = (int) ($companyId ?? 0);
 
     /*
     |--------------------------------------------------------------------------
-    | Priority 1: Validate Requested Pipeline With Job Company
+    | Priority 1: Requested Pipeline
     |--------------------------------------------------------------------------
-    |
-    | If the requested pipeline belongs to the same organization
-    | and company and is active, use the requested pipeline.
-    |
     */
 
     if (
@@ -4138,9 +4133,7 @@ private function resolveJobCompanyPipelineId(
             ) === false
             || is_bool($requestedPipelineId)
         ) {
-
             $pipelineError = 'Selected pipeline ID is invalid.';
-
             return null;
         }
 
@@ -4156,19 +4149,11 @@ private function resolveJobCompanyPipelineId(
         }
     }
 
+   
     /*
     |--------------------------------------------------------------------------
-    | Priority 2: Resolve Company's Default Pipeline
+    | Priority 3: Company's Default Pipeline
     |--------------------------------------------------------------------------
-    |
-    | Use the company's active default pipeline when:
-    |
-    | - Pipeline ID is not provided.
-    | - Requested pipeline does not exist.
-    | - Requested pipeline belongs to another company.
-    | - Requested pipeline belongs to another organization.
-    | - Requested pipeline is inactive.
-    |
     */
 
     $companyDefaultPipeline = Pipeline::query()
@@ -4185,12 +4170,8 @@ private function resolveJobCompanyPipelineId(
 
     /*
     |--------------------------------------------------------------------------
-    | Priority 3: Default Waytogo Pipeline
+    | Priority 4: Default Waytogo Pipeline
     |--------------------------------------------------------------------------
-    |
-    | If the company has no active default pipeline
-    | or no pipeline at all, use the default Waytogo pipeline.
-    |
     */
 
     $waytogoDefaultPipeline = Pipeline::query()
@@ -6177,12 +6158,14 @@ public function job_update(Request $request, $id)
 | Validate And Resolve Job Pipeline
 |--------------------------------------------------------------------------
 */
-
 $pipelineError = null;
 
 $resolvedPipelineId = $this->resolveJobCompanyPipelineId(
     (int) ($user->organization_id ?? 1),
-    (int) $request->input('company_id', 0),
+    (int) $request->input(
+        'company_id',
+        $jobBasicDetail->companyDetail?->company_id ?? 0
+    ),
     $request->input('pipeline_id'),
     $pipelineError
 );
