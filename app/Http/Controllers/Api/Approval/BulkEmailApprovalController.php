@@ -147,6 +147,16 @@ class BulkEmailApprovalController extends Controller
             ->exists();
     }
 
+    protected function isEmailApprovalStage(PipelineStage $stage): bool
+    {
+        return $stage->status === 'active' && (
+            (bool) $stage->is_email_approval_stage
+            || (bool) $stage->requires_email_approval
+            || (bool) $stage->requires_email_approval_completion
+            || $stage->slug === 'email_approval'
+        );
+    }
+
     protected function resolveApprovalStage(
         CandidatePipelineMapping $mapping
     ): ?PipelineStage {
@@ -169,7 +179,7 @@ class BulkEmailApprovalController extends Controller
             return null;
         }
 
-        if ($currentStage->requires_email_approval) {
+        if ($this->isEmailApprovalStage($currentStage)) {
             return $currentStage;
         }
 
@@ -191,7 +201,7 @@ class BulkEmailApprovalController extends Controller
 
         if (
             ! $nextStage
-            || ! $nextStage->requires_email_approval
+            || ! $this->isEmailApprovalStage($nextStage)
         ) {
             return null;
         }
@@ -276,6 +286,51 @@ class BulkEmailApprovalController extends Controller
             );
         }
 
+        $company->loadMissing(['internalOwners', 'hrContacts']);
+
+        $internalOwners = $company->internalOwners
+            ->filter(function ($owner) use ($user) {
+                return (int) $owner->organization_id === (int) $user->organization_id
+                    && filter_var(trim((string) $owner->email), FILTER_VALIDATE_EMAIL);
+            })
+            ->map(function ($owner) {
+                return [
+                    'id' => (int) $owner->id,
+                    'recipient_type' => 'internal_owner',
+                    'name' => $owner->full_name,
+                    'email' => trim($owner->email),
+                ];
+            })
+            ->unique('id')
+            ->sortBy('name')
+            ->values();
+
+        $externalHr = $company->hrContacts
+            ->filter(function ($hr) {
+                return $hr->status === 'active'
+                    && filter_var(trim((string) $hr->work_email), FILTER_VALIDATE_EMAIL);
+            })
+            ->map(function ($hr) {
+                return [
+                    'id' => (int) $hr->id,
+                    'recipient_type' => 'external_hr',
+                    'name' => $hr->full_name,
+                    'email' => trim($hr->work_email),
+                    'designation' => $hr->designation,
+                ];
+            })
+            ->unique('id')
+            ->sortBy('name')
+            ->values();
+
+        $masterData = [
+            'internal_owners' => $internalOwners,
+            'external_hr' => $externalHr,
+            'total_internal_owners' => $internalOwners->count(),
+            'total_external_hr' => $externalHr->count(),
+            'total_recipients' => $internalOwners->count() + $externalHr->count(),
+        ];
+
         $pipelineId = (int) $contextMapping->pipeline_id;
         $targetStageId = (int) $targetStage->id;
 
@@ -318,8 +373,7 @@ class BulkEmailApprovalController extends Controller
             'pipeline_stage_id' => $targetStageId,
             'pipeline_stage_name' => $targetStage->name,
 
-            'requires_email_approval' => (bool)
-                $targetStage->requires_email_approval,
+            'requires_email_approval' => $this->isEmailApprovalStage($targetStage),
 
             'is_required' => (bool)
                 $targetStage->is_required,
@@ -578,75 +632,6 @@ class BulkEmailApprovalController extends Controller
         | Screen 1 Response
         |--------------------------------------------------------------------------
         */
-        /*
-|--------------------------------------------------------------------------
-| Recipient Master Data
-|--------------------------------------------------------------------------
-*/
-
-        $company->loadMissing([
-            'internalOwners',
-            'hrContacts',
-        ]);
-
-        $internalOwners = $company->internalOwners
-            ->filter(function ($owner) use ($user) {
-
-                return (int) $owner->organization_id
-                    === (int) $user->organization_id
-                    && filter_var(
-                        trim((string) $owner->email),
-                        FILTER_VALIDATE_EMAIL
-                    );
-
-            })->map(function ($owner) {
-
-                return [
-                    'id' => (int) $owner->id,
-                    'recipient_type' => 'internal_owner',
-                    'name' => $owner->full_name,
-                    'email' => trim($owner->email),
-                ];
-
-            })->unique('id')
-            ->sortBy('name')
-            ->values();
-
-        $externalHr = $company->hrContacts
-            ->filter(function ($hr) {
-
-                return $hr->status === 'active'
-                    && filter_var(
-                        trim((string) $hr->work_email),
-                        FILTER_VALIDATE_EMAIL
-                    );
-
-            })->map(function ($hr) {
-
-                return [
-                    'id' => (int) $hr->id,
-                    'recipient_type' => 'external_hr',
-                    'name' => $hr->full_name,
-                    'email' => trim($hr->work_email),
-                    'designation' => $hr->designation,
-                ];
-
-            })->unique('id')
-            ->sortBy('name')
-            ->values();
-
-        $masterData = [
-            'internal_owners' => $internalOwners,
-
-            'external_hr' => $externalHr,
-
-            'total_internal_owners' => $internalOwners->count(),
-
-            'total_external_hr' => $externalHr->count(),
-
-            'total_recipients' => $internalOwners->count()
-                + $externalHr->count(),
-        ];
 
         return $this->responseData(
             200,
@@ -1778,7 +1763,12 @@ class BulkEmailApprovalController extends Controller
                 $mappings->pluck('pipeline_id')->unique()->values()
             )
             ->where('status', 'active')
-            ->where('requires_email_approval', true)
+            ->where(function ($query) {
+                $query->where('is_email_approval_stage', true)
+                    ->orWhere('requires_email_approval', true)
+                    ->orWhere('requires_email_approval_completion', true)
+                    ->orWhere('slug', 'email_approval');
+            })
             ->orderBy('sort_order')
             ->get()
             ->map(function ($stage) {
@@ -2789,10 +2779,9 @@ class BulkEmailApprovalController extends Controller
                 $stage = PipelineStage::query()
                     ->where('pipeline_id', $first->pipeline_id)
                     ->where('status', 'active')
-                    ->where('requires_email_approval', true)
                     ->find($request->pipeline_stage_id);
 
-                if (! $stage) {
+                if (! $stage || ! $this->isEmailApprovalStage($stage)) {
 
                     throw ValidationException::withMessages([
                         'pipeline_stage_id' => 'Invalid email approval stage.',
