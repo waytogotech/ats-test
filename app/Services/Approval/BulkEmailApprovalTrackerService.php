@@ -7,70 +7,100 @@ use Illuminate\Validation\ValidationException;
 
 class BulkEmailApprovalTrackerService
 {
+    // Existing default selection is unchanged.
     public const AUTO_FIELDS = [
-        'full_name' => 'Candidate Name',
+        'full_name' => 'Name of Candidate',
         'current_company' => 'Current Company',
         'current_job_title' => 'Current Designation',
         'total_experience' => 'Total Experience',
         'relevant_experience' => 'Relevant Experience',
         'current_ctc' => 'Current CTC',
-        'expected_ctc' => 'Expected CTC',
+        'expected_ctc' => 'Expectation of CTC',
         'notice_period' => 'Notice Period',
         'current_location' => 'Current Location',
         'preferred_location' => 'Preferred Location',
-        'highest_education' => 'Highest Education',
+        'highest_education' => 'Educational Details',
         'skills' => 'Skills',
     ];
 
     public const OPTIONAL_FIELDS = [
-        'email' => 'Email',
-        'mobile_number' => 'Mobile Number',
+        'email' => 'Email ID',
+        'mobile_number' => 'Contact Number',
         'gender' => 'Gender',
         'date_of_birth' => 'Date of Birth',
+        'job_title' => 'Profile applied for (Role)',
+        'variable_pay' => 'Variable Pay',
+        'reason_for_job_change' => 'Reason for Job Change',
+        'last_3_years_rating' => 'Last 3 years appraisal rating',
     ];
 
     public const MANUAL_FIELDS = [
-        'reason_for_job_change' => 'Reason for Job Change',
-        'last_3_years_rating' => 'Last 3 Years Rating',
         'interview_availability' => 'Interview Availability',
         'recruiter_remarks' => 'Recruiter Remarks',
+        'current_grade' => 'Current Grade',
+        'catchment_area' => 'Candidate Catchment area',
+        'current_branch_location' => 'Candidate Current Branch location',
+        'book_size' => 'Book Size (GL Size)',
+        'gl_size' => 'General Ledger (GL) Size',
+        'aum_size' => 'AUM Size',
+        'synopsis' => 'Synopsis (Rest candidate details)',
+        'interview_datetime' => 'Date of Interview & time',
+        'interview_mode' => 'Interview mode',
+        'agency_source' => 'Source of the agency',
+    ];
+
+    // Groups and display order for the tracker sidebar.
+    private const FIELD_GROUPS = [
+        'Candidate Identity' => [
+            'full_name', 'current_company', 'current_job_title',
+            'current_grade', 'job_title', 'gender',
+            'mobile_number', 'email', 'date_of_birth',
+        ],
+        'Compensation' => [
+            'current_ctc', 'variable_pay', 'expected_ctc',
+        ],
+        'Location' => [
+            'current_location', 'preferred_location',
+            'catchment_area', 'current_branch_location',
+        ],
+        'Experience & Eligibility' => [
+            'total_experience', 'relevant_experience',
+            'highest_education', 'notice_period', 'skills',
+            'last_3_years_rating', 'reason_for_job_change',
+        ],
+        'Business Portfolio' => [
+            'book_size', 'gl_size', 'aum_size',
+        ],
+        'Additional Details' => [
+            'synopsis', 'recruiter_remarks', 'agency_source',
+        ],
+        'Interview Details' => [
+            'interview_datetime', 'interview_mode',
+            'interview_availability',
+        ],
     ];
 
     public function fieldMaster(): array
     {
         $fields = [];
+        $labels = self::AUTO_FIELDS
+            + self::OPTIONAL_FIELDS
+            + self::MANUAL_FIELDS;
 
-        foreach (self::AUTO_FIELDS as $key => $label) {
-            $fields[] = [
-                'key' => $key,
-                'label' => $label,
-                'source' => 'database',
-                'is_checked' => true,
-                'is_required' => $key === 'full_name',
-                'is_editable' => false,
-            ];
-        }
+        foreach (self::FIELD_GROUPS as $group => $keys) {
+            foreach ($keys as $key) {
+                $isManual = array_key_exists($key, self::MANUAL_FIELDS);
 
-        foreach (self::OPTIONAL_FIELDS as $key => $label) {
-            $fields[] = [
-                'key' => $key,
-                'label' => $label,
-                'source' => 'database',
-                'is_checked' => false,
-                'is_required' => false,
-                'is_editable' => false,
-            ];
-        }
-
-        foreach (self::MANUAL_FIELDS as $key => $label) {
-            $fields[] = [
-                'key' => $key,
-                'label' => $label,
-                'source' => 'manual',
-                'is_checked' => false,
-                'is_required' => false,
-                'is_editable' => true,
-            ];
+                $fields[] = [
+                    'key' => $key,
+                    'label' => $labels[$key],
+                    'group' => $group,
+                    'source' => $isManual ? 'manual' : 'database',
+                    'is_checked' => array_key_exists($key, self::AUTO_FIELDS),
+                    'is_required' => $key === 'full_name',
+                    'is_editable' => $isManual,
+                ];
+            }
         }
 
         return $fields;
@@ -164,41 +194,42 @@ class BulkEmailApprovalTrackerService
             ),
         ];
     }
+
     protected function formatExperience($experience): ?string
-{
-    if (
-        $experience === null
-        || $experience === ''
-        || ! is_numeric($experience)
-        || (float) $experience < 0
-    ) {
-        return null;
+    {
+        if (
+            $experience === null
+            || $experience === ''
+            || ! is_numeric($experience)
+            || (float) $experience < 0
+        ) {
+            return null;
+        }
+
+        $totalMonths = (int) round(
+            (float) $experience * 12
+        );
+
+        $years = intdiv($totalMonths, 12);
+
+        $months = $totalMonths % 12;
+
+        $parts = [];
+
+        if ($years > 0) {
+            $parts[] = $years
+                .($years === 1 ? ' Year' : ' Years');
+        }
+
+        if ($months > 0) {
+            $parts[] = $months
+                .($months === 1 ? ' Month' : ' Months');
+        }
+
+        return empty($parts)
+            ? '0 Years'
+            : implode(' ', $parts);
     }
-
-    $totalMonths = (int) round(
-        (float) $experience * 12
-    );
-
-    $years = intdiv($totalMonths, 12);
-
-    $months = $totalMonths % 12;
-
-    $parts = [];
-
-    if ($years > 0) {
-        $parts[] = $years
-            . ($years === 1 ? ' Year' : ' Years');
-    }
-
-    if ($months > 0) {
-        $parts[] = $months
-            . ($months === 1 ? ' Month' : ' Months');
-    }
-
-    return empty($parts)
-        ? '0 Years'
-        : implode(' ', $parts);
-}
 
     public function buildCandidateSnapshot(
         CandidatePipelineMapping $mapping,
@@ -208,8 +239,7 @@ class BulkEmailApprovalTrackerService
 
         if ($mapping->candidate_source !== 'ats_candidate') {
             throw ValidationException::withMessages([
-                'candidate_source' =>
-                    'Tracker is not configured for this candidate source.',
+                'candidate_source' => 'Tracker is not configured for this candidate source.',
             ]);
         }
 
@@ -234,14 +264,26 @@ class BulkEmailApprovalTrackerService
 
             'current_company' => $professional?->current_company,
 
-            'current_job_title' => $professional?->current_job_title,
-'total_experience' => $this->formatExperience(
-    $professional?->total_experience
-),
+            'job_title' => $mapping->job?->job_title,
 
-'relevant_experience' => $this->formatExperience(
-    $professional?->relevant_experience
-),
+            // The professional-detail model stores variable pay as decimal:2.
+            // Do not infer an unverified currency or unit.
+            'variable_pay' => $professional?->variable_pay,
+
+            'reason_for_job_change' => $professional?->reason_for_job_change,
+
+            'last_3_years_rating' => $this->formatPerformanceRatings(
+                $professional?->performance_ratings
+            ),
+
+            'current_job_title' => $professional?->current_job_title,
+            'total_experience' => $this->formatExperience(
+                $professional?->total_experience
+            ),
+
+            'relevant_experience' => $this->formatExperience(
+                $professional?->relevant_experience
+            ),
             'current_ctc' => $this->formatCtc(
                 $candidate->current_ctc,
                 $candidate->current_ctc_currency,
@@ -270,11 +312,13 @@ class BulkEmailApprovalTrackerService
 
             'email' => $candidate->email,
 
-            'mobile_number' => trim(
-                ($candidate->mobile_country_code ?? '')
-                .' '.
-                ($candidate->mobile_number ?? '')
-            ),
+            'mobile_number' => filled($candidate->mobile_number)
+    ? trim(
+        ($candidate->mobile_country_code ?? '')
+        .' '.
+        $candidate->mobile_number
+    )
+    : null,
 
             'gender' => $candidate->gender,
 
@@ -282,6 +326,16 @@ class BulkEmailApprovalTrackerService
                 ?->format('d M Y'),
         ];
 
+        // Prevent ATS field overrides through manual values.
+        foreach ($manualValues as $key => $value) {
+
+            if (! array_key_exists($key, self::MANUAL_FIELDS)) {
+
+                throw ValidationException::withMessages([
+                    'manual_values.'.$mapping->id.'.'.$key => 'This tracker field is not editable.',
+                ]);
+            }
+        }
         foreach (self::MANUAL_FIELDS as $key => $label) {
 
             $value = $manualValues[$key] ?? null;
@@ -314,36 +368,165 @@ class BulkEmailApprovalTrackerService
         return $snapshot;
     }
 
+    public function buildCandidateReview(
+        CandidatePipelineMapping $mapping,
+        array $selectedFields,
+        array $manualValues = []
+    ): array {
+
+        $selectedFields = $this->normalizeSelectedFields(
+            $selectedFields
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Reuse Existing Candidate Snapshot
+        |--------------------------------------------------------------------------
+        */
+
+        $snapshot = $this->buildCandidateSnapshot(
+            $mapping,
+            $selectedFields,
+            $manualValues
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Return Only Selected Tracker Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $tracker = array_intersect_key(
+            $snapshot,
+            array_flip($selectedFields)
+        );
+
+        $missingFields = [];
+        $fieldErrors = [];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Validate Missing Selected Fields
+        |--------------------------------------------------------------------------
+        */
+
+        foreach ($selectedFields as $key) {
+
+            $value = $tracker[$key] ?? null;
+
+            $isMissing =
+                $value === null
+                || (
+                    is_string($value)
+                    && trim($value) === ''
+                )
+                || (
+                    is_array($value)
+                    && empty($value)
+                );
+
+            if (! $isMissing) {
+                continue;
+            }
+
+            $missingFields[] = $key;
+
+            /*
+            |--------------------------------------------------------------------------
+            | Manual Fields Are Editable
+            |--------------------------------------------------------------------------
+            */
+
+            if (array_key_exists($key, self::MANUAL_FIELDS)) {
+                $fieldErrors[$key] = self::MANUAL_FIELDS[$key]
+                    .' is required for the selected tracker field.';
+
+                continue;
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | ATS Fields Are Not Editable
+            |--------------------------------------------------------------------------
+            */
+
+            $label = self::AUTO_FIELDS[$key]
+                ?? self::OPTIONAL_FIELDS[$key]
+                ?? $key;
+
+            $fieldErrors[$key] =
+                $label.' is missing in candidate profile.';
+        }
+
+        return [
+            'tracker' => $tracker,
+
+            'missing_fields' => $missingFields,
+
+            'field_errors' => $fieldErrors,
+
+            'can_submit' => empty($fieldErrors),
+        ];
+    }
+
+    /**
+     * Convert the existing cast performance_ratings array to display text.
+     * Preserve its stored keys/values; do not invent rating years or scores.
+     */
+    protected function formatPerformanceRatings($ratings): ?string
+    {
+        if (! is_array($ratings)) {
+            return is_scalar($ratings) && trim((string) $ratings) !== ''
+                ? (string) $ratings
+                : null;
+        }
+
+        $parts = [];
+        $isList = array_is_list($ratings);
+
+        foreach ($ratings as $key => $value) {
+            $text = $this->formatPerformanceRatings($value);
+
+            if ($text === null) {
+                continue;
+            }
+
+            $parts[] = $isList ? $text : $key.': '.$text;
+        }
+
+        return $parts === [] ? null : implode('; ', $parts);
+    }
+
     protected function formatCtc(
-    $amount,
-    ?string $currency,
-    ?string $unit
-): ?string {
+        $amount,
+        ?string $currency,
+        ?string $unit
+    ): ?string {
 
-    if ($amount === null || $amount === '') {
-        return null;
+        if ($amount === null || $amount === '') {
+            return null;
+        }
+
+        $currency = strtoupper(trim($currency ?? ''));
+        $unit = strtoupper(trim($unit ?? ''));
+
+        $value = (float) $amount;
+
+        // Temporary legacy CTC display normalization.
+        if (
+            $currency === 'INR'
+            && $unit === 'LPA'
+            && $value >= 100000
+        ) {
+            $value = $value / 100000;
+        }
+
+        return trim(implode(' ', [
+            $currency,
+            number_format($value, 2, '.', ''),
+            $unit,
+        ]));
     }
-
-    $currency = strtoupper(trim($currency ?? ''));
-    $unit = strtoupper(trim($unit ?? ''));
-
-    $value = (float) $amount;
-
-    // Temporary legacy CTC display normalization.
-    if (
-        $currency === 'INR'
-        && $unit === 'LPA'
-        && $value >= 100000
-    ) {
-        $value = $value / 100000;
-    }
-
-    return trim(implode(' ', [
-        $currency,
-        number_format($value, 2, '.', ''),
-        $unit,
-    ]));
-}
 
     protected function plainText($value): ?string
     {

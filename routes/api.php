@@ -219,10 +219,10 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/eligible-candidates', [BulkEmailApprovalController::class, 'eligibleCandidates']);
 
         Route::get('/recipients', [BulkEmailApprovalController::class, 'recipients']);
-        Route::post('/tracker-preview', [
-    BulkEmailApprovalController::class,
-    'trackerPreview'
-]);
+        Route::match(['get', 'post'], '/tracker-preview', [
+            BulkEmailApprovalController::class,
+            'trackerPreview',
+        ]);
 
         Route::get('/summary', [BulkEmailApprovalController::class, 'summary']);
 
@@ -237,10 +237,10 @@ Route::middleware('auth:sanctum')->group(function () {
 
         Route::post('/{id}/resend', [BulkEmailApprovalController::class, 'resend'])
             ->whereNumber('id');
-            Route::post(
-    '{id}/manual-response',
-    [BulkEmailApprovalController::class, 'manualResponse']
-);
+        Route::post(
+            '{id}/manual-response',
+            [BulkEmailApprovalController::class, 'manualResponse']
+        );
     });
 
     Route::prefix('email-approvals')->group(function () {
@@ -742,10 +742,10 @@ Route::middleware('auth:sanctum')->group(function () {
         ->whereNumber('id');
     Route::post('/interview-feedback/{id}', [InterviewController::class, 'feedback'])
         ->whereNumber('id');
-        Route::get(
-    '{id}/preparation-attachment',
-    [InterviewController::class, 'downloadPreparationAttachment']
-)->name('ats.interviews.preparation-attachment');
+    Route::get(
+        '{id}/preparation-attachment',
+        [InterviewController::class, 'downloadPreparationAttachment']
+    )->name('ats.interviews.preparation-attachment');
 
     /*
     |--------------------------------------------------------------------------

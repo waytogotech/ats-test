@@ -204,9 +204,9 @@ class BulkEmailApprovalController extends Controller
         $user = $request->user();
 
         $validator = Validator::make($request->all(), [
-            'job_id' => 'required|integer|min:1',
-            'pipeline_id' => 'nullable|integer|min:1',
-            'pipeline_stage_id' => 'nullable|integer|min:1',
+            'candidate_pipeline_mapping_id' => 'required|integer|min:1',
+            'recruiter_ids' => 'nullable|array',
+            'recruiter_ids.*' => 'required|integer|min:1|distinct',
             'recruiter_id' => 'nullable|integer|min:1',
             'search' => 'nullable|string|max:255',
             'per_page' => 'nullable|integer|min:1|max:100',
@@ -223,121 +223,214 @@ class BulkEmailApprovalController extends Controller
 
         /*
         |--------------------------------------------------------------------------
-        | Existing Candidate Visibility
+        | Resolve Job & Pipeline Context From Mapping ID
         |--------------------------------------------------------------------------
         */
 
-        $contextQuery = $this->mappingQuery($user)
-            ->where('job_id', $request->job_id);
+        $contextMapping = $this->mappingQuery($user, true)
+            ->with([
+                'job.companyDetail.company',
+                'pipeline',
+                'pipelineStage',
+            ])
+            ->find($request->candidate_pipeline_mapping_id);
 
-        if ($request->filled('pipeline_id')) {
-            $contextQuery->where(
-                'pipeline_id',
-                $request->pipeline_id
+        if (! $contextMapping) {
+            return $this->responseData(
+                404,
+                'Candidate pipeline mapping not found.'
             );
         }
 
-        $contextMapping = (clone $contextQuery)
-            ->with([
-                'job.companyDetail.company',
-                'pipeline',
-                'pipelineStage',
-            ])
-            ->latest('id')
-            ->first();
+        if (
+            ! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                $user,
+                (int) $contextMapping->job_id
+            )
+        ) {
+            return $this->responseData(
+                403,
+                'You are not authorized to send email approval for this job.'
+            );
+        }
+
+        $job = $contextMapping->job;
+        $company = $job?->companyDetail?->company;
+        $currentStage = $contextMapping->pipelineStage;
+
+        $targetStage = $this->resolveApprovalStage(
+            $contextMapping
+        );
+
+        if (! $targetStage) {
+            return $this->responseData(
+                422,
+                'Candidate is not eligible for email approval.'
+            );
+        }
+
+        if (! $company) {
+            return $this->responseData(
+                422,
+                'Company is not mapped with this job.'
+            );
+        }
+
+        $pipelineId = (int) $contextMapping->pipeline_id;
+        $targetStageId = (int) $targetStage->id;
 
         /*
         |--------------------------------------------------------------------------
-        | Eligible Candidates
+        | Job Owner
         |--------------------------------------------------------------------------
         */
 
-        $query = (clone $contextQuery)
+        $jobOwner = null;
+
+        if ($job?->recruiter_id) {
+            $jobOwner = User::query()
+                ->where(
+                    'organization_id',
+                    $user->organization_id
+                )
+                ->find($job->recruiter_id);
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Job Details - Screen Header
+        |--------------------------------------------------------------------------
+        */
+
+        $jobDetails = [
+            'job_id' => (int) $contextMapping->job_id,
+            'job_title' => $job?->job_title,
+
+            'company_id' => (int) $company->id,
+            'company_name' => $company->company_name
+                ?? $company->name,
+
+            'pipeline_id' => $pipelineId,
+
+            'previous_stage_id' => (int) $currentStage->id,
+            'previous_stage_name' => $currentStage->name,
+
+            'pipeline_stage_id' => $targetStageId,
+            'pipeline_stage_name' => $targetStage->name,
+
+            'requires_email_approval' => (bool)
+                $targetStage->requires_email_approval,
+
+            'is_required' => (bool)
+                $targetStage->is_required,
+
+            'can_skip' => ! (bool)
+                $targetStage->is_required,
+
+            'job_owner' => $jobOwner ? [
+                'id' => (int) $jobOwner->id,
+                'name' => $jobOwner->full_name,
+            ] : null,
+        ];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Single Email Approval Exclusion
+        |--------------------------------------------------------------------------
+        */
+
+        $singleApprovalMappings = AtsEmailApproval::query()
+            ->select('candidate_pipeline_mapping_id')
+            ->whereNotNull('candidate_pipeline_mapping_id')
+            ->where('pipeline_id', $pipelineId)
+            ->where('pipeline_stage_id', $targetStageId);
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Bulk Email Approval Exclusion
+        |--------------------------------------------------------------------------
+        */
+
+        $bulkApprovalMappings = AtsEmailApprovalBatchItem::query()
+            ->select('candidate_pipeline_mapping_id')
+            ->whereNotNull('candidate_pipeline_mapping_id')
+            ->whereHas('batch', function ($query) use (
+                $pipelineId,
+                $targetStageId
+            ) {
+                $query->where('pipeline_id', $pipelineId)
+                    ->where('pipeline_stage_id', $targetStageId);
+            });
+
+        /*
+        |--------------------------------------------------------------------------
+        | Eligible Candidates From Same Job & Previous Stage
+        |--------------------------------------------------------------------------
+        */
+
+        $records = $this->mappingQuery($user, true)
             ->with([
-                'candidate',
+                'candidate.professionalDetail',
                 'pipeline',
                 'pipelineStage',
                 'creator',
-                'job.companyDetail.company',
             ])
+            ->where('job_id', $contextMapping->job_id)
+            ->where('job_source', $contextMapping->job_source)
+            ->where('external_job_id', $contextMapping->external_job_id)
+            ->where('pipeline_id', $pipelineId)
+            ->where(
+                'pipeline_stage_id',
+                $contextMapping->pipeline_stage_id
+            )
             ->where('status', 'active')
-            ->where('is_process_completed', false);
-
-        $records = $query->latest('id')
+            ->where('is_process_completed', false)
+            ->whereNotIn('id', $singleApprovalMappings)
+            ->whereNotIn('id', $bulkApprovalMappings)
+            ->latest('id')
             ->get()
-            ->map(function ($mapping) use ($request) {
+            ->map(function ($mapping) use ($targetStageId) {
 
-                $stage = $this->resolveApprovalStage(
-                    $mapping
-                );
-
-                if (! $stage) {
-                    return null;
-                }
+                $stage = $this->resolveApprovalStage($mapping);
 
                 if (
-                    $request->filled('pipeline_stage_id')
-                    && (int) $request->pipeline_stage_id
-                        !== (int) $stage->id
+                    ! $stage
+                    || (int) $stage->id !== $targetStageId
                 ) {
                     return null;
                 }
 
-                if ($this->approvalExists($mapping, $stage)) {
-                    return null;
-                }
+                $candidate = $mapping->candidate;
+
+                $professional = $candidate?->professionalDetail;
 
                 return [
-                    'candidate_pipeline_mapping_id' => (int) $mapping->id,
+                    'candidate_pipeline_mapping_id' => (int)
+                        $mapping->id,
 
-                    'candidate_id' => $mapping->candidate_id,
+                    'full_name' => $candidate?->full_name,
 
-                    'external_candidate_id' => $mapping->external_candidate_id,
+                    'current_job_title' => $professional?->current_job_title
+                        ?? $candidate?->current_job_title,
 
-                    'candidate_source' => $mapping->candidate_source,
+                    'current_company' => $professional?->current_company
+                        ?? $candidate?->current_company,
 
-                    'full_name' => $mapping->candidate?->full_name,
+                    'current_ctc' => $professional?->current_ctc
+                        ?? $candidate?->current_ctc,
 
-                    'current_company' => $mapping->candidate?->current_company,
-
-                    'current_job_title' => $mapping->candidate?->current_job_title,
-
-                    'current_ctc' => $mapping->candidate?->current_ctc,
-
-                    'expected_ctc' => $mapping->candidate?->expected_ctc,
-
-                    'job_id' => $mapping->job_id,
-
-                    'external_job_id' => $mapping->external_job_id,
-
-                    'job_source' => $mapping->job_source,
-
-                    'job_title' => $mapping->job?->job_title,
-
-                    'company_id' => $mapping->job?->companyDetail?->company?->id,
-
-                    'pipeline_id' => (int) $mapping->pipeline_id,
-
-                    'current_pipeline_stage_id' => (int) $mapping->pipeline_stage_id,
-
-                    'current_pipeline_stage_name' => $mapping->pipelineStage?->name,
-
-                    'pipeline_stage_id' => (int) $stage->id,
-
-                    'stage_name' => $stage->name,
-
-                    'requires_email_approval' => (bool) $stage->requires_email_approval,
-
-                    'is_required' => (bool) $stage->is_required,
-
-                    'is_email_approval_completed' => false,
-
-                    'can_skip' => ! (bool) $stage->is_required,
+                    'expected_ctc' => $professional?->expected_ctc
+                        ?? $candidate?->expected_ctc,
 
                     'sourced_by' => [
-                        'id' => $mapping->created_by,
+                        'id' => $mapping->created_by
+                            ? (int) $mapping->created_by
+                            : null,
+
                         'name' => $mapping->creator?->full_name,
                     ],
+
+                    'cv_status' => 'Ready',
                 ];
             })
             ->filter()
@@ -345,7 +438,7 @@ class BulkEmailApprovalController extends Controller
 
         /*
         |--------------------------------------------------------------------------
-        | Sourcing Team Master - Before Pagination
+        | Overall Recruiter Summary Before Filters & Pagination
         |--------------------------------------------------------------------------
         */
 
@@ -373,179 +466,51 @@ class BulkEmailApprovalController extends Controller
             ->sortBy('name')
             ->values();
 
-        /*
-        |--------------------------------------------------------------------------
-        | Job Context
-        |--------------------------------------------------------------------------
-        */
-
-        $firstEligible = $records->first();
-
-        $job = $contextMapping?->job;
-
-        $company = $job?->companyDetail?->company;
-
-        $pipelineId = $request->filled('pipeline_id')
-            ? (int) $request->pipeline_id
-            : ($firstEligible['pipeline_id']
-                ?? $contextMapping?->pipeline_id);
-
-        $targetStageId = $request->filled('pipeline_stage_id')
-            ? (int) $request->pipeline_stage_id
-            : ($firstEligible['pipeline_stage_id'] ?? null);
-
-        $targetStage = null;
-
-        if ($contextMapping && $pipelineId && $targetStageId) {
-
-            $targetStage = PipelineStage::query()
-                ->where('pipeline_id', $pipelineId)
-                ->where('id', $targetStageId)
-                ->first();
-        }
-
-        $jobOwner = null;
-
-        if ($job?->recruiter_id) {
-
-            $jobOwner = User::query()
-                ->where('organization_id', $user->organization_id)
-                ->find($job->recruiter_id);
-        }
-
-        $jobDetails = [
-            'job_id' => (int) $request->job_id,
-
-            'job_title' => $job?->job_title,
-
-            'company_id' => $company?->id,
-
-            'company_name' => $company?->company_name
-                ?? $company?->name,
-
-            'pipeline_id' => $pipelineId,
-
-            'previous_stage_id' => $firstEligible['current_pipeline_stage_id'] ?? null,
-
-            'previous_stage_name' => $firstEligible['current_pipeline_stage_name'] ?? null,
-
-            'pipeline_stage_id' => $targetStage?->id,
-
-            'pipeline_stage_name' => $targetStage?->name,
-
-            'requires_email_approval' => (bool) $targetStage?->requires_email_approval,
-
-            'is_required' => (bool) $targetStage?->is_required,
-
-            'can_skip' => $targetStage
-                ? (
-                    (bool) $targetStage->requires_email_approval
-                    && ! (bool) $targetStage->is_required
-                )
-                : false,
-
-            'job_owner' => $jobOwner ? [
-                'id' => (int) $jobOwner->id,
-                'name' => $jobOwner->full_name,
-        ] : null,
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | Recipients - Reuse Existing Logic
-        |--------------------------------------------------------------------------
-        */
-
-        $recipientData = [
-            'company_id' => $company?->id,
-            'job_id' => (int) $request->job_id,
-            'internal_owners' => [],
-            'external_hr' => [],
-            'total_recipients' => 0,
-        ];
-
-        if ($contextMapping && $company) {
-
-            $recipientRequest = clone $request;
-
-            $recipientRequest->merge([
-                'candidate_pipeline_mapping_id' => (int) $contextMapping->id,
-            ]);
-
-            $recipientResponse = $this->recipients(
-                $recipientRequest
-            );
-
-            if ($recipientResponse->getStatusCode() !== 200) {
-                return $recipientResponse;
-            }
-
-            $recipientResult = $recipientResponse->getData(true);
-
-            $recipientData = $recipientResult['data']
-                ?? $recipientData;
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Summary - Before Search And Pagination
-        |--------------------------------------------------------------------------
-        */
-
         $summary = [
             'total_eligible_candidates' => $totalEligibleCandidates,
 
             'total_recruiters' => $recruiters->count(),
 
-            'total_internal_owners' => count($recipientData['internal_owners'] ?? []),
-
-            'total_external_hr' => count($recipientData['external_hr'] ?? []),
-
-            'total_recipients' => (int) ($recipientData['total_recipients'] ?? 0),
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | Master Data
-        |--------------------------------------------------------------------------
-        */
-
-        $masterData = [
             'recruiters' => $recruiters,
-
-            'validity_days' => [
-                1,
-                3,
-                7,
-                15,
-                30,
-            ],
-
-            'default_validity_days' => 7,
-
-            'default_required_approval_count' => 1,
         ];
 
         /*
         |--------------------------------------------------------------------------
-        | Recruiter Filter
+        | Multiple Recruiter Filter
         |--------------------------------------------------------------------------
         */
 
+        $recruiterIds = array_map(
+            'intval',
+            $request->input('recruiter_ids') ?? []
+        );
+
+        // Support existing single recruiter filter also.
         if ($request->filled('recruiter_id')) {
+            $recruiterIds[] = (int) $request->recruiter_id;
+        }
+
+        $recruiterIds = array_values(
+            array_unique($recruiterIds)
+        );
+
+        if (! empty($recruiterIds)) {
 
             $records = $records
-                ->filter(function ($record) use ($request) {
+                ->filter(function ($record) use ($recruiterIds) {
 
-                    return (int) $record['sourced_by']['id']
-                        === (int) $request->recruiter_id;
+                    return in_array(
+                        (int) $record['sourced_by']['id'],
+                        $recruiterIds,
+                        true
+                    );
                 })
                 ->values();
         }
 
         /*
         |--------------------------------------------------------------------------
-        | Candidate Search
+        | Search Candidate, Recruiter Or Company
         |--------------------------------------------------------------------------
         */
 
@@ -589,9 +554,13 @@ class BulkEmailApprovalController extends Controller
         |--------------------------------------------------------------------------
         */
 
-        $perPage = (int) $request->input('per_page', 10);
+        $perPage = (int) (
+            $request->input('per_page') ?? 10
+        );
 
-        $page = (int) $request->input('page', 1);
+        $page = (int) (
+            $request->input('page') ?? 1
+        );
 
         $total = $records->count();
 
@@ -604,23 +573,80 @@ class BulkEmailApprovalController extends Controller
             (int) ceil($total / $perPage)
         );
 
-        $eligibleCandidates = [
-            'records' => $pageRecords,
-
-            'total' => $total,
-
-            'current_page' => $page,
-
-            'per_page' => $perPage,
-
-            'last_page' => $lastPage,
-        ];
-
         /*
         |--------------------------------------------------------------------------
-        | Combined API Response
+        | Screen 1 Response
         |--------------------------------------------------------------------------
         */
+        /*
+|--------------------------------------------------------------------------
+| Recipient Master Data
+|--------------------------------------------------------------------------
+*/
+
+        $company->loadMissing([
+            'internalOwners',
+            'hrContacts',
+        ]);
+
+        $internalOwners = $company->internalOwners
+            ->filter(function ($owner) use ($user) {
+
+                return (int) $owner->organization_id
+                    === (int) $user->organization_id
+                    && filter_var(
+                        trim((string) $owner->email),
+                        FILTER_VALIDATE_EMAIL
+                    );
+
+            })->map(function ($owner) {
+
+                return [
+                    'id' => (int) $owner->id,
+                    'recipient_type' => 'internal_owner',
+                    'name' => $owner->full_name,
+                    'email' => trim($owner->email),
+                ];
+
+            })->unique('id')
+            ->sortBy('name')
+            ->values();
+
+        $externalHr = $company->hrContacts
+            ->filter(function ($hr) {
+
+                return $hr->status === 'active'
+                    && filter_var(
+                        trim((string) $hr->work_email),
+                        FILTER_VALIDATE_EMAIL
+                    );
+
+            })->map(function ($hr) {
+
+                return [
+                    'id' => (int) $hr->id,
+                    'recipient_type' => 'external_hr',
+                    'name' => $hr->full_name,
+                    'email' => trim($hr->work_email),
+                    'designation' => $hr->designation,
+                ];
+
+            })->unique('id')
+            ->sortBy('name')
+            ->values();
+
+        $masterData = [
+            'internal_owners' => $internalOwners,
+
+            'external_hr' => $externalHr,
+
+            'total_internal_owners' => $internalOwners->count(),
+
+            'total_external_hr' => $externalHr->count(),
+
+            'total_recipients' => $internalOwners->count()
+                + $externalHr->count(),
+        ];
 
         return $this->responseData(
             200,
@@ -632,21 +658,11 @@ class BulkEmailApprovalController extends Controller
 
                 'master_data' => $masterData,
 
-                'recipients' => $recipientData,
-
-                'eligible_candidates' => $eligibleCandidates,
-
-                // Existing response keys retained
-                // for backward compatibility.
-
                 'records' => $pageRecords,
 
                 'total' => $total,
-
                 'current_page' => $page,
-
                 'per_page' => $perPage,
-
                 'last_page' => $lastPage,
             ]
         );
@@ -2056,35 +2072,49 @@ class BulkEmailApprovalController extends Controller
         return null;
     }
 
+    /**
+     * Read-only tracker prefill (GET query parameters or existing POST JSON).
+     * No approval batch creation, pipeline movement or email dispatch.
+     */
     public function trackerPreview(Request $request)
     {
         $user = $request->user();
+
+        // GET query strings cannot carry an empty array directly.
+        // selected_fields= means Clear optional (full_name remains required).
+        // Omitted selected_fields continues to use the normal defaults.
+        if (
+            $request->isMethod('GET')
+            && $request->query->has('selected_fields')
+            && in_array($request->query('selected_fields'), [null, ''], true)
+        ) {
+            $request->merge(['selected_fields' => []]);
+        }
 
         if ($manualValuesError = $this->normalizeBulkManualValues($request)) {
             return $manualValuesError;
         }
 
         $validator = Validator::make($request->all(), [
-
             'candidate_pipeline_mapping_ids' => 'required|array|min:1|max:100',
-
             'candidate_pipeline_mapping_ids.*' => 'required|integer|min:1|distinct',
-
             'pipeline_stage_id' => 'required|integer|min:1',
-
             'selected_fields' => 'nullable|array',
-
             'selected_fields.*' => 'string|max:100',
-
             'manual_values' => 'nullable|array',
-
             'manual_values.*' => 'array',
-
             'manual_values.*.*' => 'nullable|string|max:5000',
+            'validity_days' => 'nullable|integer|min:1|max:90',
+            'email_subject' => 'nullable|string|max:255',
+            'email_message' => 'nullable|string|max:20000',
+            'approval_condition_note' => 'nullable|string|max:5000',
+            'required_approval_count' => 'nullable|integer|min:1',
+            'recipients' => 'nullable|array|max:50',
+            'recipients.*.recipient_type' => 'required|in:internal_owner,external_hr',
+            'recipients.*.recipient_id' => 'required|integer|min:1',
         ]);
 
         if ($validator->fails()) {
-
             return $this->responseData(
                 422,
                 $validator->errors()->first(),
@@ -2093,142 +2123,217 @@ class BulkEmailApprovalController extends Controller
         }
 
         try {
+            $tracker = app(BulkEmailApprovalTrackerService::class);
 
-            $tracker = app(
-                BulkEmailApprovalTrackerService::class
+            $selectedFields = $tracker->normalizeSelectedFields(
+                $request->input('selected_fields')
             );
 
-            $selectedFields =
-                $tracker->normalizeSelectedFields(
-                    $request->input('selected_fields')
-                );
-
-            $mappings = DB::transaction(function () use (
-                $request,
-                $user
-            ) {
-
+            $mappings = DB::transaction(function () use ($request, $user) {
                 return $this->validateSelectedMappings(
                     $user,
                     $request->candidate_pipeline_mapping_ids,
                     (int) $request->pipeline_stage_id,
                     true
                 );
-
             }, 3);
+
+            $first = $mappings->first();
+
+            if (! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                $user,
+                (int) $first->job_id
+            )) {
+                return $this->responseData(
+                    403,
+                    'You are not authorized to send email approval for this job.'
+                );
+            }
 
             $mappings->loadMissing([
                 'candidate.professionalDetail',
                 'candidate.skills',
             ]);
 
-            $first = $mappings->first();
+            $jobSnapshot = $tracker->buildJobSnapshot($first);
+            $manualValues = $request->input('manual_values', []) ?? [];
 
-            $jobSnapshot = $tracker->buildJobSnapshot(
-                $first
-            );
-
-            $manualValues = $request->input(
-                'manual_values',
-                []
-            ) ?? [];
+            $fieldMaster = collect($tracker->fieldMaster())->keyBy('key');
 
             $candidates = $mappings->map(function ($mapping) use (
                 $tracker,
                 $selectedFields,
-                $manualValues
+                $manualValues,
+                $fieldMaster
             ) {
-
-                $snapshot = $tracker->buildCandidateSnapshot(
+                $review = $tracker->buildCandidateReview(
                     $mapping,
                     $selectedFields,
                     $manualValues[$mapping->id] ?? []
                 );
 
+                $missingFields = collect($review['missing_fields'])
+                    ->map(function ($key) use ($fieldMaster) {
+                        return [
+                            'key' => $key,
+                            'label' => $fieldMaster[$key]['label'],
+                            'source' => $fieldMaster[$key]['source'],
+                        ];
+                    })->values();
+
                 $resumeAvailable = false;
                 $resumeError = null;
 
                 try {
-
                     $this->resolveBulkResume($mapping);
-
                     $resumeAvailable = true;
-
                 } catch (ValidationException $e) {
-
-                    $resumeError = collect($e->errors())
-                        ->flatten()
-                        ->first();
+                    $resumeError = collect($e->errors())->flatten()->first();
                 }
 
                 return [
-
                     'candidate_pipeline_mapping_id' => (int) $mapping->id,
-
-                    'candidate_id' => $mapping->candidate_id,
-
-                    'candidate_source' => $mapping->candidate_source,
-
-                    'external_candidate_id' => $mapping->external_candidate_id,
-
-                    'pipeline_id' => (int) $mapping->pipeline_id,
-
-                    'pipeline_stage_id' => (int) $mapping->pipeline_stage_id,
-
-                    'tracker' => $snapshot,
-
+                    'full_name' => $mapping->candidate?->full_name,
+                    'tracker' => $review['tracker'],
+                    'missing_fields_count' => $missingFields->count(),
+                    'missing_fields' => $missingFields,
+                    'field_errors' => (object) $review['field_errors'],
                     'resume_available' => $resumeAvailable,
-
                     'resume_error' => $resumeError,
+                    'can_submit' => $review['can_submit'] && $resumeAvailable,
                 ];
-
             })->values();
 
-            $fields = collect(
-                $tracker->fieldMaster()
-            )->map(function ($field) use ($selectedFields) {
+            $fields = collect($tracker->fieldMaster())
+                ->map(function ($field) use ($selectedFields) {
+                    $field['is_checked'] = in_array(
+                        $field['key'],
+                        $selectedFields,
+                        true
+                    );
 
-                $field['is_checked'] = in_array(
-                    $field['key'],
-                    $selectedFields,
-                    true
+                    return $field;
+                })->values();
+
+            $company = $first->job->companyDetail->company;
+            $requiredApprovalCount = (int) (
+                $request->input('required_approval_count') ?? 1
+            );
+            $selectedRecipients = [];
+
+            if (! empty($request->input('recipients'))) {
+                $selectedRecipients = $this->resolveSelectedRecipients(
+                    $company,
+                    $user,
+                    $request->input('recipients')
                 );
 
-                return $field;
+                if ($requiredApprovalCount > count($selectedRecipients)) {
+                    throw ValidationException::withMessages([
+                        'required_approval_count' => 'Required approval count cannot exceed total recipients.',
+                    ]);
+                }
+            }
 
-            })->values();
+            $selectedRecipientKeys = collect($selectedRecipients)
+                ->map(fn ($recipient) => $recipient['recipient_type'].':'.$recipient['recipient_id']
+                )->all();
+
+            $internalOwners = $company->internalOwners
+                ->filter(function ($owner) use ($user) {
+                    return (int) $owner->organization_id
+                        === (int) $user->organization_id
+                        && filter_var(
+                            trim((string) $owner->email),
+                            FILTER_VALIDATE_EMAIL
+                        );
+                })->map(function ($owner) use ($selectedRecipientKeys) {
+                    return [
+                        'id' => (int) $owner->id,
+                        'recipient_type' => 'internal_owner',
+                        'name' => $owner->full_name,
+                        'email' => trim($owner->email),
+                        'is_selected' => in_array(
+                            'internal_owner:'.$owner->id,
+                            $selectedRecipientKeys,
+                            true
+                        ),
+                    ];
+                })->unique('id')->sortBy('name')->values();
+
+            $externalHr = $company->hrContacts
+                ->filter(function ($hr) {
+                    return $hr->status === 'active'
+                        && filter_var(
+                            trim((string) $hr->work_email),
+                            FILTER_VALIDATE_EMAIL
+                        );
+                })->map(function ($hr) use ($selectedRecipientKeys) {
+                    return [
+                        'id' => (int) $hr->id,
+                        'recipient_type' => 'external_hr',
+                        'name' => $hr->full_name,
+                        'email' => trim($hr->work_email),
+                        'designation' => $hr->designation,
+                        'is_selected' => in_array(
+                            'external_hr:'.$hr->id,
+                            $selectedRecipientKeys,
+                            true
+                        ),
+                    ];
+                })->unique('id')->sortBy('name')->values();
+
+            $selectedRecipientCount = count($selectedRecipients);
+
+            $emailConfig = [
+                'validity_days' => (int) ($request->input('validity_days') ?? 7),
+                'validity_options' => [1, 3, 7, 15, 30],
+                'required_approval_count' => $requiredApprovalCount,
+                'min_required_approval_count' => 1,
+                'max_required_approval_count' => $selectedRecipientCount,
+                'email_subject' => $request->input('email_subject')
+                    ?? 'CV approval request | '.$jobSnapshot['job_title'],
+                'email_message' => $request->input('email_message')
+                    ?? 'Please review the selected profiles for the '
+                    .$jobSnapshot['job_title']
+                    .' role and confirm your decision for each candidate.',
+                'approval_condition_note' => $request->input('approval_condition_note'),
+            ];
 
             return $this->responseData(
                 200,
                 'Candidate tracker preview fetched successfully.',
                 [
                     'job_details' => $jobSnapshot,
-
                     'pipeline_id' => (int) $first->pipeline_id,
-
                     'pipeline_stage_id' => (int) $request->pipeline_stage_id,
-
                     'total_candidates' => $candidates->count(),
-
                     'resume_available_count' => $candidates->where(
                         'resume_available',
                         true
                     )->count(),
-
                     'can_submit' => $candidates->every(
-                        fn ($candidate) => $candidate['resume_available']
-                    ),
-
+                        fn ($candidate) => $candidate['can_submit']
+                    )
+                        && $selectedRecipientCount > 0
+                        && $requiredApprovalCount <= $selectedRecipientCount
+                        && filled($emailConfig['email_subject'])
+                        && filled($emailConfig['email_message']),
                     'fields' => $fields,
-
                     'selected_fields' => $selectedFields,
-
                     'candidates' => $candidates,
+                    'recipients' => [
+                        'internal_owners' => $internalOwners,
+                        'external_hr' => $externalHr,
+                        'total_recipients' => $internalOwners->count()
+                            + $externalHr->count(),
+                        'selected_recipients_count' => $selectedRecipientCount,
+                    ],
+                    'email_config' => $emailConfig,
                 ]
-            );
+            )->header('Cache-Control', 'private, no-store');
 
         } catch (ValidationException $e) {
-
             return $this->responseData(
                 422,
                 collect($e->errors())->flatten()->first(),
@@ -2301,6 +2406,15 @@ class BulkEmailApprovalController extends Controller
 
                 $first = $mappings->first();
 
+                if (! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                    $user,
+                    (int) $first->job_id
+                )) {
+                    throw new AuthorizationException(
+                        'You are not authorized to send email approval for this job.'
+                    );
+                }
+
                 $company = $first->job->companyDetail->company;
                 // START: BULK CANDIDATE TRACKER
 
@@ -2344,6 +2458,47 @@ class BulkEmailApprovalController extends Controller
                     ]);
                 }
 
+                /*
+                |--------------------------------------------------------------------------
+                | Final Candidate Validation Before Any Database Write
+                |--------------------------------------------------------------------------
+                */
+                $validationErrors = [];
+                $validatedResumeUrls = [];
+
+                foreach ($mappings as $mapping) {
+
+                    $mappingId = (int) $mapping->id;
+
+                    $candidateName = $mapping->candidate?->full_name
+                        ?? "Candidate mapping {$mappingId}";
+
+                    $review = $tracker->buildCandidateReview(
+                        $mapping,
+                        $selectedFields,
+                        $manualValues[$mappingId] ?? []
+                    );
+
+                    foreach ($review['field_errors'] as $key => $message) {
+                        $validationErrors["candidates.{$mappingId}.{$key}"] =
+                            $candidateName.': '.$message;
+                    }
+
+                    try {
+                        $validatedResumeUrls[$mappingId] =
+                            $this->resolveBulkResume($mapping);
+                    } catch (ValidationException $e) {
+                        $validationErrors["candidates.{$mappingId}.resume"] =
+                            $candidateName.': '.collect($e->errors())
+                                ->flatten()
+                                ->first();
+                    }
+                }
+
+                if (! empty($validationErrors)) {
+                    throw ValidationException::withMessages($validationErrors);
+                }
+
                 $batch = AtsEmailApprovalBatch::create([
 
                     'organization_id' => $user->organization_id,
@@ -2355,7 +2510,7 @@ class BulkEmailApprovalController extends Controller
                     'pipeline_stage_id' => $request->pipeline_stage_id,
 
                     'required_approval_count' => $requiredCount,
-                    'validity_days' => $request->input('validity_days', 7),
+                    'validity_days' => (int) ($request->input('validity_days') ?? 7),
 
                     'approval_condition_note' => $request->approval_condition_note,
 
@@ -2389,7 +2544,7 @@ class BulkEmailApprovalController extends Controller
 
                 foreach ($mappings as $mapping) {
 
-                    $resumeUrl = $this->resolveBulkResume($mapping);
+                    $resumeUrl = $validatedResumeUrls[(int) $mapping->id];
 
                     $item = AtsEmailApprovalBatchItem::create([
 
@@ -2469,6 +2624,10 @@ class BulkEmailApprovalController extends Controller
                 'Bulk email approval batch created successfully.',
                 $batch
             );
+
+        } catch (AuthorizationException $e) {
+
+            return $this->responseData(403, $e->getMessage());
 
         } catch (ValidationException $e) {
 
