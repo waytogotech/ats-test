@@ -211,6 +211,70 @@ class BulkEmailApprovalController extends Controller
         return $nextStage;
     }
 
+    protected function resolveSourcingRecruiter(
+    CandidatePipelineMapping $mapping
+): array {
+
+    $application = $mapping->atsApplication;
+
+    if (
+        ! $application
+        || (int) $application->job_id !== (int) $mapping->job_id
+        || (int) $application->organization_id
+            !== (int) $mapping->pipeline?->organization_id
+    ) {
+        return [
+            'id' => null,
+            'name' => null,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Actual CV Approval Requester
+    |--------------------------------------------------------------------------
+    */
+
+    $cvApproval = $application->cvApproval;
+
+    if (
+        $cvApproval
+        && $cvApproval->status === 'Approved'
+        && (int) $cvApproval->job_id === (int) $mapping->job_id
+        && (int) $cvApproval->organization_id
+            === (int) $application->organization_id
+        && $cvApproval->requested_by
+    ) {
+
+        return [
+            'id' => (int) $cvApproval->requested_by,
+            'name' => $cvApproval->requester?->full_name,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Existing Application Sourcing Recruiter
+    |--------------------------------------------------------------------------
+    |
+    | For historical applications without a linked CV approval,
+    | use the already recorded sourcing recruiter.
+    |
+    */
+
+    if (! $application->cv_approval_id && $application->sourced_by) {
+
+        return [
+            'id' => (int) $application->sourced_by,
+            'name' => $application->sourcedBy?->full_name,
+        ];
+    }
+
+    return [
+        'id' => null,
+        'name' => null,
+    ];
+}
     public function eligibleCandidates(Request $request)
     {
         $user = $request->user();
@@ -424,13 +488,16 @@ class BulkEmailApprovalController extends Controller
         |--------------------------------------------------------------------------
         */
 
-        $records = $this->mappingQuery($user, true)
-            ->with([
-                'candidate.professionalDetail',
-                'pipeline',
-                'pipelineStage',
-                'creator',
-            ])
+      $records = $this->mappingQuery($user, true)
+    ->with([
+        'candidate.professionalDetail',
+        'pipeline',
+        'pipelineStage',
+        'creator',
+
+        'atsApplication.cvApproval.requester',
+        'atsApplication.sourcedBy',
+    ])
             ->where('job_id', $contextMapping->job_id)
             ->where('job_source', $contextMapping->job_source)
             ->where('external_job_id', $contextMapping->external_job_id)
@@ -478,13 +545,7 @@ class BulkEmailApprovalController extends Controller
                     'expected_ctc' => $professional?->expected_ctc
                         ?? $candidate?->expected_ctc,
 
-                    'sourced_by' => [
-                        'id' => $mapping->created_by
-                            ? (int) $mapping->created_by
-                            : null,
-
-                        'name' => $mapping->creator?->full_name,
-                    ],
+                  'sourced_by' => $this->resolveSourcingRecruiter($mapping),
 
                     'cv_status' => 'Ready',
                 ];
@@ -1833,13 +1894,16 @@ class BulkEmailApprovalController extends Controller
             ]);
         }
 
-        $mappings->load([
-            'candidate',
-            'pipeline',
-            'pipelineStage',
-            'job.companyDetail.company.internalOwners',
-            'job.companyDetail.company.hrContacts',
-        ]);
+     $mappings->load([
+    'candidate',
+    'pipeline',
+    'pipelineStage',
+    'job.companyDetail.company.internalOwners',
+    'job.companyDetail.company.hrContacts',
+
+    'atsApplication.cvApproval.requester',
+    'atsApplication.sourcedBy',
+]);
 
         $first = $mappings->first();
 
@@ -2562,7 +2626,7 @@ class BulkEmailApprovalController extends Controller
 
                         'external_candidate_id' => $mapping->external_candidate_id,
 
-                        'sourced_by' => $mapping->created_by,
+                       'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
 
                         'resume_url' => $resumeUrl,
 
@@ -2862,7 +2926,7 @@ class BulkEmailApprovalController extends Controller
 
                         'external_candidate_id' => $mapping->external_candidate_id,
 
-                        'sourced_by' => $mapping->created_by,
+                      'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
 
                         'tracker_snapshot' => [
 
