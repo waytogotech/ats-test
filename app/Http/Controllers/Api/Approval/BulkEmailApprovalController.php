@@ -2272,16 +2272,16 @@ class BulkEmailApprovalController extends Controller
                 ];
             })->values();
 
-            $fields = collect($tracker->fieldMaster())
-                ->map(function ($field) use ($selectedFields) {
-                    $field['is_checked'] = in_array(
-                        $field['key'],
-                        $selectedFields,
-                        true
-                    );
-
-                    return $field;
-                })->values();
+          $fields = collect($tracker->fieldMaster())
+    ->groupBy('group')
+    ->map(function ($items) {
+        return $items->map(function ($field) {
+            return [
+                'key' => $field['key'],
+                'label' => $field['label'],
+            ];
+        })->values();
+    });
 
             $company = $first->job->companyDetail->company;
             $requiredApprovalCount = (int) (
