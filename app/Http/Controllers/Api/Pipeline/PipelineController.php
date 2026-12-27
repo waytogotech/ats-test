@@ -1422,10 +1422,37 @@ class PipelineController extends Controller
 
                 return $stage;
             })
-            ->filter(function ($stage) {
+                        ->filter(function ($stage) {
                 return ($stage['status'] ?? 'active') === 'active';
             })
             ->values();
+
+        // Mandatory fixed pipeline stages.
+        $mandatoryStages = [
+            1 => 'Sourcing',
+            2 => 'Internal Approval',
+            3 => 'Email Approval',
+        ];
+
+        foreach ($mandatoryStages as $position => $name) {
+            $matchingStages = $stages->filter(function ($stage) use ($name) {
+                return strtolower(trim($stage['name'] ?? ''))
+                    === strtolower($name);
+            });
+
+            $positionStages = $stages->where('_position', $position);
+
+            if (
+                $matchingStages->count() !== 1
+                || $positionStages->count() !== 1
+                || (int) $matchingStages->first()['_position'] !== $position
+            ) {
+                $validator->errors()->add(
+                    'stages',
+                    $name.' is mandatory and must be active at position '.$position.'.'
+                );
+            }
+        }
 
         $interviewStages = $stages->filter(function ($stage) {
             return
@@ -1452,6 +1479,15 @@ class PipelineController extends Controller
             $validator->errors()->add(
                 'stages',
                 'At least one active interview-enabled stage is required.'
+            );
+        }
+                if (
+            $interviewStages->isNotEmpty()
+            && $interviewStages->min('_position') <= 3
+        ) {
+            $validator->errors()->add(
+                'stages',
+                'Interview stages must be placed after Sourcing, Internal Approval and Email Approval.'
             );
         }
 
@@ -1569,8 +1605,34 @@ class PipelineController extends Controller
             $isRejected =
                 (bool) ($stage['is_rejection_stage'] ?? false);
 
+                       $stageSlug = Str::slug(
+                $stage['name'] ?? '',
+                '_'
+            );
+
             $isEmailApproval =
-                (bool) ($stage['requires_email_approval'] ?? false);
+                (bool) ($stage['requires_email_approval'] ?? false)
+                || (bool) ($stage['is_email_approval_stage'] ?? false)
+                || $stageSlug === 'email_approval';
+
+            if (
+                in_array($stageSlug, [
+                    'sourcing',
+                    'internal_approval',
+                ], true)
+                && (
+                    $isInterview
+                    || $isOffer
+                    || $isHired
+                    || $isRejected
+                    || $isEmailApproval
+                )
+            ) {
+                $validator->errors()->add(
+                    'stages',
+                    $stage['name'].' cannot have another recruitment process type.'
+                );
+            }
 
             $processCount =
                 (int) $isInterview
@@ -2293,10 +2355,23 @@ class PipelineController extends Controller
                 $stageStatus =
                     $stageData['status'] ?? 'active';
 
+                              $stageSlug = Str::slug(
+                    $stageData['name'],
+                    '_'
+                );
+
                 $isRequired =
-                    (bool) ($stageData['is_required'] ?? false);
+                    (bool) ($stageData['is_required'] ?? false)
+                    || in_array($stageSlug, [
+                        'sourcing',
+                        'internal_approval',
+                        'email_approval',
+                    ], true);
+
                 $requiresEmailApproval =
-    (bool) ($stageData['requires_email_approval'] ?? false);
+                    (bool) ($stageData['requires_email_approval'] ?? false)
+                    || (bool) ($stageData['is_email_approval_stage'] ?? false)
+                    || $stageSlug === 'email_approval';
 
                 $requiresSchedule =
                     (bool) (
@@ -2953,13 +3028,18 @@ class PipelineController extends Controller
                         $stageData['status']
                         ?? 'active';
 
-                    $isRequired =
-                        (bool) (
-                            $stageData['is_required']
-                            ?? false
-                        );
+                                        $isRequired =
+                        (bool) ($stageData['is_required'] ?? false)
+                        || in_array($slug, [
+                            'sourcing',
+                            'internal_approval',
+                            'email_approval',
+                        ], true);
+
                     $requiresEmailApproval =
-        (bool) ($stageData['requires_email_approval'] ?? false);
+                        (bool) ($stageData['requires_email_approval'] ?? false)
+                        || (bool) ($stageData['is_email_approval_stage'] ?? false)
+                        || $slug === 'email_approval';
 
                     $requiresSchedule =
                         (bool) (
