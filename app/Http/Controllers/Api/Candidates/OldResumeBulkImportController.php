@@ -1776,11 +1776,11 @@ public function upload(Request $request)
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -2853,11 +2853,11 @@ private function formatDuration(
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 
@@ -3274,6 +3274,14 @@ private function formatDuration(
         );
     }
 
+    // if ($item->parse_status === 'skipped'
+    //     && $item->error_message === 'This candidate already exists on Workassist.') {
+    //     return response()->json(
+    //         data_res(422, 'This candidate already exists on Workassist.', null),
+    //         422
+    //     );
+    // }
+
     // Normalize submitted experience field aliases to the same canonical
     // fields used by CandidateController validation and bulk classification.
     // A numeric zero is a valid experience value.
@@ -3338,16 +3346,16 @@ private function formatDuration(
         $requestData,
         [
             'candidate' => 'required|array',
-            'candidate.full_name' => 'nullable|string|max:150',
-            'candidate.email' => 'nullable|email|max:255',
-            'candidate.mobile_country_code' => 'nullable|string|max:10',
-            'candidate.mobile_number' => 'nullable|string|max:20',
+           'candidate.full_name' => 'nullable|string|max:150|regex:/^[\p{L}\p{M} .\'\-]+$/u',
+'candidate.email' => 'nullable|email|max:255|regex:/@[^@\s]+\.(?!www$)[a-z]{2,63}$/iD',
+'candidate.mobile_country_code' => 'nullable|string|max:10',
+'candidate.mobile_number' => 'nullable|string|digits:10',
             'candidate.current_location' => 'nullable|string|max:255',
             'candidate.notice_period' => 'nullable|string|max:100',
             'candidate.current_ctc' => 'nullable|numeric|min:0',
             'candidate.current_ctc_currency' => 'nullable|string|max:20',
             'candidate.current_ctc_unit' => 'nullable|string|max:20',
-            'candidate.gender' => 'nullable|string|max:50',
+            'candidate.gender' => 'required|string|max:50',
             'candidate.date_of_birth' => 'nullable|date',
             'candidate.linkedin_profile' => 'nullable|string|max:500',
             'candidate.source' => 'required|string|max:100',
@@ -3426,7 +3434,7 @@ private function formatDuration(
 
         return response()->json(
             data_res(
-                201,
+                422,
                 Config::get('api_messages.invalid'),
                 [
                     'validation_errors' =>
@@ -3438,7 +3446,7 @@ private function formatDuration(
                     ),
                 ]
             ),
-            201
+            422
         );
     }
 
@@ -3486,10 +3494,17 @@ private function formatDuration(
         $validatedData['candidate']['mobile_country_code'] = '+91';
     }
 
-    $parsedData = array_replace_recursive(
-        $item->parsed_data ?? [],
-        $validatedData
+$parsedData = array_replace_recursive(
+    $item->parsed_data ?? [],
+    $validatedData
+);
+
+// Replace submitted skills completely instead of merging old indexes.
+if (array_key_exists('skills', $validatedData)) {
+    $parsedData['skills'] = array_values(
+        $validatedData['skills']
     );
+}
 
     $email = strtolower(
         trim(
@@ -3553,7 +3568,7 @@ private function formatDuration(
 
         return response()->json(
             data_res(
-                201,
+                422,
                 'Candidate details saved, but required fields need attention.',
                 [
                     'validation_errors' => $validationErrors,
@@ -3563,7 +3578,7 @@ private function formatDuration(
                     ),
                 ]
             ),
-            201
+            422
         );
     }
 
@@ -3727,11 +3742,11 @@ private function formatDuration(
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -3901,11 +3916,11 @@ private function formatDuration(
             if ($validator->fails()) {
                 return response()->json(
                     data_res(
-                        201,
+                        422,
                         Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
-                    201
+                    422
                 );
             }
 
@@ -4254,11 +4269,11 @@ private function formatDuration(
         if ($validator->fails()) {
             return response()->json(
                 data_res(
-                    201,
+                    422,
                     Config::get('api_messages.invalid'),
                     $validator->errors()
                 ),
-                201
+                422
             );
         }
 

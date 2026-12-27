@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Pipeline;
 use App\Http\Controllers\Controller;
 use App\Models\Approval\AtsCandidateCvApproval;
 use App\Models\Approval\AtsEmailApproval;
+use App\Services\UserAvatarService;
 use App\Models\AtsCommon\AtsJobMapping;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
 use App\Models\Candidates\AtsCandidateActivity;
@@ -47,7 +48,7 @@ class PipelineController extends Controller
                 'stages',
                 'company:id,company_name',
                 'company:id,company_name',
-                'creator:id,first_name,last_name,email,mobile_number,status',
+               'creator:id,first_name,last_name,email,mobile_number,status,avatar',
             ])
                 ->withCount([
                     'jobPipelineMappings as jobs_count' => function ($q) {
@@ -326,14 +327,13 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $atsJobs =
-                JobBasicDetail::query()
-                    ->whereIn(
-                        'id',
-                        $atsJobIds
-                    )
-                    ->get()
-                    ->keyBy('id');
+          $atsJobs = JobBasicDetail::query()
+    ->with([
+        'companyDetail.company',
+    ])
+    ->whereIn('id', $atsJobIds)
+    ->get()
+    ->keyBy('id');
 
             /*
             |--------------------------------------------------------------------------
@@ -720,87 +720,57 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $candidateMatchesSearch =
-                function (
-                    array $candidate
-                ) use (
-                    $search
-                ): bool {
-                    if ($search === '') {
-                        return true;
-                    }
+          $candidateMatchesSearch = function (
+    array $candidate
+) use ($search): bool {
 
-                    $searchValue =
-                        mb_strtolower(
-                            $search
-                        );
+    if ($search === '') {
+        return true;
+    }
 
-                    $candidateName =
-                        mb_strtolower(
-                            (string)
-                            (
-                                $candidate['name']
-                                ?? ''
-                            )
-                        );
+    $searchValue = mb_strtolower($search);
 
-                    $candidateEmail =
-                        mb_strtolower(
-                            (string)
-                            (
-                                $candidate['email']
-                                ?? ''
-                            )
-                        );
+    $candidateName = mb_strtolower(
+        (string) ($candidate['name'] ?? '')
+    );
 
-                    $candidateMobile =
-                        mb_strtolower(
-                            (string)
-                            (
-                                $candidate[
-                                    'mobile_number'
-                                ]
-                                ?? ''
-                            )
-                        );
+    $candidateEmail = mb_strtolower(
+        (string) ($candidate['email'] ?? '')
+    );
 
-                    $candidateId =
-                        mb_strtolower(
-                            (string)
-                            (
-                                $candidate[
-                                    'candidate_id'
-                                ]
-                                ??
-                                $candidate[
-                                    'external_candidate_id'
-                                ]
-                                ??
-                                ''
-                            )
-                        );
+    $candidateMobile = trim(
+        (string) ($candidate['mobile_number'] ?? '')
+    );
 
-                    return
-                        str_contains(
-                            $candidateName,
-                            $searchValue
-                        )
-                        ||
-                        str_contains(
-                            $candidateEmail,
-                            $searchValue
-                        )
-                        ||
-                        str_contains(
-                            $candidateMobile,
-                            $searchValue
-                        )
-                        ||
-                        str_contains(
-                            $candidateId,
-                            $searchValue
-                        );
-                };
+    $candidateIds = [
+        $candidate['candidate_id'] ?? null,
+        $candidate['external_candidate_id'] ?? null,
+    ];
+
+    $candidateIdMatches = false;
+
+    if (ctype_digit($search)) {
+        foreach ($candidateIds as $candidateId) {
+            if (
+                $candidateId !== null
+                && (int) $candidateId === (int) $search
+            ) {
+                $candidateIdMatches = true;
+                break;
+            }
+        }
+    }
+
+    $mobileMatches =
+        preg_match('/^[0-9]{10}$/D', $search) === 1
+        && $candidateMobile === $search;
+
+    return
+        str_contains($candidateName, $searchValue)
+        || str_contains($candidateEmail, $searchValue)
+        || $mobileMatches
+        || $candidateIdMatches;
+};
 
             /*
             |--------------------------------------------------------------------------
@@ -956,44 +926,66 @@ class PipelineController extends Controller
                             |--------------------------------------------------------------------------
                             */
 
-                            if ($search === '') {
-                                $jobMatchesSearch =
-                                    true;
-                            } else {
-                                $searchValue =
-                                    mb_strtolower(
-                                        $search
-                                    );
+                          if ($search === '') {
 
-                                $jobTitleValue =
-                                    mb_strtolower(
-                                        (string)
-                                        $jobTitle
-                                    );
+    $jobMatchesSearch = true;
 
-                                $jobIdValue =
-                                    mb_strtolower(
-                                        (string)
-                                        (
-                                            $mapping->job_id
-                                            ??
-                                            $mapping->external_job_id
-                                            ??
-                                            ''
-                                        )
-                                    );
+} else {
 
-                                $jobMatchesSearch =
-                                    str_contains(
-                                        $jobTitleValue,
-                                        $searchValue
-                                    )
-                                    ||
-                                    str_contains(
-                                        $jobIdValue,
-                                        $searchValue
-                                    );
-                            }
+    $searchValue = mb_strtolower($search);
+
+    $jobTitleValue = mb_strtolower(
+        (string) $jobTitle
+    );
+
+    if ($mapping->job_source === 'workassist_job') {
+
+        $companyId = data_get($job, 'company_id')
+            ?? data_get($job, 'company_details.id');
+
+        $companyName = data_get($job, 'company_name')
+            ?? data_get($job, 'company_details.name')
+            ?? '';
+
+    } else {
+
+        $companyId = $job?->companyDetail?->company_id ?? 0;
+
+        $companyName = (int) $companyId === 0
+            ? 'Way to go'
+            : ($job?->companyDetail?->company?->company_name ?? '');
+    }
+
+    $searchableIds = [
+        $mapping->job_id,
+        $mapping->external_job_id,
+        $companyId,
+    ];
+
+    $idMatches = false;
+
+    if (ctype_digit($search)) {
+
+        foreach ($searchableIds as $id) {
+
+            if (
+                $id !== null
+                && (int) $id === (int) $search
+            ) {
+                $idMatches = true;
+                break;
+            }
+        }
+    }
+
+    $jobMatchesSearch =
+        $idMatches
+        || str_contains($jobTitleValue, $searchValue)
+        || str_contains(
+            mb_strtolower((string) $companyName),
+            $searchValue
+        );
+}
 
                             /*
                             |--------------------------------------------------------------------------
@@ -3877,16 +3869,10 @@ class PipelineController extends Controller
 
             if ($isSuperAdmin) {
 
-                $masterUsers = User::query()
-                    ->whereIn(
-                        'id',
-                        $allPipelineJobs
-                            ->pluck('recruiter_id')
-                            ->filter()
-                            ->unique()
-                            ->all()
-                    )
-                    ->get(['id', 'first_name', 'last_name'])
+               $masterUsers = User::query()
+    ->where('organization_id', $organizationId)
+    ->where('status', 'active')
+    ->get(['id', 'first_name', 'last_name'])
                     ->map(fn ($item) => [
                         'id' => (int) $item->id,
                         'name' => trim(
@@ -4160,12 +4146,136 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $eligibleJobOptions = $scopedJobOptions
-                ->filter(fn ($job) => ! empty($job['locations'])
-                    && trim((string) $job['job_title']) !== ''
-                )
-                ->values();
+           // START: Permission-wise Eligible Board Master Jobs
 
+$masterVisibleMappings = $activeBoardMappings
+    ->whereIn('pipeline_id', $pipelineIdsForBoard)
+    ->values();
+
+if ($hasSelectedUser) {
+
+    $approvedSourcingMappingIdsForMaster =
+        $approvedSourcingMappings
+            ->pluck('id')
+            ->all();
+
+    $masterVisibleMappings = $masterVisibleMappings
+        ->filter(function ($mapping) use (
+            $selectedUserOwnJobIds,
+            $approvedSourcingMappingIdsForMaster
+        ) {
+
+            return in_array(
+                (int) $mapping->job_id,
+                $selectedUserOwnJobIds
+            )
+            || in_array(
+                (int) $mapping->id,
+                $approvedSourcingMappingIdsForMaster
+            );
+        })
+        ->values();
+}
+
+$masterMappingQuery = CandidatePipelineMapping::query()
+    ->whereIn(
+        'id',
+        $masterVisibleMappings->pluck('id')->all()
+    )
+    ->where('status', 'active');
+
+if ($request->filled('pipeline_stage_id')) {
+
+    $masterMappingQuery->where(
+        'pipeline_stage_id',
+        $request->pipeline_stage_id
+    );
+}
+
+if (
+    $request->filled('candidate_source')
+    && $request->candidate_source !== 'all'
+) {
+
+    $masterMappingQuery->where(
+        'candidate_source',
+        $request->candidate_source
+    );
+}
+
+$masterMappingQuery->where(function ($query) use (
+    $organizationId,
+    $request
+) {
+
+    $query->where(function ($ats) use (
+        $organizationId,
+        $request
+    ) {
+
+        $ats->where(
+            'candidate_source',
+            'ats_candidate'
+        )->whereHas(
+            'candidate',
+            function ($candidate) use (
+                $organizationId,
+                $request
+            ) {
+
+                $candidate->where(
+                    'organization_id',
+                    $organizationId
+                );
+
+                if ($request->filled('status')) {
+
+                    $candidate->where(
+                        'status',
+                        $request->status
+                    );
+                }
+            }
+        );
+
+    })->orWhere(
+        'candidate_source',
+        'workassist_candidate'
+    );
+});
+
+if ($request->filled('from_date')) {
+
+    $masterMappingQuery->whereDate(
+        'created_at',
+        '>=',
+        $request->from_date
+    );
+}
+
+if ($request->filled('to_date')) {
+
+    $masterMappingQuery->whereDate(
+        'created_at',
+        '<=',
+        $request->to_date
+    );
+}
+
+$masterEligibleJobIds = $masterMappingQuery
+    ->distinct()
+    ->pluck('job_id')
+    ->all();
+
+$eligibleJobOptions = $scopedJobOptions
+    ->whereIn('id', $masterEligibleJobIds)
+    ->filter(fn ($job) =>
+        ! empty($job['locations'])
+        && trim((string) $job['job_title']) !== ''
+    )
+    ->values();
+
+// END: Permission-wise Eligible Board Master Jobs
             /*
             |--------------------------------------------------------------------------
             | Company Master
@@ -4384,9 +4494,31 @@ class PipelineController extends Controller
 
             if ($request->filled('company_id')) {
 
-                $companyPipelines = $pipelinesForBoard
-                    ->where('company_id', (int) $request->company_id)
-                    ->values();
+               $companyId = (int) $request->company_id;
+
+$companyMappedPipelineIds = $scopedJobOptions
+    ->where('company_id', $companyId)
+    ->pluck('effective_pipeline_id')
+    ->map(fn ($id) => (int) $id)
+    ->unique()
+    ->values()
+    ->all();
+
+$companyPipelines = $pipelinesForBoard
+    ->filter(function ($pipeline) use (
+        $companyId,
+        $companyMappedPipelineIds
+    ) {
+
+        return (int) $pipeline->company_id === $companyId
+
+            || in_array(
+                (int) $pipeline->id,
+                $companyMappedPipelineIds,
+                true
+            );
+    })
+    ->values();
 
                 if ($companyPipelines->isNotEmpty()) {
 
@@ -4554,7 +4686,8 @@ class PipelineController extends Controller
 
                                 'mobile_number' => $recruiter->mobile_number,
 
-                                'profile_image' => $recruiter->avatar_url,
+                              'profile_image' => app(UserAvatarService::class)
+    ->cachedAvatarUrl($recruiter),
 
                                 'company_name' => null,
 
@@ -4943,13 +5076,23 @@ class PipelineController extends Controller
                         | Common Searchable Fields
                         |--------------------------------------------------------------------------
                         */
+                        // Exact 10-digit candidate mobile search
+if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
 
+    $candidateMobile = $mapping->candidate_source === 'ats_candidate'
+        ? $candidate?->mobile_number
+        : data_get($waCandidate, 'mobile_number');
+
+    if (trim((string) $candidateMobile) === $search) {
+        return true;
+    }
+}
                         $searchableFields = [
 
                             // ATS candidate
                             $candidate?->full_name,
                             $candidate?->email,
-                            $candidate?->mobile_number,
+                           
 
                             // ATS candidate professional details
                             $candidate?->professionalDetail?->current_job_title,
@@ -4959,7 +5102,6 @@ class PipelineController extends Controller
                             data_get($waCandidate, 'name'),
                             data_get($waCandidate, 'full_name'),
                             data_get($waCandidate, 'email'),
-                            data_get($waCandidate, 'mobile_number'),
                             data_get($waCandidate, 'current_job_title'),
                             data_get($waCandidate, 'current_company'),
 
@@ -4968,9 +5110,11 @@ class PipelineController extends Controller
                             data_get($jobOption, 'job_title'),
                             data_get($waJob, 'job_title'),
 
+                           
                             // Company name
-                            data_get($jobOption, 'company_name'),
-                            $actualCompany?->company_name,
+data_get($jobOption, 'company_name'),
+$actualCompany?->company_name,
+data_get($waJob, 'company_name'),
                             // Job location
                             data_get($jobOption, 'job_location'),
                             data_get($jobOption, 'location'),
@@ -6188,48 +6332,94 @@ class PipelineController extends Controller
             }
 
             // All active tagged mappings for super-admin; own mappings for other users.
-            $mappingQuery = JobPipelineMapping::query()
-                ->where('status', 'active');
+            $mappingQuery = JobPipelineMapping::with([
+                'pipeline:id,name,status,created_by,created_at',
+            ])->where('status', 'active');
             // Only active ATS jobs are eligible for the pipeline job list.
-            $mappingQuery->where(function ($query) {
+$mappingQuery->where(function ($query) {
 
-                $query->where('job_source', 'workassist_job')
-                    ->orWhere(function ($atsQuery) {
+    $query->where('job_source', 'workassist_job')
+        ->orWhere(function ($atsQuery) {
 
-                        $atsQuery->whereIn('job_source', [
-                            'ats_jobs_only',
-                            'ats_posted_workassist_job',
-                        ])
-                            ->whereIn(
-                                'job_id',
-                                JobBasicDetail::query()
-                                    ->select('id')
-                                    ->where('status_id', 26)
-                            );
-                    });
-            });
-
-            if (! $isSuperAdmin) {
-                $accessibleAtsJobIds = JobBasicDetail::query()
+            $atsQuery->whereIn('job_source', [
+                'ats_jobs_only',
+                'ats_posted_workassist_job',
+            ])
+            ->whereIn(
+                'job_id',
+                JobBasicDetail::query()
                     ->select('id')
-                    ->where(function ($query) use ($user) {
-                        $query->where('recruiter_id', $user->id)
-                            ->orWhereHas('internalRecruiterResponsibilities', function ($responsibility) use ($user) {
-                                $responsibility->where('user_id', $user->id)
-                                    ->where('sourcing', 1);
-                            });
-                    });
+                    ->where('status_id', 26)
+            );
+        });
+});
 
-                $mappingQuery->where(function ($query) use ($user, $accessibleAtsJobIds) {
-                    $query->where(function ($atsQuery) use ($accessibleAtsJobIds) {
-                        $atsQuery->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
-                            ->whereIn('job_id', $accessibleAtsJobIds);
-                    })->orWhere(function ($workassistQuery) use ($user) {
-                        $workassistQuery->where('job_source', 'workassist_job')
-                            ->where('created_by', $user->id);
-                    });
-                });
-            }
+           // START: Effective User Pipeline Job Permissions
+
+$effectiveUserId = (
+    $isSuperAdmin
+    && $request->filled('user_id')
+)
+    ? (int) $request->user_id
+    : (int) $user->id;
+
+$restrictToEffectiveUser =
+    ! $isSuperAdmin
+    || $request->filled('user_id');
+
+if ($restrictToEffectiveUser) {
+
+    $accessibleAtsJobIds = JobBasicDetail::query()
+        ->select('id')
+        ->where(function ($query) use (
+            $effectiveUserId
+        ) {
+
+            $query->where(
+                'recruiter_id',
+                $effectiveUserId
+            )->orWhereHas(
+                'internalRecruiterResponsibilities',
+                function ($responsibility) use (
+                    $effectiveUserId
+                ) {
+
+                    $responsibility
+                        ->where('user_id', $effectiveUserId)
+                        ->where('sourcing', 1);
+                }
+            );
+        });
+
+    $mappingQuery->where(function ($query) use (
+        $effectiveUserId,
+        $accessibleAtsJobIds
+    ) {
+
+        $query->where(function ($atsQuery) use (
+            $accessibleAtsJobIds
+        ) {
+
+            $atsQuery->whereIn('job_source', [
+                'ats_jobs_only',
+                'ats_posted_workassist_job',
+            ])->whereIn(
+                'job_id',
+                $accessibleAtsJobIds
+            );
+
+        })->orWhere(function ($workassistQuery) use (
+            $effectiveUserId
+        ) {
+
+            $workassistQuery
+                ->where('job_source', 'workassist_job')
+                ->where('created_by', $effectiveUserId);
+        });
+    });
+}
+
+// END: Effective User Pipeline Job Permissions
 
             if ($request->filled('pipeline_id')) {
                 $mappingQuery->where('pipeline_id', $request->pipeline_id);
@@ -6247,68 +6437,25 @@ class PipelineController extends Controller
                 });
             }
 
-            if ($request->filled('user_id')) {
-                $mappingQuery->where('created_by', $request->user_id);
-            }
+          // Preserve existing additional mapping creator filter
+// for normal users selecting another mapping creator.
+
+if (
+    ! $isSuperAdmin
+    && $request->filled('user_id')
+    && (int) $request->user_id !== (int) $user->id
+) {
+    $mappingQuery->where(
+        'created_by',
+        (int) $request->user_id
+    );
+}
 
             if ($request->filled('job_source') && $request->job_source !== 'all') {
                 $mappingQuery->where('job_source', $request->job_source);
             }
 
-            $perPage = (int) ($request->input('per_page') ?? 5);
-            $currentPage = (int) ($request->input('page') ?? 1);
-
-            // Text/company/location filters use resolved local and external job data.
-            // Keep them before pagination so the filtered totals remain accurate.
-            $requiresLocationForFilters = $request->filled('search')
-                || $request->filled('location');
-
-            $canPaginateInDatabase = ! $requiresLocationForFilters
-                && ! $request->filled('company_search')
-                && ! $request->filled('company_id');
-
-            $mappingQuery->orderByDesc('id');
-
-            $mappingColumns = [
-                'id', 'pipeline_id', 'job_source', 'job_id',
-                'external_job_id', 'created_at',
-            ];
-
-            $mappingPage = null;
-
-            if ($canPaginateInDatabase) {
-                // Keep the dropdowns complete, independent of the current page.
-                $masterMappings = (clone $mappingQuery)->get([
-                    'pipeline_id', 'job_source', 'job_id', 'external_job_id',
-                ]);
-
-                $pageQuery = clone $mappingQuery;
-
-                if ($request->filled('job_id')) {
-                    $jobId = (int) $request->job_id;
-
-                    $pageQuery->where(function ($query) use ($jobId) {
-                        $query->where(function ($atsQuery) use ($jobId) {
-                            $atsQuery->whereIn('job_source', [
-                                'ats_jobs_only',
-                                'ats_posted_workassist_job',
-                            ])->where('job_id', $jobId);
-                        })->orWhere(function ($workassistQuery) use ($jobId) {
-                            $workassistQuery->where('job_source', 'workassist_job')
-                                ->where('external_job_id', $jobId);
-                        });
-                    });
-                }
-
-                $mappingPage = $pageQuery->paginate(
-                    $perPage, $mappingColumns, 'page', $currentPage
-                );
-
-                $mappings = $mappingPage->getCollection();
-            } else {
-                $mappings = $mappingQuery->get($mappingColumns);
-                $masterMappings = $mappings;
-            }
+            $mappings = $mappingQuery->orderByDesc('id')->get();
 
             /*
             |--------------------------------------------------------------------------
@@ -6316,7 +6463,7 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $pipelineIds = $masterMappings
+            $pipelineIds = $mappings
                 ->pluck('pipeline_id')
                 ->filter()
                 ->unique()
@@ -6361,7 +6508,7 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $atsJobIds = $masterMappings
+            $atsJobIds = $mappings
                 ->whereIn('job_source', [
                     'ats_jobs_only',
                     'ats_posted_workassist_job',
@@ -6378,7 +6525,7 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $workassistJobIds = $masterMappings
+            $workassistJobIds = $mappings
                 ->where('job_source', 'workassist_job')
                 ->pluck('external_job_id')
                 ->filter()
@@ -6388,13 +6535,8 @@ class PipelineController extends Controller
 
             // Select optional columns only when present in the ATS job table.
             $atsJobColumns = ['id', 'job_title', 'slug'];
-            $availableJobColumns = array_map(
-                'strtolower',
-                Schema::getColumnListing((new JobBasicDetail)->getTable())
-            );
-
             foreach (['company_id', 'company_name', 'location', 'job_location'] as $column) {
-                if (in_array($column, $availableJobColumns, true)) {
+                if (Schema::hasColumn((new JobBasicDetail)->getTable(), $column)) {
                     $atsJobColumns[] = $column;
                 }
             }
@@ -6403,16 +6545,12 @@ class PipelineController extends Controller
                 ->with([
                     'companyDetail:id,job_basic_detail_id,company_id',
                     'companyDetail.company:id,company_name',
+                    'jobLocation',
                 ])
                 ->whereIn(
                     'id',
                     $atsJobIds
                 );
-
-            // Load all locations only when a filter actually searches them.
-            if ($requiresLocationForFilters) {
-                $atsJobsQuery->with('jobLocation');
-            }
 
             $atsJobsById = $atsJobsQuery
                 ->get()
@@ -6474,34 +6612,11 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $resolveCompanyName = function ($mapping) use (
-                $atsJobsById,
-                $workassistJobsById,
-                $atsCompanyNames
-            ) {
-                if (in_array($mapping->job_source, [
-                    'ats_jobs_only',
-                    'ats_posted_workassist_job',
-                ], true)) {
-                    $job = $atsJobsById->get($mapping->job_id);
-
-                    return data_get($job, 'companyDetail.company.company_name')
-                        ?? $atsCompanyNames->get($job->company_id ?? null)
-                        ?? $job?->company_name ?? null;
-                }
-
-                $job = $workassistJobsById->get($mapping->external_job_id);
-
-                return $job['company_name'] ?? data_get($job, 'company.name')
-                    ?? data_get($job, 'company_details.company_name') ?? null;
-            };
-
             $jobs = $mappings->map(
                 function ($mapping) use (
                     $atsJobsById,
                     $workassistJobsById,
-                    $resolveCompanyName,
-                    $requiresLocationForFilters
+                    $atsCompanyNames
                 ) {
                     if (
                         in_array(
@@ -6524,14 +6639,14 @@ class PipelineController extends Controller
                             'job_title' => $job?->job_title ?? ('ATS Job #'.$mapping->job_id),
                             'slug' => $job?->slug,
                             'job_source' => $mapping->job_source,
-                            'job_location' => ($requiresLocationForFilters
-                                ? ($job?->jobLocation ?? collect())
-                                : collect())
+                            'job_location' => ($job?->jobLocation ?? collect())
                                 ->pluck('city_name')
                                 ->filter()
                                 ->unique()
                                 ->implode(', ') ?: ($job?->job_location ?? $job?->location ?? null),
-                            'company_name' => $resolveCompanyName($mapping),
+                            'company_name' => data_get($job, 'companyDetail.company.company_name')
+                                ?? $atsCompanyNames->get($job->company_id ?? null)
+                                ?? $job?->company_name ?? null,
                             'pipeline_tagged_at' => $mapping->created_at
                                 ? $mapping->created_at->format('Y-m-d H:i:s') : null,
                         ];
@@ -6555,7 +6670,8 @@ class PipelineController extends Controller
                             ?? null,
                         'job_source' => 'workassist_job',
                         'job_location' => $job['job_location'] ?? $job['location'] ?? null,
-                        'company_name' => $resolveCompanyName($mapping),
+                        'company_name' => $job['company_name'] ?? data_get($job, 'company.name')
+                            ?? data_get($job, 'company_details.company_name') ?? null,
                         'pipeline_tagged_at' => $mapping->created_at
                             ? $mapping->created_at->format('Y-m-d H:i:s') : null,
                     ];
@@ -6619,19 +6735,50 @@ str_contains(
                     ->values();
             }
 
-            // Unique company dropdown from all accessible mapped jobs, before pagination.
-            $masterCompanyNames = $mappingPage !== null
-                ? $masterMappings->toBase()->map($resolveCompanyName)
-                : $jobs->pluck('company_name');
+         // START: Permission-wise Company Master
 
-            $masterCompanies = $masterCompanyNames
-                ->filter(fn ($name) => is_string($name) && trim($name) !== '')
-                ->map(fn ($name) => trim($name))
-                ->unique(fn ($name) => mb_strtolower($name))
-                ->sort(SORT_NATURAL | SORT_FLAG_CASE)
-                ->values()
-                ->map(fn ($name) => ['id' => $name, 'name' => $name])
-                ->toArray();
+$masterCompanies = $jobs
+    ->map(function ($job) use ($atsJobsById) {
+
+        $localJob = $atsJobsById->get(
+            $job['job_id'] ?? null
+        );
+
+        $companyId =
+            $localJob?->companyDetail?->company_id
+            ?? $localJob?->company_id;
+
+        $companyName = trim(
+            (string) ($job['company_name'] ?? '')
+        );
+
+        return [
+            'id' => $companyName,
+
+            'company_id' => $companyId !== null
+                ? (int) $companyId
+                : null,
+
+            'name' => $companyName,
+        ];
+    })
+    ->filter(fn ($company) => $company['name'] !== '')
+    ->unique(function ($company) {
+
+        return $company['company_id'] !== null
+
+            ? 'ats:' . $company['company_id']
+
+            : 'external:' . mb_strtolower($company['name']);
+    })
+    ->sortBy(
+        'name',
+        SORT_NATURAL | SORT_FLAG_CASE
+    )
+    ->values()
+    ->toArray();
+
+// END: Permission-wise Company Master
 
             if ($request->filled('company_search')) {
                 $companySearch = mb_strtolower(trim($request->company_search));
@@ -6669,6 +6816,35 @@ str_contains(
                 })->values();
             }
 
+            // START: Company-wise Location Master
+
+$masterLocations = $jobs
+    ->flatMap(function ($job) {
+
+        return collect(
+            explode(
+                ',',
+                (string) ($job['job_location'] ?? '')
+            )
+        )->map(
+            fn ($location) => trim($location)
+        );
+    })
+    ->filter()
+    ->unique(
+        fn ($location) => mb_strtolower($location)
+    )
+    ->sort(SORT_NATURAL | SORT_FLAG_CASE)
+    ->values()
+    ->map(fn ($location) => [
+        'id' => $location,
+        'name' => $location,
+        'value' => $location,
+    ])
+    ->values()
+    ->toArray();
+
+// END: Company-wise Location Master
             if ($request->filled('location')) {
 
                 $location = mb_strtolower(
@@ -6693,7 +6869,42 @@ str_contains(
 
                 })->values();
             }
+// START: Company And Location-wise Job Title Master
 
+$masterJobs = $jobs
+    ->filter(
+        fn ($job) => ! empty($job['job_title'])
+    )
+    ->map(fn ($job) => [
+
+        'id' => $job['id'],
+
+        'name' => $job['job_title'],
+
+        'job_title' => $job['job_title'],
+
+        'job_id' => $job['job_id'],
+
+        'external_job_id' => $job['external_job_id'],
+
+        'job_source' => $job['job_source'],
+
+        'pipeline_id' => $job['pipeline_id'],
+    ])
+    ->unique(function ($job) {
+
+        return $job['job_source']
+            . '-'
+            . $job['id'];
+    })
+    ->sortBy(
+        'job_title',
+        SORT_NATURAL | SORT_FLAG_CASE
+    )
+    ->values()
+    ->toArray();
+
+// END: Company And Location-wise Job Title Master
             if ($request->filled('job_id')) {
 
                 $jobId = (int) $request->job_id;
@@ -6712,53 +6923,35 @@ str_contains(
             |--------------------------------------------------------------------------
             */
 
+            $perPage = (int)
+                $request->get(
+                    'per_page',
+                    10
+                );
+
+            $currentPage = (int)
+                $request->get(
+                    'page',
+                    1
+                );
+
             $paginatedJobs = new LengthAwarePaginator(
-                $mappingPage !== null
-                    ? $jobs->values()
-                    : $jobs->forPage($currentPage, $perPage)->values(),
-                $mappingPage !== null ? $mappingPage->total() : $jobs->count(),
+                $jobs
+                    ->slice(
+                        ($currentPage - 1)
+                        * $perPage,
+                        $perPage
+                    )
+                    ->values(),
+                $jobs->count(),
                 $perPage,
                 $currentPage,
                 [
                     'path' => $request->url(),
+
                     'query' => $request->query(),
                 ]
             );
-
-            if (! $requiresLocationForFilters) {
-                // Hydrate ATS locations only for records returned on this page.
-                $pageAtsIds = $paginatedJobs->getCollection()
-                    ->whereIn('job_source', [
-                        'ats_jobs_only',
-                        'ats_posted_workassist_job',
-                    ])
-                    ->pluck('job_id')
-                    ->filter()
-                    ->unique()
-                    ->all();
-
-                $pageAtsJobs = $atsJobsById->only($pageAtsIds)->keyBy('id');
-                $pageAtsJobs->loadMissing('jobLocation');
-
-                $paginatedJobs->setCollection(
-                    $paginatedJobs->getCollection()->map(function ($job) use ($pageAtsJobs) {
-                        if (in_array($job['job_source'], [
-                            'ats_jobs_only',
-                            'ats_posted_workassist_job',
-                        ], true)) {
-                            $localJob = $pageAtsJobs->get($job['job_id']);
-
-                            $job['job_location'] = ($localJob?->jobLocation ?? collect())
-                                ->pluck('city_name')
-                                ->filter()
-                                ->unique()
-                                ->implode(', ') ?: ($localJob?->job_location ?? $localJob?->location ?? null);
-                        }
-
-                        return $job;
-                    })
-                );
-            }
 
             /*
             |--------------------------------------------------------------------------
@@ -6766,18 +6959,12 @@ str_contains(
             |--------------------------------------------------------------------------
             */
 
-            $masterUsers = User::whereIn(
-                'id',
-                Pipeline::query()
-                    ->select('created_by')
-                    ->whereNotNull('created_by')
-                    ->whereIn(
-                        'id',
-                        JobPipelineMapping::query()
-                            ->where('status', 'active')
-                            ->select('pipeline_id')
-                    )
-            )
+          $masterUsers = User::query()
+    ->where(
+        'organization_id',
+        $user->organization_id ?? 1
+    )
+    ->where('status', 'active')
                 ->select(
                     'id',
                     'first_name',
@@ -6835,7 +7022,8 @@ str_contains(
                             ],
 
                             'pipelines' => $masterPipelines,
-                            'companies' => $masterCompanies,
+                            'companies' => $masterCompanies,'locations' => $masterLocations,
+'jobs' => $masterJobs,
                         ],
 
                         'jobs' => $paginatedJobs,

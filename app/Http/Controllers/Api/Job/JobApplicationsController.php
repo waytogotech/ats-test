@@ -103,7 +103,7 @@ if ($needsWorkassistApi) {
                 'first_name',
                 'last_name',
                 'email',
-                'mobile_number',
+                'mobile_number','status',
             ]);
             $selectedAtsUserIds = $organizationUsers
     ->pluck('id')
@@ -111,8 +111,11 @@ if ($needsWorkassistApi) {
     ->values()
     ->toArray();
 
-        $workassistRecruiters = $organizationUsers
-            ->map(fn ($recruiter) => [
+      $workassistRecruiters = $organizationUsers
+    ->filter(fn ($recruiter) =>
+        strtolower(trim((string) $recruiter->status)) === 'active'
+    )
+    ->map(fn ($recruiter) => [
                 'id' => $recruiter->id,
 
                 'name' => trim(
@@ -217,10 +220,6 @@ if ($needsWorkassistApi) {
             $externalJobIdsFilter = null;
         }
 
-        if ($request->job_source === 'workassist_job') {
-            $excludeExternalJobIdsFilter = $this->atsWorkassistJobMappingQuery()->where('sync_status', 'published')->whereNotNull('external_job_id')->pluck('external_job_id')->unique()->values()->all();
-        }
-
         if ($request->job_source === 'ats_jobs_only') {
             $externalJobIdsFilter = [-1];
         }
@@ -240,6 +239,7 @@ if ($needsWorkassistApi) {
             true
         ) ? 0 : null
     ),
+    'include_ats_posted' => $source === 'workassist_job',
 
     'external_job_ids' => $externalJobIdsFilter,
 
@@ -1396,25 +1396,28 @@ data_set(
     $owners = collect();
 
     if ($isSuperAdmin) {
+$owners = \App\Models\User::query()
 
-        $owners = \App\Models\User::query()
+    ->where(
+        'organization_id',
+        $request->user()->organization_id
+    )
 
-            ->where(
-                'organization_id',
-                $request->user()->organization_id
-            )
+    ->whereRaw(
+        'LOWER(TRIM(status)) = ?',
+        ['active']
+    )
 
-            ->orderBy('first_name')
+    ->orderBy('first_name')
 
-            ->get([
-                'id',
-                'first_name',
-                'last_name',
-                'email',
-                'mobile_number',
-            ]);
+    ->get([
+        'id',
+        'first_name',
+        'last_name',
+        'email',
+        'mobile_number',
+    ]);
     }
-
     /*
     |--------------------------------------------------------------------------
     | Application Status Master

@@ -7,6 +7,7 @@ use App\Imports\CandidatesImport;
 use App\Jobs\ExportCandidatesJob;
 use App\Models\AtsCommon\AtsJobMapping;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
+use App\Services\UserAvatarService;
 use App\Models\Candidates\Candidate;
 use App\Models\Candidates\CandidateFileProcess;
 use App\Models\Candidates\CandidatePipelineMapping;
@@ -31,6 +32,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
 
@@ -3020,7 +3022,12 @@ private function enrichWorkassistCandidateWithAtsPipeline(
     $candidate['job'] = [[
         'mapping_id' => $mapping->id,
         'job_id' => $mapping->job_id,
-        'external_job_id' => $mapping->external_job_id,
+      'external_job_id' => $mapping->external_job_id
+    ?: (
+        $mapping->job_source === 'ats_posted_workassist_job'
+            ? $publishedJobMappings->get($mapping->job_id)?->external_job_id
+            : null
+    ),
         'job_source' => $mapping->job_source,
         'job_title' => $mapping->job?->job_title,
         'pipeline_id' => $mapping->pipeline_id,
@@ -3104,13 +3111,15 @@ private function candidateListMasterData(
     };
 
     /* ATS masters: always use the complete visible ATS candidate dataset. */
-  $atsMasterCandidates = Candidate::with([
-        'professionalDetail',
-        'skills',
-    ])
-    ->where('organization_id', $user->organization_id ?? 1)
-    ->get();
-
+ $atsMasterCandidates = Candidate::with([
+    'professionalDetail:id,candidate_id,current_job_title',
+    'skills:id,candidate_id,skill_name',
+])
+->where('organization_id', $user->organization_id ?? 1)
+->get([
+    'id',
+    'current_location',
+]);
     $atsLocations = $atsMasterCandidates->pluck('current_location');
    
    
@@ -3283,7 +3292,12 @@ private function applyAtsCandidateFilters($query, Request $request): void
         $query->where(function ($q) use ($search) {
             $q->where('full_name', 'like', "%{$search}%")
                 ->orWhere('email', 'like', "%{$search}%")
-                ->orWhere('mobile_number', 'like', "%{$search}%")
+                ->when(
+    preg_match('/^[0-9]{10}$/D', $search) === 1,
+    function ($mobileQuery) use ($search) {
+        $mobileQuery->orWhere('mobile_number', '=', $search);
+    }
+)
                 ->orWhere('current_location', 'like', "%{$search}%")
                 ->orWhereHas('professionalDetail', function ($p) use ($search) {
                     $p->where('current_job_title', 'like', "%{$search}%")
@@ -3598,6 +3612,17 @@ private function atsPipelineFlagAndDetails($pipelineMapping): array
 */
 private function formatAtsCandidateListItem($candidate, $user, Request $request, string $jobSource, $pipelineStageId): array
 {
+    if (! $request->attributes->has('ats_candidates_has_work_mode')) {
+
+    $request->attributes->set(
+        'ats_candidates_has_work_mode',
+        Schema::hasColumn('ats_candidates', 'work_mode')
+    );
+}
+
+$hasWorkModeColumn = (bool) $request->attributes->get(
+    'ats_candidates_has_work_mode'
+);
     $experience = $candidate->professionalDetail?->total_experience;
 
     $experienceText = $experience
@@ -3671,7 +3696,11 @@ private function formatAtsCandidateListItem($candidate, $user, Request $request,
         'experience' => $this->notUpdated($experienceText),
 
         'location' => $this->notUpdated($candidate->current_location),
-        'work_mode' => $this->notUpdated(Schema::hasColumn('ats_candidates', 'work_mode') ? ($candidate->work_mode ?? null) : null),
+      'work_mode' => $this->notUpdated(
+    $hasWorkModeColumn
+        ? ($candidate->work_mode ?? null)
+        : null
+),
 
         'skills' => $candidate->skills?->pluck('skill_name')->filter()->values()->toArray() ?? [],
 
@@ -3741,7 +3770,7 @@ private function formatAtsCandidateListItem($candidate, $user, Request $request,
             }
         }
     }
-private function saveAdditionalProfessionalDetails(
+    private function saveAdditionalProfessionalDetails(
     Request $request,
     Candidate $candidate
 ): void {
@@ -3800,6 +3829,7 @@ private function saveAdditionalProfessionalDetails(
         }
     }
 }
+
 private function validationRules(Request $request): array
 {
     return [
@@ -3851,7 +3881,7 @@ private function validationRules(Request $request): array
     'required',
     'integer',
     'distinct',
-    \Illuminate\Validation\Rule::exists(
+    Rule::exists(
         'ats_master_entities',
         'id'
     )->where('type', 'compensation_benefits'),
@@ -4267,7 +4297,7 @@ private function syncCandidateApplication(
         return $location;
     }
 
- public function formDetails(Request $request, $id)
+public function formDetails(Request $request, $id)
 {
     try {
         $user = $request->user();
@@ -4277,13 +4307,13 @@ private function syncCandidateApplication(
         $isSuperAdmin = (int) $user->id === 1
             || $user->hasRole('super-admin');
 
-       $candidate = Candidate::with([
-    'professionalDetail',
-    'previousExperiences',
-    'skills',
-    'tags',
-    'resumes',
-])
+        $candidate = Candidate::with([
+            'professionalDetail',
+            'previousExperiences',
+            'skills',
+            'tags',
+            'resumes',
+        ])
             ->where('organization_id', $organizationId)
             ->where('id', $id)
             ->first();
@@ -4340,9 +4370,10 @@ private function syncCandidateApplication(
                 $professional?->expected_ctc_currency ?? 'INR',
             'expected_ctc_unit' =>
                 $professional?->expected_ctc_unit ?? 'LPA',
-            'preferred_location' =>
-                $professional?->preferred_location,
-                'variable_pay' =>
+     'preferred_location' =>
+    $professional?->preferred_location,
+
+'variable_pay' =>
     $professional?->variable_pay,
 
 'compensation_benefits' =>
@@ -4360,20 +4391,19 @@ private function syncCandidateApplication(
 'reason_for_job_change' =>
     $professional?->reason_for_job_change,
 
-'previous_experiences' =>
-    $candidate->previousExperiences
-        ->map(function ($item) {
-            return [
-                'id' => $item->id,
-                'company_name' => $item->company_name,
-                'job_title' => $item->job_title,
-                'experience' => $item->experience,
-            ];
-        })
-        ->values()
-        ->all(),
+'previous_experiences' => $candidate->previousExperiences
+    ->map(function ($item) {
+        return [
+            'id' => $item->id,
+            'company_name' => $item->company_name,
+            'job_title' => $item->job_title,
+            'experience' => $item->experience,
+        ];
+    })
+    ->values()
+    ->all(),
 
-            'source' => $candidate->source,
+'source' => $candidate->source,
             'current_job_status' => $candidate->current_job_status,
             'relocation_preference' =>
                 $candidate->relocation_preference,
@@ -4726,7 +4756,7 @@ public function store(Request $request)
                     'preferred_location' => $request->preferred_location,
                 ]
             );
-            $this->saveAdditionalProfessionalDetails($request, $candidate);
+              $this->saveAdditionalProfessionalDetails($request, $candidate);
             CandidateSkill::where('candidate_id', $candidate->id)->delete();
             foreach ($request->skills ?? [] as $skill) {
                 CandidateSkill::create(['candidate_id' => $candidate->id, 'skill_name' => $skill]);
@@ -4821,19 +4851,19 @@ if (! $request->hasFile('resume')) {
         ]);
 
         CandidateProfessionalDetail::create([
-    'candidate_id' => $candidate->id,
-    'current_job_title' => $request->current_job_title,
-    'current_company' => $request->current_company,
-    'total_experience' => $request->total_experience,
-    'relevant_experience' => $request->relevant_experience,
-    'highest_education' => $request->highest_education,
-    'expected_ctc' => $request->expected_ctc,
-    'expected_ctc_currency' => $request->expected_ctc_currency ?? 'INR',
-    'expected_ctc_unit' => $request->expected_ctc_unit ?? 'LPA',
-    'preferred_location' => $request->preferred_location,
-]);
+            'candidate_id' => $candidate->id,
+            'current_job_title' => $request->current_job_title,
+            'current_company' => $request->current_company,
+            'total_experience' => $request->total_experience,
+            'relevant_experience' => $request->relevant_experience,
+            'highest_education' => $request->highest_education,
+            'expected_ctc' => $request->expected_ctc,
+            'expected_ctc_currency' => $request->expected_ctc_currency ?? 'INR',
+            'expected_ctc_unit' => $request->expected_ctc_unit ?? 'LPA',
+            'preferred_location' => $request->preferred_location,
+        ]);
+          $this->saveAdditionalProfessionalDetails($request, $candidate);
 
-$this->saveAdditionalProfessionalDetails($request, $candidate);
 
         foreach ($request->skills ?? [] as $skill) {
             CandidateSkill::create([
@@ -5019,8 +5049,7 @@ public function update(Request $request, $id)
                 'preferred_location' => $request->preferred_location,
             ]
         );
-        $this->saveAdditionalProfessionalDetails($request, $candidate);
-
+  $this->saveAdditionalProfessionalDetails($request, $candidate);
 
         CandidateSkill::where('candidate_id', $candidate->id)->delete();
 
@@ -5115,867 +5144,104 @@ public function update(Request $request, $id)
         return response()->json(data_res(500, Config::get('api_messages.went_wrong'), null), 500);
     }
 }
-
-
-
-
-
-
-
-// public function show(Request $request, $id)
-// {
-//     try {
-//         $candidateSource = $this->normalizeCandidateSource(
-//             $request->input('candidate_source') ?: 'ats_candidate'
-//         );
-
-//         $validator = Validator::make(
-//             ['candidate_source' => $candidateSource],
-//             ['candidate_source' => 'required|in:ats_candidate,workassist_candidate']
-//         );
-
-//         if ($validator->fails()) {
-//             return response()->json(
-//                 data_res(201, Config::get('api_messages.invalid'), $validator->errors()),
-//                 201
-//             );
-//         }
-
-//         $user = $request->user();
-//         $organizationId = $user->organization_id ?? 1;
-//         $visibleUserIds = $this->visibleUserIds($user);
-
-//         // CV approval card: use the current decision for this exact candidate and job.
-//         $getCvApprovalCard = function () use ($request, $user, $organizationId, $candidateSource, $id) {
-//             $jobId = (int) $request->input('job_id');
-//             $jobSource = (string) $request->input('job_source');
-
-//             if ($jobId <= 0 || ! in_array($jobSource, ['ats_jobs_only', 'ats_posted_workassist_job'], true)) {
-//                 return null;
-//             }
-
-//             $query = \App\Models\Approval\AtsCandidateCvApproval::query()
-//                 ->with(['requester', 'reviewer'])
-//                 ->where('organization_id', $organizationId)
-//                 ->where('candidate_source', $candidateSource)
-//                 ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $id)
-//                 ->where('job_source', $jobSource)
-//                 ->where('job_id', $jobId);
-
-//             if ($request->filled('external_job_id')) {
-//                 $query->where('external_job_id', (int) $request->input('external_job_id'));
-//             }
-
-//             if ($request->filled('cv_approval_id')) {
-//                 $query->where('id', (int) $request->input('cv_approval_id'));
-//             }
-
-//             $isSuperAdmin = (int) $user->id === 1 || $user->hasRole('super-admin');
-//             if (! $isSuperAdmin) {
-//                 $hasPermission = \App\Models\Job\AtsJobInternalRecruiterResponsibility::query()
-//                     ->where('job_basic_detail_id', $jobId)
-//                     ->where('user_id', $user->id)
-//                     ->where('cv_approval', true)
-//                     ->exists();
-
-//                 if (! $hasPermission) {
-//                     $query->where('requested_by', $user->id);
-//                 }
-//             }
-
-//             $approval = $query->latest('updated_at')->latest('id')->first();
-//             if (! $approval) {
-//                 return null;
-//             }
-
-//             $formatPerson = static function ($person): ?array {
-//                 if (! $person) {
-//                     return null;
-//                 }
-//                 $name = trim(($person->first_name ?? '') . ' ' . ($person->last_name ?? ''));
-//                 $parts = preg_split('/\s+/', $name, -1, PREG_SPLIT_NO_EMPTY);
-//                 $initials = $parts ? strtoupper(mb_substr($parts[0], 0, 1) . (count($parts) > 1 ? mb_substr(end($parts), 0, 1) : '')) : null;
-//                 return [
-//                     'id' => $person->id,
-//                     'name' => $name ?: null,
-//                     'email' => $person->email ?? null,
-//                     'designation' => method_exists($person, 'getRoleNames') ? $person->getRoleNames()->values()->all() : [],
-//                     'profile_image' => $person->avatar_url ?? null,
-//                     'initials' => $initials,
-//                 ];
-//             };
-
-//             return [
-//                 'requested_by' => $formatPerson($approval->requester),
-//                 'requested_at' => $approval->requested_at,
-//                 'approved_by' => $formatPerson($approval->reviewer),
-//                 'reviewed_at' => $approval->reviewed_at,
-//                 'status' => $approval->status,
-//                 'remarks' => $approval->remarks,
-//                 'rejection_reason' => $approval->rejection_reason,
-//             ];
-//         };
-
-//         $initials = static fn ($name) => collect(preg_split('/\s+/', trim((string) $name)))
-//             ->filter()->take(2)->map(fn ($part) => mb_strtoupper(mb_substr($part, 0, 1)))->implode('');
-
-//         $slugify = static fn ($value) => $value
-//             ? \Illuminate\Support\Str::of((string) $value)->lower()->replace([' ', '/'], '_')->replaceMatches('/[^a-z0-9_]+/', '')->toString()
-//             : null;
-
-//         $formatCtc = static fn ($amount, $currency = 'INR', $unit = 'LPA') =>
-//             ($amount === null || $amount === '') ? null : trim($amount . ' ' . ($currency ?: 'INR') . ' ' . ($unit ?: 'LPA'));
-
-//         $parseNoticeDays = static function ($value) {
-//             if (! $value || ! preg_match('/(\d+)/', strtolower((string) $value), $m)) return null;
-//             $n = (int) $m[1];
-//             $text = strtolower((string) $value);
-//             if (str_contains($text, 'month')) return $n * 30;
-//             if (str_contains($text, 'week')) return $n * 7;
-//             return $n;
-//         };
-
-//         $parseExperience = static function ($value) {
-//             if ($value === null || $value === '') {
-//                 return ['years' => null, 'months' => null, 'display_value' => null];
-//             }
-
-//             if (is_numeric($value)) {
-//                 $number = (float) $value;
-//                 $years = (int) floor($number);
-//                 $months = (int) round(($number - $years) * 12);
-//                 return [
-//                     'years' => $years,
-//                     'months' => $months,
-//                     'display_value' => trim($years . ' Years ' . ($months ? $months . ' Months' : '')),
-//                 ];
-//             }
-
-//             $text = trim((string) $value);
-//             preg_match('/(\d+)\s*year/i', $text, $ym);
-//             preg_match('/(\d+)\s*month/i', $text, $mm);
-//             return [
-//                 'years' => isset($ym[1]) ? (int) $ym[1] : null,
-//                 'months' => isset($mm[1]) ? (int) $mm[1] : null,
-//                 'display_value' => $text,
-//             ];
-//         };
-
-//         $atsCandidateExists = Candidate::where('organization_id', $organizationId)
-//             ->where('id', $id)
-//             ->exists();
-
-//         if ($candidateSource === 'ats_candidate' && ! $atsCandidateExists) {
-//             return response()->json(data_res(404, 'ATS candidate not found.', null), 404);
-//         }
-
-//         if ($candidateSource === 'workassist_candidate' && $atsCandidateExists) {
-//             return response()->json(
-//                 data_res(201, 'Candidate not belong to requested candidate source.', [
-//                     'requested_candidate_source' => 'workassist_candidate',
-//                     'actual_candidate_source' => 'ats_candidate',
-//                 ]),
-//                 201
-//             );
-//         }
-
-//         $mappingQuery = CandidatePipelineMapping::with([
-//             'job:id,job_title,slug',
-//             'pipeline:id,name,description,is_default,status',
-//             'pipeline.activeStages:id,pipeline_id,name,slug,sort_order,is_required,status',
-//             'pipelineStage:id,pipeline_id,name,slug,sort_order,is_required,status',
-//             'creator:id,first_name,last_name,email',
-
-//             // Activity feed + notes (notes are stored as activity_type = note_added)
-//             'activities' => function ($q) {
-//                 $q->with([
-//                     'actor:id,first_name,last_name,email',
-//                     'fromStage:id,name,slug',
-//                     'toStage:id,name,slug',
-//                     'pipelineStage:id,name,slug',
-//                 ])->orderByDesc('occurred_at')->orderByDesc('id');
-//             },
-
-//             // Interview details
-//             'interviews' => function ($q) {
-//                 $q->with([
-//                     'pipelineStage:id,pipeline_id,name,slug,sort_order',
-//                     'interviewers.interviewer:id,first_name,last_name,email,avatar',
-//                     'feedbacks.interviewInterviewer',
-//                     'creator:id,first_name,last_name,email',
-//                     'updater:id,first_name,last_name,email',
-//                     'decisionMaker:id,first_name,last_name,email',
-//                 ])->orderByDesc('interview_date')
-//                   ->orderByDesc('start_time')
-//                   ->orderByDesc('id');
-//             },
-//         ])->where('status', 'active');
-
-//         if ($candidateSource === 'ats_candidate') {
-//             $mappingQuery->where('candidate_id', $id)
-//                 ->whereIn('candidate_source', ['ats_candidate', 'ats_registered']);
-//         } else {
-//             $mappingQuery->where('external_candidate_id', $id)
-//                 ->whereIn('candidate_source', ['workassist_candidate', 'workassist_registered']);
-//         }
-
-//         $pipelineMappings = $mappingQuery->latest('id')->get();
-
-//         $mapPipeline = static function ($mapping) {
-//             if (! $mapping) return null;
-//             return [
-//                 'mapping_id' => $mapping->id,
-//                 'candidate_id' => $mapping->candidate_id,
-//                 'external_candidate_id' => $mapping->external_candidate_id,
-//                 'candidate_source' => $mapping->candidate_source,
-//                 'pipeline' => $mapping->pipeline ? [
-//                     'id' => $mapping->pipeline->id,
-//                     'name' => $mapping->pipeline->name,
-//                     'description' => $mapping->pipeline->description,
-//                     'status' => $mapping->pipeline->status,
-//                     'is_default' => (bool) $mapping->pipeline->is_default,
-//                     'stages_count' => $mapping->pipeline->activeStages?->count() ?? 0,
-//                 ] : null,
-//                 'current_stage' => [
-//                     'id' => $mapping->pipelineStage?->id,
-//                     'name' => $mapping->pipelineStage?->name ?? $mapping->stage,
-//                     'short_code' => $mapping->pipelineStage?->slug,
-//                 ],
-//                 'aligned_job' => [
-//                     'job_id' => $mapping->job_id,
-//                     'external_job_id' => $mapping->external_job_id,
-//                     'job_source' => $mapping->job_source,
-//                     'job_title' => $mapping->job?->job_title,
-//                     'job_slug' => $mapping->job?->slug,
-//                 ],
-//                 'status' => $mapping->status,
-//                 'created_by' => [
-//                     'id' => $mapping->creator?->id,
-//                     'name' => trim(($mapping->creator?->first_name ?? '') . ' ' . ($mapping->creator?->last_name ?? '')) ?: null,
-//                     'email' => $mapping->creator?->email,
-//                 ],
-//             ];
-//         };
-
-//         $pipeline = [
-//             'is_aligned' => $pipelineMappings->isNotEmpty(),
-//             'mapping_count' => $pipelineMappings->count(),
-//             'current_mapping' => $mapPipeline($pipelineMappings->first()),
-//             'mappings' => $pipelineMappings->map(fn ($mapping) => $mapPipeline($mapping))->values()->toArray(),
-//         ];
-
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Pipeline Activity Feed, Notes and Interviews
-//         |--------------------------------------------------------------------------
-//         | These details are collected from all active mappings of the candidate.
-//         | Notes are stored in the same activity table with activity_type=note_added.
-//         */
-//         $formatActivity = static function ($activity) {
-//             return [
-//                 'id' => $activity->id,
-//                 'type' => $activity->activity_type,
-//                 'activity_type' => $activity->activity_type,
-//                 'title' => $activity->title,
-//                 'description' => $activity->description,
-//                 'subject_type' => $activity->subject_type,
-//                 'subject_id' => $activity->subject_id,
-//                 'pipeline_stage' => $activity->pipelineStage ? [
-//                     'id' => $activity->pipelineStage->id,
-//                     'name' => $activity->pipelineStage->name,
-//                     'slug' => $activity->pipelineStage->slug,
-//                 ] : null,
-//                 'from_stage' => $activity->fromStage ? [
-//                     'id' => $activity->fromStage->id,
-//                     'name' => $activity->fromStage->name,
-//                     'slug' => $activity->fromStage->slug,
-//                 ] : null,
-//                 'to_stage' => $activity->toStage ? [
-//                     'id' => $activity->toStage->id,
-//                     'name' => $activity->toStage->name,
-//                     'slug' => $activity->toStage->slug,
-//                 ] : null,
-//                 'metadata' => $activity->metadata,
-//                 'performed_by' => [
-//                     'id' => $activity->actor?->id,
-//                     'name' => trim(
-//                         ($activity->actor?->first_name ?? '') . ' ' .
-//                         ($activity->actor?->last_name ?? '')
-//                     ) ?: null,
-//                     'email' => $activity->actor?->email,
-//                     'type' => 'ats_user',
-//                 ],
-//                 'occurred_at' => $activity->occurred_at,
-//                 'created_on' => $activity->occurred_at
-//                     ? Carbon::parse($activity->occurred_at)->format('d M Y, h:i A')
-//                     : null,
-//                 'occurred_at_ago' => $activity->occurred_at
-//                     ? Carbon::parse($activity->occurred_at)->diffForHumans()
-//                     : null,
-//             ];
-//         };
-
-//         $formatInterview = static function ($interview) {
-//             $interviewers = $interview->interviewers
-//                 ? $interview->interviewers->map(function ($assigned) {
-//                     $internalUser = $assigned->interviewer;
-
-//                     return [
-//                         'id' => $assigned->id,
-//                         'interviewer_id' => $assigned->interviewer_id,
-//                         'interviewer_type' => $assigned->interviewer_type,
-//                         'name' => $assigned->interviewer_name
-//                             ?: trim(
-//                                 ($internalUser?->first_name ?? '') . ' ' .
-//                                 ($internalUser?->last_name ?? '')
-//                             ),
-//                         'email' => $assigned->interviewer_email
-//                             ?: $internalUser?->email,
-//                         'profile_image' => $internalUser?->avatar_url
-//                             ?? $internalUser?->avatar,
-//                         'company' => $assigned->company,
-//                         'designation' => $assigned->designation,
-//                         'role_in_interview' => $assigned->role_in_interview,
-//                         'status' => $assigned->status,
-//                     ];
-//                 })->values()->toArray()
-//                 : [];
-
-//             return [
-//                 'id' => $interview->id,
-//                 'candidate_pipeline_mapping_id' => $interview->candidate_pipeline_mapping_id,
-//                 'candidate_id' => $interview->candidate_id,
-//                 'external_candidate_id' => $interview->external_candidate_id,
-//                 'candidate_source' => $interview->candidate_source,
-//                 'job_id' => $interview->job_id,
-//                 'external_job_id' => $interview->external_job_id,
-//                 'job_source' => $interview->job_source,
-//                 'pipeline_id' => $interview->pipeline_id,
-//                 'pipeline_stage_id' => $interview->pipeline_stage_id,
-//                 'pipeline_stage' => $interview->pipelineStage ? [
-//                     'id' => $interview->pipelineStage->id,
-//                     'name' => $interview->pipelineStage->name,
-//                     'slug' => $interview->pipelineStage->slug,
-//                     'sort_order' => $interview->pipelineStage->sort_order,
-//                 ] : null,
-//                 'interview_title' => $interview->interview_title,
-//                 'description' => $interview->description,
-//                 'interview_type' => $interview->interview_type,
-//                 'interview_type_name' => match ($interview->interview_type) {
-//                     'video_call' => 'Video Call',
-//                     'phone_call' => 'Phone Call',
-//                     'on_site' => 'On-site',
-//                     'other' => 'Other',
-//                     default => $interview->interview_type
-//                         ? ucfirst(str_replace('_', ' ', $interview->interview_type))
-//                         : null,
-//                 },
-//                 'interview_date' => $interview->interview_date?->format('Y-m-d'),
-//                 'interview_date_display' => $interview->interview_date?->format('d M Y'),
-//                 'start_time' => $interview->start_time,
-//                 'end_time' => $interview->end_time,
-//                 'time_display' => $interview->start_time
-//                     ? Carbon::parse($interview->start_time)->format('h:i A') .
-//                         ($interview->end_time
-//                             ? ' - ' . Carbon::parse($interview->end_time)->format('h:i A')
-//                             : '')
-//                     : null,
-//                 'duration_minutes' => $interview->duration_minutes,
-//                 'time_zone' => $interview->time_zone,
-//                 'interviewer_added' => (bool) $interview->interviewer_added,
-//                 'interviewer_display' => $interview->interviewer_display,
-//                 'interviewers_count' => count($interviewers),
-//                 'interviewers' => $interviewers,
-//                 'meeting_link_added' => (bool) $interview->meeting_link_added,
-//                 'meeting_link_type' => $interview->meeting_link_type,
-//                 'meeting_link' => $interview->meeting_link,
-//                 'meeting_link_display' => $interview->meeting_link_display,
-//                 'location_added' => (bool) $interview->location_added,
-//                 'location' => $interview->location,
-//                 'location_display' => $interview->location_display,
-//                 'candidate_calendar_invite' => (bool) $interview->candidate_calendar_invite,
-//                 'interviewer_calendar_invite' => (bool) $interview->interviewer_calendar_invite,
-//                 'candidate_note' => $interview->candidate_note,
-//                 'status' => $interview->status,
-//                 'status_name' => match ($interview->status) {
-//                     'scheduled' => 'Scheduled',
-//                     'in_progress' => 'In Progress',
-//                     'completed' => 'Completed',
-//                     'cancelled' => 'Cancelled',
-//                     'rescheduled' => 'Rescheduled',
-//                     'no_show' => 'No Show',
-//                     default => $interview->status
-//                         ? ucfirst(str_replace('_', ' ', $interview->status))
-//                         : null,
-//                 },
-//                 'result' => $interview->result,
-//                 'decision_note' => $interview->decision_note,
-//                 'decision_at' => $interview->decision_at,
-//                 'feedbacks_count' => $interview->feedbacks?->count() ?? 0,
-//                 'feedbacks' => $interview->feedbacks?->values()->toArray() ?? [],
-//                 'created_at' => $interview->created_at,
-//                 'updated_at' => $interview->updated_at,
-//             ];
-//         };
-
-//         $mappingActivities = $pipelineMappings
-//             ->flatMap(fn ($mapping) => $mapping->activities ?? collect())
-//             ->sortByDesc(fn ($activity) => $activity->occurred_at ?? $activity->created_at)
-//             ->values();
-
-//         $activityFeed = $mappingActivities
-//             ->map(fn ($activity) => $formatActivity($activity))
-//             ->values()
-//             ->toArray();
-
-//         $notes = $mappingActivities
-//             ->where('activity_type', 'note_added')
-//             ->map(function ($activity) {
-//                 return [
-//                     'id' => $activity->id,
-//                     'note' => $activity->description,
-//                     'pipeline_stage' => $activity->pipelineStage ? [
-//                         'id' => $activity->pipelineStage->id,
-//                         'name' => $activity->pipelineStage->name,
-//                         'slug' => $activity->pipelineStage->slug,
-//                     ] : null,
-//                     'created_by' => [
-//                         'id' => $activity->actor?->id,
-//                         'name' => trim(
-//                             ($activity->actor?->first_name ?? '') . ' ' .
-//                             ($activity->actor?->last_name ?? '')
-//                         ) ?: null,
-//                         'email' => $activity->actor?->email,
-//                     ],
-//                     'created_on' => $activity->occurred_at
-//                         ? Carbon::parse($activity->occurred_at)->format('d M Y, h:i A')
-//                         : null,
-//                     'created_at' => $activity->occurred_at,
-//                     'created_at_ago' => $activity->occurred_at
-//                         ? Carbon::parse($activity->occurred_at)->diffForHumans()
-//                         : null,
-//                 ];
-//             })
-//             ->values()
-//             ->toArray();
-
-//         $interviewItems = $pipelineMappings
-//             ->flatMap(fn ($mapping) => $mapping->interviews ?? collect())
-//             ->unique('id')
-//             ->sortByDesc(function ($interview) {
-//                 return sprintf(
-//                     '%s %s %010d',
-//                     $interview->interview_date?->format('Y-m-d') ?? '',
-//                     $interview->start_time ?? '',
-//                     $interview->id
-//                 );
-//             })
-//             ->map(fn ($interview) => $formatInterview($interview))
-//             ->values()
-//             ->toArray();
-
-//         if ($candidateSource === 'workassist_candidate') {
-//             $response = Http::timeout(30)
-//                 ->connectTimeout(8)
-//                 ->retry(1, 500)
-//                 ->withHeaders([
-//                     'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
-//                     'Accept' => 'application/json',
-//                 ])
-//                 ->post(
-//                     rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job-seekers-preview',
-//                     ['job_seeker_id' => $id, 'candidate_source' => 'workassist_candidate']
-//                 );
-
-//             if (! $response->successful()) {
-//                 return response()->json(
-//                     data_res($response->status(), 'Unable to fetch Workassist job seeker details.', null),
-//                     $response->status()
-//                 );
-//             }
-
-//             $body = $response->json();
-//             $data = data_get($body, 'data');
-
-//             if (! is_array($data)) {
-//                 return response()->json(data_res(404, 'Workassist candidate not found.', null), 404);
-//             }
-
-//             $data['pipeline'] = $pipeline;
-
-//             // Fill already-existing candidate preview sections.
-//             $data['interviews'] = $interviewItems;
-//             $data['notes'] = $notes;
-//             $data['activity_feed'] = $activityFeed;
-
-//             data_set($data, 'tab_counts.interviews', count($interviewItems));
-//             data_set($data, 'tab_counts.notes', count($notes));
-//             data_set($data, 'tab_counts.activities', count($activityFeed));
-
-//             data_set($data, 'permissions.can_change_stage', $pipeline['is_aligned']);
-//             if ($request->filled('job_id') && $request->filled('job_source')) {
-//                 $data['approval_card'] = $getCvApprovalCard();
-//             }
-
-//             data_set($body, 'data', $data);
-
-//             return response()->json($body, $response->status());
-//         }
-
-//         $candidate = Candidate::with([
-//                 'professionalDetail', 'skills', 'tags', 'resumes',
-//                 'creator:id,first_name,last_name,email',
-//             ])
-//             ->where('organization_id', $organizationId)
-//             ->where('id', $id)
-//             ->first();
-
-//         if (! $candidate) {
-//             return response()->json(data_res(404, 'ATS candidate not found.', null), 404);
-//         }
-
-//         $professional = $candidate->professionalDetail;
-//         $latestResume = $candidate->resumes?->sortByDesc('id')->first();
-//         $skills = $candidate->skills?->pluck('skill_name')->filter()->unique()->values()->toArray() ?? [];
-//         $isOwner = (int) $candidate->created_by === (int) $user->id;
-//         $ownershipEvents = collect(\App\Services\AuditLogService::getEntityLog((int) $candidate->organization_id, 'candidates', 'candidate', (int) $candidate->id)['activity_logs'] ?? [])->reverse()->values();
-//         $lastOwnershipUpdate = $ownershipEvents->firstWhere('action', 'updated');
-//         $creatorName = trim(($candidate->creator?->first_name ?? '') . ' ' . ($candidate->creator?->last_name ?? '')) ?: null;
-//         $experience = $parseExperience($professional?->total_experience);
-//         $noticeDays = $parseNoticeDays($candidate->notice_period);
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS Activity Feed, Notes and Interviews
-//         |--------------------------------------------------------------------------
-//         | Already prepared above from candidate pipeline mappings.
-//         */
-
-//         $applications = collect();
-//         $applicationTable = null;
-//         foreach (['ats_job_platform_applied_application', 'ats_job_platform_applied_applications'] as $table) {
-//             if (Schema::hasTable($table)) {
-//                 $applicationTable = $table;
-//                 break;
-//             }
-//         }
-
-//         if ($applicationTable) {
-//             $candidateColumn = null;
-//             foreach (['candidate_id', 'ats_candidate_id', 'job_seeker_id'] as $column) {
-//                 if (Schema::hasColumn($applicationTable, $column)) {
-//                     $candidateColumn = $column;
-//                     break;
-//                 }
-//             }
-
-//             if ($candidateColumn) {
-//                 $rows = DB::table($applicationTable)
-//                     ->where($candidateColumn, $candidate->id)
-//                     ->orderByDesc('id')
-//                     ->get();
-
-//                 $jobs = JobBasicDetail::whereIn('id', $rows->pluck('job_id')->filter()->unique())
-//                     ->get(['id', 'job_title', 'slug'])
-//                     ->keyBy('id');
-
-//                 $applications = $rows->map(function ($row) use ($jobs, $pipelineMappings) {
-//                     $jobId = $row->job_id ?? null;
-//                     $job = $jobId ? $jobs->get($jobId) : null;
-//                     $mapping = $pipelineMappings->first(fn ($item) => (int) $item->job_id === (int) $jobId);
-//                     return [
-//                         'id' => $row->id ?? null,
-//                         'job' => ['id' => $jobId, 'title' => $job?->job_title],
-//                         'applied_on' => ! empty($row->created_at) ? Carbon::parse($row->created_at)->format('d M Y') : null,
-//                         'status' => [
-//                             'id' => $row->application_status_id ?? $row->status_id ?? null,
-//                             'code' => $row->status_short_code ?? null,
-//                             'label' => $row->status_name ?? $row->stage ?? $row->status ?? null,
-//                         ],
-//                         'pipeline' => $mapping ? ['id' => $mapping->pipeline?->id, 'name' => $mapping->pipeline?->name] : null,
-//                         'current_stage' => $mapping ? [
-//                             'id' => $mapping->pipelineStage?->id,
-//                             'name' => $mapping->pipelineStage?->name ?? $mapping->stage,
-//                             'short_code' => $mapping->pipelineStage?->slug,
-//                         ] : null,
-//                         'match_percentage' => null,
-//                     ];
-//                 })->values();
-//             }
-//         }
-
-//         $resumeFilePath = $latestResume?->file_path;
-
-//         if (! empty($resumeFilePath)
-//             && ! str_starts_with($resumeFilePath, 'https://ats.workassist.tech/storage/')
-//             && ! filter_var($resumeFilePath, FILTER_VALIDATE_URL)) {
-//             $resumeFilePath = 'https://ats.workassist.tech/storage/'
-//                 . ltrim($resumeFilePath, '/');
-//         }
-
-//         $resumeItems = [];
-//         if ($latestResume) {
-//             $size = $latestResume->file_size;
-//             $resumeItems[] = [
-//                 'id' => $latestResume->id,
-//                 'document_type' => 'resume',
-//                 'file_name' => $latestResume->file_name,
-//                 'file_url' => $resumeFilePath,
-//                 'preview_url' => $resumeFilePath,
-//                 'download_url' => $resumeFilePath,
-//                 'file_type' => $latestResume->file_type,
-//                 'file_size_bytes' => $size,
-//                 'file_size_display' => $size ? ($size >= 1048576 ? round($size / 1048576, 2) . ' MB' : round($size / 1024, 2) . ' KB') : null,
-//                 'uploaded_on' => $latestResume->created_at?->format('d M Y, h:i A'),
-//                 'ai_parsing' => [
-//                     'is_parsed' => (bool) $latestResume->is_ai_parsed,
-//                     'status' => $latestResume->ai_parse_status,
-//                     'confidence' => $latestResume->ai_confidence,
-//                     'summary' => $latestResume->ai_summary,
-//                     'parsed_on' => null,
-//                 ],
-//             ];
-//         }
-
-//         $progressValues = [
-//             'profile_image' => 0,
-//             'basic_details' => ($candidate->full_name || $candidate->email || $candidate->mobile_number) ? 5 : 0,
-//             'resume' => $latestResume ? 10 : 0,
-//             'summary' => $candidate->notes ? 10 : 0,
-//             'education' => $professional?->highest_education ? 10 : 0,
-//             'certifications' => 0,
-//             'employment' => ($professional?->current_job_title || $professional?->current_company) ? 10 : 0,
-//             'personal_details' => ($candidate->gender || $candidate->date_of_birth || $candidate->current_location || $candidate->linkedin_profile || $candidate->relocation_preference) ? 15 : 0,
-//             'professional_details' => $professional ? 15 : 0,
-//             'preferred_job' => $professional?->preferred_location ? 10 : 0,
-//         ];
-//         $completion = min(array_sum($progressValues), 100);
-//         $breakdown = collect($progressValues)->mapWithKeys(fn ($value, $key) => [
-//             $key => ['percentage' => $value, 'is_completed' => $value > 0],
-//         ])->toArray();
-
-//         $currentCtc = [
-//             'amount' => $candidate->current_ctc,
-//             'currency' => $candidate->current_ctc_currency ?: 'INR',
-//             'unit' => $candidate->current_ctc_unit ?: 'LPA',
-//             'display_value' => $formatCtc($candidate->current_ctc, $candidate->current_ctc_currency, $candidate->current_ctc_unit),
-//         ];
-//         $expectedCtc = [
-//             'amount' => $professional?->expected_ctc,
-//             'currency' => $professional?->expected_ctc_currency ?: 'INR',
-//             'unit' => $professional?->expected_ctc_unit ?: 'LPA',
-//             'display_value' => $formatCtc($professional?->expected_ctc, $professional?->expected_ctc_currency, $professional?->expected_ctc_unit),
-//         ];
-
-//         $data = [
-//             'id' => $candidate->id,
-//             'candidate_source' => 'ats_candidate',
-//             'registration' => [
-//                 'is_ats_registered' => true,
-//                 'is_workassist_registered' => false,
-//             ],
-//             'permissions' => [
-//                 'can_edit' => $isOwner || (int) $user->id === 1 || $user->hasRole('super-admin'),
-//                 'can_change_stage' => $pipeline['is_aligned'],
-//                 'can_schedule_interview' => true,
-//                 'can_download_resume' => (bool) $latestResume,
-//                 'can_preview_resume' => (bool) $latestResume,
-//                 'can_assign_owner' => $isOwner,
-//             ],
-//             'header' => [
-//                 'full_name' => $candidate->full_name,
-//                 'profile_image_url' => null,
-//                 'initials' => $initials($candidate->full_name),
-//                 'status' => ['code' => $candidate->status, 'label' => $candidate->status ? ucfirst($candidate->status) : null],
-//                 'current_job_title' => $professional?->current_job_title,
-//                 'current_company' => $professional?->current_company,
-//                 'email' => $candidate->email,
-//                 'mobile_number' => trim(($candidate->mobile_country_code ?? '') . ' ' . ($candidate->mobile_number ?? '')) ?: null,
-//                 'location' => ['city' => $candidate->current_location, 'state' => null, 'country' => null, 'display_value' => $candidate->current_location],
-//                 'total_experience' => $experience,
-//                 'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
-//                 'current_ctc' => $currentCtc,
-//                 'key_skills' => $skills,
-//                 'profile_completion' => ['percentage' => $completion, 'label' => $completion . '% Complete'],
-//                 'match' => ['percentage' => null, 'label' => null, 'status' => null, 'matched_job_id' => null],
-//             ],
-//             'candidate_information' => [
-//                 'source' => ['code' => $slugify($candidate->source ?: 'ats'), 'label' => $candidate->source ?: 'ATS'],
-//                 'source_type' => ['code' => 'ats', 'label' => 'ATS'],
-//                 'added_by' => ['id' => $candidate->creator?->id, 'name' => $creatorName, 'email' => $candidate->creator?->email],
-//                 'owner' => ['id' => $candidate->creator?->id, 'name' => $creatorName, 'email' => $candidate->creator?->email],
-//                 'created_on' => $candidate->created_at?->format('d M Y, h:i A'),
-//                 'last_updated_on' => $candidate->updated_at?->format('d M Y, h:i A'),
-//                 'last_updated_by' => $lastOwnershipUpdate ? ['id' => $lastOwnershipUpdate['ats_user_id'] ?? null, 'name' => $lastOwnershipUpdate['actor_name'] ?? null] : null,
-//                 'last_update_source' => data_get($lastOwnershipUpdate, 'data.source'),
-//                 'ownership_audit_logs' => $ownershipEvents->all(),
-//                 'last_updated_ago' => $candidate->updated_at?->diffForHumans(),
-//             ],
-//             'tab_counts' => [
-//                 'applications' => $applications->count(),
-//                 'interviews' => count($interviewItems),
-//                 'assessments' => 0,
-//                 'documents' => count($resumeItems),
-//                 'notes' => count($notes),
-//                 'activities' => count($activityFeed),
-//             ],
-//             'summary_about' => ['summary' => $candidate->notes],
-//             'personal_details' => [
-//                 'date_of_birth' => $candidate->date_of_birth?->format('d-m-Y'),
-//                 'gender' => $candidate->gender,
-//                 'marital_status' => null,
-//                 'nationality' => null,
-//                 'identification' => ['aadhar_number' => null, 'pan_number' => null],
-//                 'address' => [
-//                     'address_line_1' => $candidate->current_location,
-//                     'address_line_2' => null,
-//                     'city' => $candidate->current_location,
-//                     'state' => null,
-//                     'country' => null,
-//                     'pincode' => null,
-//                     'display_value' => $candidate->current_location,
-//                 ],
-//                 'alternate_contact' => ['email' => null, 'mobile_number' => null],
-//                 'languages' => [],
-//                 'linkedin_url' => $candidate->linkedin_profile,
-//                 'relocation_preference' => $candidate->relocation_preference,
-//             ],
-//             'professional_details' => [
-//                 'employment_status' => ['code' => $slugify($candidate->current_job_status), 'label' => $candidate->current_job_status],
-//                 'current_job_title' => $professional?->current_job_title,
-//                 'current_company' => $professional?->current_company,
-//                 'total_experience' => $experience,
-//                 'industry' => null,
-//                 'functional_area' => null,
-//                 'work_mode' => Schema::hasColumn('ats_candidates', 'work_mode') ? ($candidate->work_mode ?? null) : null,
-//                 'job_type' => null,
-//                 'current_ctc' => $currentCtc,
-//                 'expected_ctc' => $expectedCtc,
-//                 'notice_period' => ['days' => $noticeDays, 'display_value' => $candidate->notice_period],
-//                 'key_skills' => $skills,
-//             ],
-//             'competencies' => [
-//                 'work_level' => null,
-//                 'core_strengths' => [],
-//                 'leadership_strengths' => [],
-//                 'role_based_strengths' => [],
-//             ],
-//             'education' => $professional?->highest_education ? [[
-//                 'id' => null,
-//                 'qualification' => $professional->highest_education,
-//                 'course' => null,
-//                 'specialization' => null,
-//                 'university' => null,
-//                 'institution' => null,
-//                 'passing_year' => null,
-//                 'course_type' => null,
-//             ]] : [],
-//             'certifications' => [],
-//             'employment_history' => ($professional?->current_job_title || $professional?->current_company) ? [[
-//                 'id' => null,
-//                 'job_title' => $professional?->current_job_title,
-//                 'company_name' => $professional?->current_company,
-//                 'start_date' => null,
-//                 'end_date' => null,
-//                 'is_current' => true,
-//                 'duration' => $experience,
-//                 'location' => ['city' => $candidate->current_location, 'state' => null, 'country' => null, 'display_value' => $candidate->current_location],
-//                 'description' => null,
-//             ]] : [],
-//             'preferred_job' => [
-//                 'industries' => [],
-//                 'functional_areas' => [],
-//                 'job_roles' => [],
-//                 'locations' => $professional?->preferred_location ? [$professional->preferred_location] : [],
-//                 'expected_ctc' => [
-//                     'minimum' => null,
-//                     'maximum' => $professional?->expected_ctc,
-//                     'currency' => $professional?->expected_ctc_currency ?: 'INR',
-//                     'unit' => $professional?->expected_ctc_unit ?: 'LPA',
-//                     'display_value' => $expectedCtc['display_value'],
-//                 ],
-//                 'job_types' => [],
-//                 'work_modes' => [],
-//                 'preferred_shifts' => [],
-//             ],
-//             'applications' => $applications->toArray(),
-//             'interviews' => $interviewItems,
-//             'assessments' => [],
-//             'documents' => ['count' => count($resumeItems), 'items' => $resumeItems],
-//             'notes' => $notes,
-//             'activity_feed' => $activityFeed,
-//             'pipeline' => $pipeline,
-//             'profile_completion' => [
-//                 'percentage' => $completion,
-//                 'breakdown' => $breakdown,
-//                 'last_updated_ago' => $candidate->updated_at?->diffForHumans(),
-//             ],
-//             'created_at' => $candidate->created_at,
-//             'updated_at' => $candidate->updated_at,
-//         ];
-
-//         // Optional requested job details; existing candidate response stays unchanged.
-//         if ($request->filled('job_id') && $request->filled('job_source')) {
-//             $requestedJobId = (int) $request->input('job_id');
-//             $requestedJobSource = (string) $request->input('job_source');
-//             $data['job_details'] = null;
-
-//             if ($requestedJobId > 0 && in_array($requestedJobSource, [
-//                 'ats_jobs_only', 'ats_posted_workassist_job', 'workassist_job',
-//             ], true)) {
-//                 $jobPreviewRequest = $request->duplicate();
-//                 $jobPreviewRequest->merge([
-//                     'job_id' => $requestedJobId,
-//                     'job_source' => $requestedJobSource,
-//                 ]);
-
-//                 $jobPreviewResponse = (new \App\Http\Controllers\Api\Job\JobDetailsController())
-//                     ->job_preview($jobPreviewRequest, $requestedJobId);
-
-//                 $jobPreviewBody = $jobPreviewResponse->getData(true);
-//                 if ($jobPreviewResponse->getStatusCode() === 200
-//                     && (int) ($jobPreviewBody['status'] ?? 0) === 200) {
-//                     $jobPreviewData = $jobPreviewBody['data'] ?? null;
-//                     if (is_array($jobPreviewData)) {
-//                         $jobPipelineId = data_get($jobPreviewData, 'pipeline_id')
-//                             ?? data_get($jobPreviewData, 'pipeline.pipeline_id');
-//                         $data['job_details'] = [
-//                             'job_title' => data_get($jobPreviewData, 'job_title'),
-//                             'job_location' => data_get($jobPreviewData, 'job_location'),
-//                             'slug' => data_get($jobPreviewData, 'slug'),
-//                             'created_at' => data_get($jobPreviewData, 'created_at'),
-//                             'created_by' => data_get($jobPreviewData, 'created_by_user'),
-//                             'ctc' => data_get($jobPreviewData, 'ctc_text'),
-//                             'experience' => data_get($jobPreviewData, 'experience'),
-//                             'company_module' => data_get($jobPreviewData, 'company_module'),
-//                             'pipeline_name' => $jobPipelineId
-//                                 ? Pipeline::where('id', $jobPipelineId)->value('name')
-//                                 : null,
-//                         ];
-//                     }
-//                 }
-//             }
-//         }
-
-//         if ($request->filled('job_id') && $request->filled('job_source')) {
-//             $data['approval_card'] = $getCvApprovalCard();
-//         }
-
-//         return response()->json(data_res(200, 'Candidate details fetched successfully', $data), 200);
-
-//     } catch (Exception $e) {
-//         Log::error('Candidate detail error: ' . $e->getMessage(), [
-//             'line' => $e->getLine(),
-//             'file' => $e->getFile(),
-//         ]);
-
-//         return response()->json(
-//             data_res(500, Config::get('api_messages.went_wrong'), null),
-//             500
-//         );
-//     }
-// }
+private function applyPreviewPagination(
+    array $data,
+    Request $request,
+    int $page,
+    int $perPage,
+    array $paginatedTotals = []
+): array {
+    $sections = [
+        'applications' => 'applications',
+        'interviews' => 'interviews',
+        'assessments' => 'assessments',
+        'documents' => 'documents.items',
+        'notes' => 'notes',
+        'activities' => 'activity_feed',
+        'work_management' => 'work_management.tasks',
+    ];
+
+    $pagination = [];
+
+    foreach ($sections as $section => $path) {
+
+        $items = data_get($data, $path);
+
+        if (! is_array($items)) {
+            continue;
+        }
+
+        $items = collect($items)->values();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Already database-paginated sections
+        |--------------------------------------------------------------------------
+        */
+
+        if (array_key_exists($section, $paginatedTotals)) {
+
+            $total = (int) $paginatedTotals[$section];
+
+            $pageItems = $items;
+
+        } else {
+
+            $total = $items->count();
+
+            $pageItems = $items
+                ->forPage($page, $perPage)
+                ->values();
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Same Laravel paginator as candidate listing
+        |--------------------------------------------------------------------------
+        */
+
+        $paginator = new LengthAwarePaginator(
+            $pageItems,
+            $total,
+            $perPage,
+            $page,
+            [
+                'path' => $request->url(),
+                'query' => array_merge(
+                    $request->query(),
+                    $request->only([
+                        'candidate_source',
+                        'job_seeker_id',
+                        'job_id',
+                        'job_source',
+                        'external_job_id',
+                        'cv_approval_id',
+                    ]),
+                    [
+                        'per_page' => $perPage,
+                    ]
+                ),
+            ]
+        );
+
+        $paginationData = $paginator->toArray();
+
+        // Existing response arrays remain unchanged in structure.
+        unset($paginationData['data']);
+
+        $pagination[$section] = $paginationData;
+
+        data_set(
+            $data,
+            $path,
+            $paginator->items()
+        );
+    }
+
+    $data['pagination'] = $pagination;
+
+    return $data;
+}
 
 public function show(Request $request, $id)
 {
@@ -5985,20 +5251,30 @@ public function show(Request $request, $id)
         );
 
         $validator = Validator::make(
-            ['candidate_source' => $candidateSource],
-            ['candidate_source' => 'required|in:ats_candidate,workassist_candidate']
-        );
+    [
+        'candidate_source' => $candidateSource,
+        'page' => $request->input('page'),
+        'per_page' => $request->input('per_page'),
+    ],
+    [
+        'candidate_source' => 'required|in:ats_candidate,workassist_candidate',
+        'page' => 'nullable|integer|min:1',
+        'per_page' => 'nullable|integer|min:1',
+    ]
+);
 
-        if ($validator->fails()) {
-            return response()->json(
-                data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
-                422
-            );
-        }
+      if ($validator->fails()) {
+    return response()->json(
+        data_res(422, Config::get('api_messages.invalid'), $validator->errors()),
+        422
+    );
+}
+$previewPage = (int) ($request->input('page') ?? 1);
+$previewPerPage = (int) ($request->input('per_page') ?? 20);
 
-        $user = $request->user();
-        $organizationId = $user->organization_id ?? 1;
-        $visibleUserIds = $this->visibleUserIds($user);
+$user = $request->user();
+$organizationId = $user->organization_id ?? 1;
+$visibleUserIds = $this->visibleUserIds($user);
 
         // CV approval card: use the current decision for this exact candidate and job.
        // START: APPROVAL QUERY SECTION
@@ -6092,7 +5368,8 @@ if (! $hasPermission && ! $isJobCreator) {
                     'name' => $name ?: null,
                     'email' => $person->email ?? null,
                     'designation' => method_exists($person, 'getRoleNames') ? $person->getRoleNames()->values()->all() : [],
-                    'profile_image' => $person->avatar_url ?? null,
+                   'profile_image' => app(UserAvatarService::class)
+    ->cachedAvatarUrl($person),
                     'initials' => $initials,
                 ];
             };
@@ -6211,9 +5488,28 @@ if (! $hasPermission && ! $isJobCreator) {
                 ->whereIn('candidate_source', ['workassist_candidate', 'workassist_registered']);
         }
 
-        $pipelineMappings = $mappingQuery->latest('id')->get();
+       $pipelineMappings = $mappingQuery->latest('id')->get();
 
-        $mapPipeline = static function ($mapping) {
+$publishedJobMappings = AtsJobMapping::query()
+    ->whereIn(
+        DB::raw('LOWER(TRIM(external_platform))'),
+        ['workassist', 'workasssit']
+    )
+    ->where('sync_status', 'published')
+    ->whereNotNull('external_job_id')
+    ->whereIn(
+        'ats_job_id',
+        $pipelineMappings->where(
+            'job_source',
+            'ats_posted_workassist_job'
+        )->pluck('job_id')->filter()->unique()
+    )
+    ->orderByDesc('id')
+    ->get()
+    ->unique('ats_job_id')
+    ->keyBy('ats_job_id');
+
+$mapPipeline = static function ($mapping) use ($publishedJobMappings) {
             if (! $mapping) return null;
             return [
                 'mapping_id' => $mapping->id,
@@ -6324,8 +5620,9 @@ if (! $hasPermission && ! $isJobCreator) {
                             ),
                         'email' => $assigned->interviewer_email
                             ?: $internalUser?->email,
-                        'profile_image' => $internalUser?->avatar_url
-                            ?? $internalUser?->avatar,
+                        'profile_image' => $internalUser
+    ? app(UserAvatarService::class)->cachedAvatarUrl($internalUser)
+    : null,
                         'company' => $assigned->company,
                         'designation' => $assigned->designation,
                         'role_in_interview' => $assigned->role_in_interview,
@@ -6475,10 +5772,15 @@ if (! $hasPermission && ! $isJobCreator) {
                     'authkey' => env('WORKASSIST_ATS_AUTH_KEY', 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'),
                     'Accept' => 'application/json',
                 ])
-                ->post(
-                    rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job-seekers-preview',
-                    ['job_seeker_id' => $id, 'candidate_source' => 'workassist_candidate']
-                );
+               ->post(
+    rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job-seekers-preview',
+    [
+        'job_seeker_id' => $id,
+        'candidate_source' => 'workassist_candidate',
+       'page' => $previewPage,
+'per_page' => $previewPerPage,
+    ]
+);
 
             if (! $response->successful()) {
                 return response()->json(
@@ -6516,11 +5818,51 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
 
 // END: APPROVAL QUERY SECTION
 
-            $data['work_management'] = $this->candidateWorkManagement((int) $organizationId, $candidateSource, (int) $id);
+           $data['work_management'] = $this->candidateWorkManagement(
+    (int) $organizationId,
+    $candidateSource,
+    (int) $id,
+    $previewPage,
+    $previewPerPage
+);
 
-            data_set($body, 'data', $data);
+           $paginatedTotals = [
+    'applications' => (int) data_get(
+        $data,
+        'pagination.applications.total',
+        0
+    ),
 
-            return response()->json($body, $response->status());
+    'assessments' => (int) data_get(
+        $data,
+        'pagination.assessments.total',
+        0
+    ),
+
+    'documents' => (int) data_get(
+        $data,
+        'pagination.documents.total',
+        0
+    ),
+
+    'work_management' => (int) data_get(
+        $data,
+        'work_management.total_tasks',
+        0
+    ),
+];
+
+$data = $this->applyPreviewPagination(
+    $data,
+    $request,
+    $previewPage,
+    $previewPerPage,
+    $paginatedTotals
+);
+
+data_set($body, 'data', $data);
+
+return response()->json($body, $response->status());
         }
 
         $candidate = Candidate::with([
@@ -6552,59 +5894,131 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
         | Already prepared above from candidate pipeline mappings.
         */
 
-        $applications = collect();
-        $applicationTable = null;
-        foreach (['ats_job_platform_applied_application', 'ats_job_platform_applied_applications'] as $table) {
-            if (Schema::hasTable($table)) {
-                $applicationTable = $table;
-                break;
-            }
-        }
+   $applicationPaginator = DB::table('ats_job_applications as a')
+    ->leftJoin('ats_master_statuses as s', function ($join) {
+        $join->on('s.id', '=', 'a.application_status_id')
+            ->where('s.type', '=', 'job_application_status');
+    })
+    ->where('a.candidate_source', 'ats_candidate')
+    ->where('a.candidate_id', $candidate->id)
+    ->whereIn('a.job_source', [
+        'ats_jobs_only',
+        'ats_posted_workassist_job',
+    ])
+    ->select(
+        'a.*',
+        's.name as status_name',
+        's.short_code as status_short_code'
+    )
+    ->orderByDesc('a.applied_at')
+    ->orderByDesc('a.id')
+  ->paginate(
+    $previewPerPage,
+    ['*'],
+    'page',
+    $previewPage
+);
 
-        if ($applicationTable) {
-            $candidateColumn = null;
-            foreach (['candidate_id', 'ats_candidate_id', 'job_seeker_id'] as $column) {
-                if (Schema::hasColumn($applicationTable, $column)) {
-                    $candidateColumn = $column;
-                    break;
-                }
-            }
+$rows = $applicationPaginator->getCollection();
 
-            if ($candidateColumn) {
-                $rows = DB::table($applicationTable)
-                    ->where($candidateColumn, $candidate->id)
-                    ->orderByDesc('id')
-                    ->get();
+$jobs = JobBasicDetail::with([
+        'jobLocation:id,state_id,city_name',
+        'jobLocation.state:id,state_name',
+        'atsRecruiter:id,first_name,last_name,avatar',
+        'roleSpecific:id,role_specific,job_basic_detail_id',
+        'primaryResponsibilityDetail.jobType:id,name',
+        'companyDetail.company:id,company_name',
+    ])
+    ->whereIn(
+        'id',
+        $rows->pluck('job_id')->filter()->unique()
+    )
+    ->get()
+    ->keyBy('id');
 
-                $jobs = JobBasicDetail::whereIn('id', $rows->pluck('job_id')->filter()->unique())
-                    ->get(['id', 'job_title', 'slug'])
-                    ->keyBy('id');
+$applications = $rows->map(function ($row) use ($jobs, $pipelineMappings) {
 
-                $applications = $rows->map(function ($row) use ($jobs, $pipelineMappings) {
-                    $jobId = $row->job_id ?? null;
-                    $job = $jobId ? $jobs->get($jobId) : null;
-                    $mapping = $pipelineMappings->first(fn ($item) => (int) $item->job_id === (int) $jobId);
-                    return [
-                        'id' => $row->id ?? null,
-                        'job' => ['id' => $jobId, 'title' => $job?->job_title],
-                        'applied_on' => ! empty($row->created_at) ? Carbon::parse($row->created_at)->format('d M Y') : null,
-                        'status' => [
-                            'id' => $row->application_status_id ?? $row->status_id ?? null,
-                            'code' => $row->status_short_code ?? null,
-                            'label' => $row->status_name ?? $row->stage ?? $row->status ?? null,
-                        ],
-                        'pipeline' => $mapping ? ['id' => $mapping->pipeline?->id, 'name' => $mapping->pipeline?->name] : null,
-                        'current_stage' => $mapping ? [
-                            'id' => $mapping->pipelineStage?->id,
-                            'name' => $mapping->pipelineStage?->name ?? $mapping->stage,
-                            'short_code' => $mapping->pipelineStage?->slug,
-                        ] : null,
-                        'match_percentage' => null,
-                    ];
-                })->values();
-            }
-        }
+    $jobId = $row->job_id ?? null;
 
+    $job = $jobId ? $jobs->get($jobId) : null;
+
+    $mapping = $row->candidate_pipeline_mapping_id
+        ? $pipelineMappings->firstWhere(
+            'id',
+            $row->candidate_pipeline_mapping_id
+        )
+        : null;
+
+    $appliedAt = $row->applied_at ?? $row->created_at ?? null;
+
+    return [
+        'id' => $row->id ?? null,
+
+        'job' => [
+    'id' => $jobId,
+
+    'title' => $job?->job_title,
+
+    'slug' => $job?->slug,
+
+    'job_location' => $job
+        ? $job->jobLocation->map(function ($location) {
+            return $location->state?->state_name
+                ? $location->city_name . '-' . $location->state->state_name
+                : $location->city_name;
+        })->values()->all()
+        : [],
+
+    'job_role_specific' => $job
+        ? $job->roleSpecific->toArray()
+        : [],
+
+    'job_type' => $job?->primaryResponsibilityDetail
+        ?->jobType?->pluck('name')->implode(', ') ?: null,
+
+    'company_name' => $job?->companyDetail?->company?->company_name
+        ?? $job?->primaryResponsibilityDetail?->display_company_name,
+
+    'created_by' => $job?->atsRecruiter ? [
+        'id' => $job->atsRecruiter->id,
+
+        'name' => trim(
+            ($job->atsRecruiter->first_name ?? '') . ' ' .
+            ($job->atsRecruiter->last_name ?? '')
+        ),
+
+        'profile_image' => app(UserAvatarService::class)
+            ->cachedAvatarUrl($job->atsRecruiter),
+    ] : null,
+],
+
+        'job_source' => $row->job_source,
+        'external_job_id' => $row->external_job_id,
+
+        'applied_on' => $appliedAt
+            ? Carbon::parse($appliedAt)->format('d M Y')
+            : null,
+
+        'status' => [
+            'id' => $row->application_status_id ?? null,
+            'code' => $row->status_short_code ?? null,
+            'label' => $row->status_name ?? null,
+        ],
+
+        'pipeline' => $mapping ? [
+            'id' => $mapping->pipeline?->id,
+            'name' => $mapping->pipeline?->name,
+        ] : null,
+
+        'current_stage' => $mapping ? [
+            'id' => $mapping->pipelineStage?->id,
+            'name' => $mapping->pipelineStage?->name ?? $mapping->stage,
+            'short_code' => $mapping->pipelineStage?->slug,
+        ] : null,
+
+        'match_percentage' => null,
+    ];
+})->values();
         $resumeFilePath = $latestResume?->file_path;
 
         if (! empty($resumeFilePath)
@@ -6713,7 +6127,7 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
                 'last_updated_ago' => $candidate->updated_at?->diffForHumans(),
             ],
             'tab_counts' => [
-                'applications' => $applications->count(),
+                'applications' => $applicationPaginator->total(),
                 'interviews' => count($interviewItems),
                 'assessments' => 0,
                 'documents' => count($resumeItems),
@@ -6799,8 +6213,9 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
                 'work_modes' => [],
                 'preferred_shifts' => [],
             ],
-            'applications' => $applications->toArray(),
-            'interviews' => $interviewItems,
+          'applications' => $applications->toArray(),
+
+'interviews' => $interviewItems,
             'assessments' => [],
             'documents' => ['count' => count($resumeItems), 'items' => $resumeItems],
             'notes' => $notes,
@@ -6868,7 +6283,28 @@ $data['can_raise_new_query'] = $canRaiseNewQuery;
 
 // END: APPROVAL QUERY SECTION
 
-        $data['work_management'] = $this->candidateWorkManagement((int) $organizationId, $candidateSource, (int) $id);
+        $data['work_management'] = $this->candidateWorkManagement(
+    (int) $organizationId,
+    $candidateSource,
+    (int) $id,
+    $previewPage,
+    $previewPerPage
+);
+$data = $this->applyPreviewPagination(
+    $data,
+    $request,
+    $previewPage,
+    $previewPerPage,
+    [
+        'applications' => $applicationPaginator->total(),
+
+        'work_management' => (int) data_get(
+            $data,
+            'work_management.total_tasks',
+            0
+        ),
+    ]
+);
 
         return response()->json(data_res(200, 'Candidate details fetched successfully', $data), 200);
 
@@ -6916,94 +6352,52 @@ private function calculateCandidateAge($dateOfBirth): ?string
     }
 }
 
-// private function candidateWorkManagement(int $organizationId, string $candidateSource, int $candidateId): array
-// {
-//     $entries = \App\Models\WorkManage\WorkManageTaskCandidate::query()
-//         ->with(['task.job.companyDetail.company', 'cvApproval.requester', 'cvApproval.reviewer'])
-//         // ->where('organization_id', $organizationId)
-//         ->where('candidate_source', $candidateSource)
-//         ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
-//         ->whereHas('task', fn ($query) => $query->where('organization_id', $organizationId))
-//         ->latest('created_at')->latest('id')->get();
-
-//     $userIds = $entries->flatMap(fn ($entry) => [
-//         $entry->task?->user_id, $entry->created_by, $entry->updated_by,
-//     ])->filter()->unique()->values();
-//     $users = \App\Models\User::query()->whereIn('id', $userIds)
-//         ->get(['id', 'first_name', 'last_name'])->keyBy('id');
-//     $person = static function ($id) use ($users) {
-//         if (! $id) return null;
-//         $user = $users->get($id);
-//         return ['id' => (int) $id, 'name' => $user
-//             ? trim($user->first_name . ' ' . $user->last_name) : null];
-//     };
-//     $approvalPerson = static fn ($user) => $user ? [
-//         'id' => (int) $user->id,
-//         'name' => trim($user->first_name . ' ' . $user->last_name),
-//     ] : null;
-//     $auditByTask = [];
-//     $tasks = $entries->map(function ($entry) use ($organizationId, $person, $approvalPerson, &$auditByTask) {
-//         $task = $entry->task;
-//         $approval = $entry->cvApproval;
-//         if (! array_key_exists($task->id, $auditByTask)) {
-//             $auditByTask[$task->id] = \App\Services\AuditLogService::getEntityLog(
-//                 organizationId: $organizationId,
-//                 module: 'work_management',
-//                 entityType: 'work_manage_task',
-//                 entityId: (int) $task->id
-//             );
-//         }
-//         $events = collect($auditByTask[$task->id]['activity_logs'] ?? [])
-//             ->filter(fn ($event) => (int) data_get($event, 'data.task_candidate_id', data_get($event, 'task_candidate_id', 0)) === (int) $entry->id)
-//             ->values()->all();
-//         return [
-//             'id' => (int) $entry->id,
-//             'work_manage_task_id' => (int) $task->id,
-//             'candidate_source' => $entry->candidate_source,
-//             'candidate_id' => $entry->candidate_id,
-//             'external_candidate_id' => $entry->external_candidate_id,
-//             'user' => $person($task->user_id),
-//             'created_by' => $person($entry->created_by),
-//             'updated_by' => $person($entry->updated_by),
-//             'job_id' => $task->job_id,
-//             'external_job_id' => $task->external_job_id,
-//             'job_source' => $task->job_source,
-//             'job_title' => $task->job?->job_title,
-//             'company_name' => $task->job?->companyDetail?->company?->company_name,
-//             'calling_status' => $entry->calling_status,
-//             'notes' => $entry->notes,
-//             'task_date' => $entry->created_at?->toDateString(),
-//             'created_at' => $entry->created_at,
-//             'updated_at' => $entry->updated_at,
-//             'reminder_at' => $entry->reminder_at,
-//             'cv_approval_id' => $entry->cv_approval_id,
-//             'cv_approval' => $approval ? [
-//                 'id' => $approval->id,
-//                 'status' => $approval->status,
-//                 'requested_by' => $approvalPerson($approval->requester),
-//                 'requested_at' => $approval->requested_at,
-//                 'reviewed_by' => $approvalPerson($approval->reviewer),
-//                 'reviewed_at' => $approval->reviewed_at,
-//                 'remarks' => $approval->remarks,
-//                 'rejection_reason' => $approval->rejection_reason,
-//             ] : null,
-//             'audit_history' => $events,
-//         ];
-//     })->values()->all();
-
-//     return ['total_tasks' => count($tasks), 'tasks' => $tasks];
-// }
-private function candidateWorkManagement(int $organizationId, string $candidateSource, int $candidateId): array
+private function candidateWorkManagement(
+    int $organizationId,
+    string $candidateSource,
+    int $candidateId,
+    int $page,
+    int $perPage
+): array
 {
-    $entries = \App\Models\WorkManage\WorkManageTaskCandidate::query()
-        ->with(['task.job.companyDetail.company', 'task.job.jobLocation.state', 'cvApproval.requester', 'cvApproval.reviewer'])
-        // ->where('organization_id', $organizationId)
-        ->where('candidate_source', $candidateSource)
-        ->where($candidateSource === 'ats_candidate' ? 'candidate_id' : 'external_candidate_id', $candidateId)
-        ->whereHas('task', fn ($query) => $query->where('organization_id', $organizationId))
-        ->latest('created_at')->latest('id')->get();
+   $baseQuery = \App\Models\WorkManage\WorkManageTaskCandidate::query()
+    // ->where('organization_id', $organizationId)
+    ->where('candidate_source', $candidateSource)
+    ->where(
+        $candidateSource === 'ats_candidate'
+            ? 'candidate_id'
+            : 'external_candidate_id',
+        $candidateId
+    )
+    ->whereHas('task', fn ($query) =>
+        $query->where('organization_id', $organizationId)
+    )
+    ->latest('created_at')
+    ->latest('id');
 
-    $userIds = $entries->flatMap(fn ($entry) => [
+// Complete dataset for summary counts.
+$entries = (clone $baseQuery)
+    ->with('task')
+    ->get();
+
+// Paginated records for task details.
+$taskPaginator = (clone $baseQuery)
+    ->with([
+        'task.job.companyDetail.company',
+        'task.job.jobLocation.state',
+        'cvApproval.requester',
+        'cvApproval.reviewer',
+    ])
+    ->paginate(
+        $perPage,
+        ['*'],
+        'page',
+        $page
+    );
+
+$pageEntries = $taskPaginator->getCollection();
+
+  $userIds = $pageEntries->flatMap(fn ($entry) => [
         $entry->task?->user_id, $entry->created_by, $entry->updated_by,
     ])->filter()->unique()->values();
 
@@ -7011,12 +6405,21 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
         ->get(['id', 'first_name', 'last_name', 'avatar'])->keyBy('id');
 
     $person = static function ($id) use ($users) {
-        if (! $id) return null;
-        $user = $users->get($id);
-        return ['id' => (int) $id, 'name' => $user
-            ? trim($user->first_name . ' ' . $user->last_name) : null, 'profile_image' => $user?->avatar_url,
-            'role' => $user?->getRoleNames()->implode(', ') ?: null];
-    };
+    if (! $id) return null;
+
+    $user = $users->get($id);
+
+    return [
+        'id' => (int) $id,
+        'name' => $user
+            ? trim($user->first_name . ' ' . $user->last_name)
+            : null,
+        'profile_image' => $user
+            ? app(UserAvatarService::class)->cachedAvatarUrl($user)
+            : null,
+        'role' => $user?->getRoleNames()->implode(', ') ?: null,
+    ];
+};
 
     $approvalPerson = static fn ($user) => $user ? [
         'id' => (int) $user->id,
@@ -7025,7 +6428,7 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
 
     $auditByTask = [];
 
-    $tasks = $entries->map(function ($entry) use ($organizationId, $person, $approvalPerson, &$auditByTask) {
+    $tasks = $pageEntries->map(function ($entry) use ($organizationId, $person, $approvalPerson, &$auditByTask) {
         $task = $entry->task;
         $approval = $entry->cvApproval;
 
@@ -7093,7 +6496,7 @@ private function candidateWorkManagement(int $organizationId, string $candidateS
     }
 
     return [
-        'total_tasks' => count($tasks),
+       'total_tasks' => $taskPaginator->total(),
         'unique_users' => $entries->pluck('task.user_id')->filter()->unique()->count(),
         'unique_jobs' => $entries->map(function ($entry) {
             $task = $entry->task;

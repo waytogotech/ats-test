@@ -5,22 +5,25 @@ namespace App\Http\Controllers\Api\Approval;
 use App\Http\Controllers\Controller;
 use App\Services\AuditLogService;
 use App\Services\AtsNotificationService;
+use App\Models\Approval\AtsCandidateCvApproval;
 use App\Models\AtsCommon\AtsJobMapping;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
-use App\Models\Job\AtsJobInternalRecruiterResponsibility;
+use App\Models\Candidates\Candidate;
 use App\Models\Job\JobBasicDetail;
-use App\Models\User;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Validation\Rule;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Facades\Config;
-use Carbon\Carbon;  
+use App\Models\Job\AtsJobInternalRecruiterResponsibility;
+use App\Models\Pipeline\JobPipelineMapping;
+use App\Models\User;
+use App\Services\Candidates\CandidateOwnershipService;
+use App\Services\CandidateApplicationService;
+use Carbon\Carbon;
 
-class ApprovalController extends Controller
+class CvApprovalController extends Controller
 {
     private function approvalCardPerson($person): ?array
     {
@@ -35,5788 +38,196 @@ class ApprovalController extends Controller
             'name' => $name ?: null,
             'email' => $person->email ?? null,
             'designation' => method_exists($person, 'getRoleNames') ? $person->getRoleNames()->values()->all() : [],
-            'profile_image' => $person->avatar_url ?: ($person->profile_image ?? null),
+            'profile_image' => $person->avatar_url ?? null,
             'initials' => $initials,
         ];
     }
 
+   
 
-public function myApprovalStatus(
-    Request $request
-) {
-    try {
-        $user =
-            $request->user();
-
-        $organizationId =
-            $user->organization_id
-            ?? 1;
-
-        /*
-        |--------------------------------------------------------------------------
-        | Validation
-        |--------------------------------------------------------------------------
-        */
-
-        $validator =
-            Validator::make(
-                $request->all(),
-                [
-                    'type' => [
-                        'required',
-                        Rule::in([
-                            'job',
-                            'cv',
-                        ]),
-                    ],
-
-                    'page' => [
-                        'nullable',
-                        'integer',
-                        'min:1',
-                    ],
-
-                    'per_page' => [
-                        'nullable',
-                        'integer',
-                        'min:1',
-                        'max:100',
-                    ],
-                    'job_search' => [
-                        'nullable',
-                        'string',
-                    ],
-                    'from_date' => ['nullable', 'date_format:Y-m-d'],
-                    'to_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:from_date'],
-                ]
-            );
-
-        if (
-            $validator->fails()
-        ) {
-            return response()->json(
-                data_res(
-                    201,
-                    Config::get(
-                        'api_messages.invalid'
-                    ),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Internal Super Admin Proxy
-        |--------------------------------------------------------------------------
-        |
-        | Existing approval APIs are reviewer APIs.
-        |
-        | Job approval intentionally excludes creator's own jobs.
-        | CV approval listing also applies reviewer permission.
-        |
-        | This API is only a tracking API.
-        |
-        | Therefore existing formatter/response is reused internally with a
-        | temporary Super Admin context, while requested_by is forcefully fixed
-        | to the logged-in user's ID.
-        |
-        | No permission is given to approve/reject anything.
-        |--------------------------------------------------------------------------
-        */
-
-        $proxyUser =
-            User::query()
-                ->where(
-                    'organization_id',
-                    $organizationId
-                )
-                ->where(
-                    'id',
-                    '!=',
-                    $user->id
-                )
-                ->whereHas(
-                    'roles',
-                    function ($query) {
-                        $query->where(
-                            'name',
-                            'super-admin'
-                        );
-                    }
-                )
-                ->first();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Fallback Proxy
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            ! $proxyUser
-        ) {
-            $proxyUser =
-                new User();
-
-            $proxyUser->id =
-                0;
-
-            $proxyUser->organization_id =
-                $organizationId;
-
-            $superAdminRole =
-                new \Spatie\Permission\Models\Role();
-
-            $superAdminRole->name =
-                'super-admin';
-
-            $superAdminRole->guard_name =
-                'web';
-
-            $proxyUser->setRelation(
-                'roles',
-                collect([
-                    $superAdminRole,
-                ])
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | JOB APPROVAL STATUS
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            $request->type ===
-            'job'
-        ) {
-            /*
-            |--------------------------------------------------------------------------
-            | Clone Original Request
-            |--------------------------------------------------------------------------
-            */
-
-            $jobRequest =
-                clone $request;
-
-            /* Job title search: reuse the existing jobApprovals search and API enrichment. */
-            if ($request->filled('job_search')) {
-                $jobRequest->merge([
-                    'search' => trim((string) $request->input('job_search')),
-                ]);
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Force Logged-in User As Job Creator
-            |--------------------------------------------------------------------------
-            |
-            | Existing job approval filter:
-            |
-            | requested_by => recruiter_id
-            |
-            |--------------------------------------------------------------------------
-            */
-
-            $jobRequest->merge([
-                'requested_by' =>
-                    (int) $user->id,
-            ]);
-
-            $jobRequest
-                ->setUserResolver(
-                    function () use (
-                        $proxyUser
-                    ) {
-                        return $proxyUser;
-                    }
-                );
-
-            /*
-            |--------------------------------------------------------------------------
-            | Existing Job Approval Response
-            |--------------------------------------------------------------------------
-            */
-
-            $jobRequest->attributes->set('internal_my_approval_tracking', true);
-            $jobRequest->attributes->set('internal_approval_query_viewer', $user);
-
-            $response =
-                $this->jobApprovals(
-                    $jobRequest
-                );
-
-            $payload =
-                $response->getData(
-                    true
-                );
-
-            /*
-            |--------------------------------------------------------------------------
-            | My Approvals: remove unnecessary filter masters and include job creation date
-            |--------------------------------------------------------------------------
-            */
-            if (isset($payload['data']['master_data']) && is_array($payload['data']['master_data'])) {
-                unset(
-                    $payload['data']['master_data']['internal_recruiters'],
-                    $payload['data']['master_data']['requested_by']
-                );
-            }
-
-            if (isset($payload['data']['approvals']) && is_array($payload['data']['approvals'])) {
-            $jobIds = collect($payload['data']['approvals'])
-                    ->pluck('ats_job_id')
-                    ->filter()
-                    ->unique()
-                    ->values()
-                    ->all();
-
-                $jobCreationDates = JobBasicDetail::query()
-                    ->where('recruiter_id', $user->id)
-                    ->whereIn('id', $jobIds)
-                    ->get(['id', 'job_post_date', 'created_at'])->keyBy('id');
-
-                foreach ($payload['data']['approvals'] as &$approval) {
-                    $jobId = (int) ($approval['ats_job_id'] ?? $approval['job_id'] ?? 0);
-                    $jobDateRecord = $jobCreationDates->get($jobId);
-                    $approval['job_post_date'] = $jobDateRecord
-                        ? (string) ($jobDateRecord->job_post_date ?? $jobDateRecord->created_at)
-                        : null;
-                    $approval['job_created_at'] = $jobDateRecord && $jobDateRecord->created_at
-                        ? Carbon::parse($jobDateRecord->created_at)->format('Y-m-d h:i:s A')
-                        : null;
-                }
-                unset($approval);
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Own Job Status Master
-            |--------------------------------------------------------------------------
-            |
-            | IMPORTANT:
-            |
-            | Status master comes from ALL jobs created by this user.
-            | It does NOT depend on current pagination.
-            |--------------------------------------------------------------------------
-            */
-
-            $ownJobStatusIds =
-                JobBasicDetail::query()
-                    ->where(
-                        'recruiter_id',
-                        $user->id
-                    )
-                    ->whereNotNull(
-                        'status_id'
-                    )
-                    ->select(
-                        'status_id'
-                    )
-                    ->distinct()
-                    ->pluck(
-                        'status_id'
-                    )
-                    ->filter()
-                    ->map(
-                        fn ($id) =>
-                            (int) $id
-                    )
-                    ->values();
-
-            $ownStatuses =
-                \App\Models\Common\Status::query()
-                    ->whereIn(
-                        'id',
-                        $ownJobStatusIds
-                            ->all()
-                    )
-                    ->get([
-                        'id',
-                        'name',
-                        'short_code',
-                    ])
-                    ->map(
-                        fn ($status) => [
-                            'id' =>
-                                $status->id,
-
-                            'name' =>
-                                $status->name,
-
-                            'short_code' =>
-                                $status
-                                    ->short_code,
-                        ]
-                    )
-                    ->values();
-
-            /*
-            |--------------------------------------------------------------------------
-            | Daily Count Query
-            |--------------------------------------------------------------------------
-            */
-
-            $dailyJobQuery =
-                JobBasicDetail::query()
-                    ->where(
-                        'recruiter_id',
-                        $user->id
-                    );
-
-            /*
-            |--------------------------------------------------------------------------
-            | Same Status Filter
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'status_id'
-                )
-            ) {
-                $dailyJobQuery
-                    ->where(
-                        'status_id',
-                        (int)
-                        $request->status_id
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Same Job Filter
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'job_id'
-                )
-            ) {
-                $dailyJobQuery
-                    ->where(
-                        'id',
-                        (int)
-                        $request->job_id
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Company Filter
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'company_id'
-                )
-            ) {
-                $dailyJobQuery
-                    ->whereHas(
-                        'companyDetail',
-                        function ($query) use (
-                            $request
-                        ) {
-                            $query->where(
-                                'company_id',
-                                (int)
-                                $request
-                                    ->company_id
-                            );
-                        }
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Internal Recruiter Filter
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'internal_recruiter_id'
-                )
-            ) {
-                $dailyJobQuery
-                    ->whereHas(
-                        'internalRecruiterResponsibilities',
-                        function ($query) use (
-                            $request
-                        ) {
-                            $query
-                                ->where(
-                                    'user_id',
-                                    (int)
-                                    $request
-                                        ->internal_recruiter_id
-                                )
-                                ->where(
-                                    'job_approval',
-                                    true
-                                );
-                        }
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Job Source Filter
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'job_source'
-                )
-                &&
-                $request->job_source
-                !== 'all'
-            ) {
-                $mappedAtsJobIds =
-                    AtsJobMapping::query()
-                        ->where(
-                            'organization_id',
-                            $organizationId
-                        )
-                        ->where(
-                            'external_platform',
-                            'workassist'
-                        )
-                        ->whereNotNull(
-                            'ats_job_id'
-                        )
-                        ->pluck(
-                            'ats_job_id'
-                        )
-                        ->filter()
-                        ->map(
-                            fn ($id) =>
-                                (int) $id
-                        )
-                        ->unique()
-                        ->values()
-                        ->toArray();
-
-                if (
-                    $request->job_source ===
-                    'ats_posted_workassist_job'
-                ) {
-                    $dailyJobQuery
-                        ->whereIn(
-                            'id',
-                            $mappedAtsJobIds
-                        );
-                }
-
-                if (
-                    $request->job_source ===
-                    'ats_jobs_only'
-                ) {
-                    if (
-                        ! empty(
-                            $mappedAtsJobIds
-                        )
-                    ) {
-                        $dailyJobQuery
-                            ->whereNotIn(
-                                'id',
-                                $mappedAtsJobIds
-                            );
-                    }
-                }
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Date Filters
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled(
-                    'from_date'
-                )
-            ) {
-                $dailyJobQuery
-                    ->whereDate(
-                        'created_at',
-                        '>=',
-                        $request->from_date
-                    );
-            }
-
-            if (
-                $request->filled(
-                    'to_date'
-                )
-            ) {
-                $dailyJobQuery
-                    ->whereDate(
-                        'created_at',
-                        '<=',
-                        $request->to_date
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Search
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                $request->filled('job_search')
-                || $request->filled('search')
-            ) {
-                $search = trim((string) (
-                    $request->filled('job_search')
-                        ? $request->input('job_search')
-                        : $request->input('search')
-                ));
-
-                $dailyJobQuery
-                    ->where(
-                        function ($query) use (
-                            $search
-                        ) {
-                            $query
-                                ->where(
-                                    'job_title',
-                                    'like',
-                                    '%' .
-                                    $search .
-                                    '%'
-                                );
-
-                            if (
-                                is_numeric(
-                                    $search
-                                )
-                            ) {
-                                $query
-                                    ->orWhere(
-                                        'id',
-                                        (int)
-                                        $search
-                                    );
-                            }
-
-                            $query
-                                ->orWhereHas(
-                                    'jobLocation',
-                                    function ($locationQuery) use (
-                                        $search
-                                    ) {
-                                        $locationQuery
-                                            ->where(
-                                                'city_name',
-                                                'like',
-                                                '%' .
-                                                $search .
-                                                '%'
-                                            );
-                                    }
-                                )
-
-                                ->orWhereHas(
-                                    'companyDetail.company',
-                                    function ($companyQuery) use (
-                                        $search
-                                    ) {
-                                        $companyQuery
-                                            ->where(
-                                                'company_name',
-                                                'like',
-                                                '%' .
-                                                $search .
-                                                '%'
-                                            )
-                                            ->orWhere(
-                                                'company_code',
-                                                'like',
-                                                '%' .
-                                                $search .
-                                                '%'
-                                            );
-                                    }
-                                );
-                        }
-                    );
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Daily Counts
-            |--------------------------------------------------------------------------
-            */
-
-            $dailyJobRows =
-                $dailyJobQuery
-                    ->selectRaw(
-                        'DATE(created_at) as report_date, status_id, COUNT(*) as total'
-                    )
-                    ->groupBy(
-                        DB::raw(
-                            'DATE(created_at)'
-                        ),
-                        'status_id'
-                    )
-                    ->orderByDesc(
-                        'report_date'
-                    )
-                    ->get();
-
-            $statusNames =
-                \App\Models\Common\Status::query()
-                    ->whereIn(
-                        'id',
-                        $dailyJobRows
-                            ->pluck(
-                                'status_id'
-                            )
-                            ->filter()
-                            ->unique()
-                            ->values()
-                            ->all()
-                    )
-                    ->get([
-                        'id',
-                        'name',
-                        'short_code',
-                    ])
-                    ->keyBy(
-                        'id'
-                    );
-
-            $dailyCounts =
-                $dailyJobRows
-                    ->groupBy(
-                        'report_date'
-                    )
-                    ->map(
-                        function (
-                            $rows,
-                            $date
-                        ) use (
-                            $statusNames
-                        ) {
-                            return [
-                                'date' =>
-                                    $date,
-
-                                'total' =>
-                                    (int)
-                                    $rows
-                                        ->sum(
-                                            'total'
-                                        ),
-
-                                'statuses' =>
-                                    $rows
-                                        ->map(
-                                            function (
-                                                $row
-                                            ) use (
-                                                $statusNames
-                                            ) {
-                                                $status =
-                                                    $statusNames
-                                                        ->get(
-                                                            $row
-                                                                ->status_id
-                                                        );
-
-                                                return [
-                                                    'id' =>
-                                                        (int)
-                                                        $row
-                                                            ->status_id,
-
-                                                    'name' =>
-                                                        $status
-                                                            ?->name,
-
-                                                    'short_code' =>
-                                                        $status
-                                                            ?->short_code,
-
-                                                    'count' =>
-                                                        (int)
-                                                        $row
-                                                            ->total,
-                                                ];
-                                            }
-                                        )
-                                        ->values(),
-                            ];
-                        }
-                    )
-                    ->values();
-
-            /*
-            |--------------------------------------------------------------------------
-            | Replace Only Status Master
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                isset(
-                    $payload['data']
-                        ['master_data']
-                )
-            ) {
-                $payload['data']
-                    ['master_data']
-                    ['statuses'] =
-                        $ownStatuses;
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Daily Count
-            |--------------------------------------------------------------------------
-            */
-
-            $payload['data']
-                ['daily_counts'] =
-                    $dailyCounts;
-
-            /*
-            |--------------------------------------------------------------------------
-            | Pagination Links
-            |--------------------------------------------------------------------------
-            */
-
-            if (
-                isset(
-                    $payload['data']
-                        ['pagination']
-                )
-            ) {
-                $pagination =
-                    $payload['data']
-                        ['pagination'];
-
-                $currentPage =
-                    (int)
-                    (
-                        $pagination[
-                            'current_page'
-                        ]
-                        ?? 1
-                    );
-
-                $lastPage =
-                    max(
-                        1,
-                        (int)
-                        (
-                            $pagination[
-                                'last_page'
-                            ]
-                            ?? 1
-                        )
-                    );
-
-                $buildUrl =
-                    function (
-                        int $page
-                    ) use (
-                        $request
-                    ) {
-                        return
-                            $request->url()
-                            .
-                            '?'
-                            .
-                            http_build_query(
-                                array_merge(
-                                    $request
-                                        ->except(
-                                            'page'
-                                        ),
-                                    [
-                                        'page' =>
-                                            $page,
-                                    ]
-                                )
-                            );
-                    };
-
-                $payload['data']
-                    ['pagination']
-                    ['first_page_url'] =
-                        $buildUrl(
-                            1
-                        );
-
-                $payload['data']
-                    ['pagination']
-                    ['last_page_url'] =
-                        $buildUrl(
-                            $lastPage
-                        );
-
-                $payload['data']
-                    ['pagination']
-                    ['prev_page_url'] =
-                        $currentPage > 1
-                            ? $buildUrl(
-                                $currentPage - 1
-                            )
-                            : null;
-
-                $payload['data']
-                    ['pagination']
-                    ['next_page_url'] =
-                        $currentPage <
-                        $lastPage
-                            ? $buildUrl(
-                                $currentPage + 1
-                            )
-                            : null;
-
-                $links =
-                    [];
-
-                $links[] = [
-                    'url' =>
-                        $currentPage > 1
-                            ? $buildUrl(
-                                $currentPage - 1
-                            )
-                            : null,
-
-                    'label' =>
-                        '&laquo; Previous',
-
-                    'active' =>
-                        false,
-                ];
-
-                for (
-                    $linkPage = 1;
-                    $linkPage <= $lastPage;
-                    $linkPage++
-                ) {
-                    $links[] = [
-                        'url' =>
-                            $buildUrl(
-                                $linkPage
-                            ),
-
-                        'label' =>
-                            (string)
-                            $linkPage,
-
-                        'active' =>
-                            $linkPage ===
-                            $currentPage,
-                    ];
-                }
-
-                $links[] = [
-                    'url' =>
-                        $currentPage <
-                        $lastPage
-                            ? $buildUrl(
-                                $currentPage + 1
-                            )
-                            : null,
-
-                    'label' =>
-                        'Next &raquo;',
-
-                    'active' =>
-                        false,
-                ];
-
-                $payload['data']
-                    ['pagination']
-                    ['links'] =
-                        $links;
-            }
-
-
-            /* My Approval response: one status master and no repeated card details. */
-            if (isset($payload['data']['master_data']) && is_array($payload['data']['master_data'])) {
-                unset(
-                    $payload['data']['master_data']['status'],
-                    $payload['data']['master_data']['internal_recruiters'],
-                    $payload['data']['master_data']['requested_by'],
-                    $payload['data']['master_data']['owners'],
-                    $payload['data']['master_data']['owner'],
-                    $payload['data']['master_data']['recruiters']
-                );
-            }
-            // My Approval card: resolve ATS profile images using the same avatar_url accessor as Job List.
-            // Preserve the existing card fields and the response shape.
-            if (isset($payload['data']['approvals']) && is_array($payload['data']['approvals'])) {
-                $cardUserIds = collect($payload['data']['approvals'])
-                    ->flatMap(function ($row) {
-                        return [
-                            data_get($row, 'approval_card.requested_by.id'),
-                            data_get($row, 'approval_card.approved_by.id'),
-                        ];
-                    })
-                    ->filter(fn ($id) => is_numeric($id) && (int) $id > 0)
-                    ->map(fn ($id) => (int) $id)
-                    ->unique()->values()->all();
-
-                $cardUsers = User::query()
-                    ->where('organization_id', $organizationId)
-                    ->whereIn('id', $cardUserIds)
-                    ->get()->keyBy('id');
-
-                foreach ($payload['data']['approvals'] as &$item) {
-                    foreach (['requested_by', 'approved_by'] as $actorKey) {
-                        $actorId = data_get($item, 'approval_card.' . $actorKey . '.id');
-                        $actor = $actorId ? $cardUsers->get((int) $actorId) : null;
-                        if ($actor && isset($item['approval_card'][$actorKey]) && is_array($item['approval_card'][$actorKey])) {
-                            $item['approval_card'][$actorKey]['profile_image'] = $actor->avatar_url ?: ($actor->profile_image ?? null);
-                        }
-                    }
-
-                    // Keep remarks in the approval card only, not duplicated outside it.
-                    if (isset($item['approval_card']) && is_array($item['approval_card'])) {
-                        $remarks = data_get($item, 'approval_card.remarks');
-                        if ($remarks === null || $remarks === '') {
-                            $remarks = $item['remarks'] ?? $item['remark'] ?? $item['rejection_reason'] ?? null;
-                        }
-                        $item['approval_card']['remarks'] = $remarks;
-                    }
-                }
-                unset($item);
-            }
-
-            if (isset($payload['data']['approvals']) && is_array($payload['data']['approvals'])) {
-                foreach ($payload['data']['approvals'] as &$item) {
-                    unset(
-                        $item['requested_by'], $item['requested_on'],
-                        $item['approved_by'], $item['reviewed_by'], $item['reviewed_on'],
-                        $item['approvers'], $item['approval_progress'],
-                        $item['internal_recruiters'], $item['owners'], $item['owner'],
-                        $item['audit_log']
-                    );
-                }
-                unset($item);
-            }
-
-            return response()->json(
-                $payload,
-                $response->getStatusCode()
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | CV APPROVAL STATUS
-        |--------------------------------------------------------------------------
-        */
-
-        $cvRequest =
-            clone $request;
-
-        /*
-        |--------------------------------------------------------------------------
-        | Force Logged-in User As Requester
-        |--------------------------------------------------------------------------
-        */
-
-        $cvRequest->attributes->set('internal_my_approval_tracking', true);
-        $cvRequest->attributes->set('internal_approval_query_viewer', $user);
-
-        $cvRequest->merge([
-            'requested_by' =>
-                (int) $user->id,
-        ]);
-
-        $cvRequest
-            ->setUserResolver(
-                function () use (
-                    $proxyUser
-                ) {
-                    return $proxyUser;
-                }
-            );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Existing CV Approval Controller
-        |--------------------------------------------------------------------------
-        */
-
-        $cvController =
-            app(
-                CvApprovalController::class
-            );
-
-        $response =
-            $cvController->index(
-                $cvRequest
-            );
-
-        $payload =
-            $response->getData(
-                true
-            );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Own CV Status Master
-        |--------------------------------------------------------------------------
-        |
-        | Complete logged-in user's approval table.
-        | Never based on current page.
-        |--------------------------------------------------------------------------
-        */
-
-        $ownCvStatuses =
-            \App\Models\Approval\AtsCandidateCvApproval::query()
-                ->where(
-                    'organization_id',
-                    $organizationId
-                )
-                ->where(
-                    'requested_by',
-                    $user->id
-                )
-                ->whereNotNull(
-                    'status'
-                )
-                ->select(
-                    'status'
-                )
-                ->distinct()
-                ->pluck(
-                    'status'
-                )
-                ->filter()
-                ->map(
-                    fn ($status) => [
-                        'id' =>
-                            $status,
-
-                        'name' =>
-                            $status,
-
-                        'short_code' =>
-                            strtolower(
-                                str_replace(
-                                    ' ',
-                                    '_',
-                                    $status
-                                )
-                            ),
-                    ]
-                )
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Daily CV Count Query
-        |--------------------------------------------------------------------------
-        */
-
-        $dailyCvQuery =
-            \App\Models\Approval\AtsCandidateCvApproval::query()
-                ->where(
-                    'organization_id',
-                    $organizationId
-                )
-                ->where(
-                    'requested_by',
-                    $user->id
-                );
-
-        if (
-            $request->filled(
-                'status'
-            )
-        ) {
-            $dailyCvQuery
-                ->where(
-                    'status',
-                    $request->status
-                );
-        }
-
-        if (
-            $request->filled(
-                'job_id'
-            )
-        ) {
-            $dailyCvQuery
-                ->where(
-                    'job_id',
-                    (int)
-                    $request->job_id
-                );
-        }
-
-        if (
-            $request->filled(
-                'candidate_source'
-            )
-        ) {
-            $dailyCvQuery
-                ->where(
-                    'candidate_source',
-                    $request
-                        ->candidate_source
-                );
-        }
-
-        if (
-            $request->filled(
-                'job_source'
-            )
-        ) {
-            $dailyCvQuery
-                ->where(
-                    'job_source',
-                    $request
-                        ->job_source
-                );
-        }
-
-        if (
-            $request->filled(
-                'pipeline_id'
-            )
-        ) {
-            $pipelineJobIds =
-                \App\Models\Pipeline\JobPipelineMapping::query()
-                    ->where(
-                        'organization_id',
-                        $organizationId
-                    )
-                    ->where(
-                        'pipeline_id',
-                        (int)
-                        $request
-                            ->pipeline_id
-                    )
-                    ->where(
-                        'status',
-                        'active'
-                    )
-                    ->whereNotNull(
-                        'job_id'
-                    )
-                    ->pluck(
-                        'job_id'
-                    )
-                    ->filter()
-                    ->map(
-                        fn ($id) =>
-                            (int) $id
-                    )
-                    ->unique()
-                    ->values()
-                    ->toArray();
-
-            $dailyCvQuery
-                ->whereIn(
-                    'job_id',
-                    $pipelineJobIds
-                );
-        }
-
-        if (
-            $request->filled(
-                'internal_recruiter_id'
-            )
-        ) {
-            $internalRecruiterJobIds =
-                AtsJobInternalRecruiterResponsibility::query()
-                    ->where(
-                        'user_id',
-                        (int)
-                        $request
-                            ->internal_recruiter_id
-                    )
-                    ->where(
-                        'cv_approval',
-                        true
-                    )
-                    ->whereNotNull(
-                        'job_basic_detail_id'
-                    )
-                    ->pluck(
-                        'job_basic_detail_id'
-                    )
-                    ->filter()
-                    ->map(
-                        fn ($id) =>
-                            (int) $id
-                    )
-                    ->unique()
-                    ->values()
-                    ->toArray();
-
-            $dailyCvQuery
-                ->whereIn(
-                    'job_id',
-                    $internalRecruiterJobIds
-                );
-        }
-
-        if (
-            $request->filled(
-                'from_date'
-            )
-        ) {
-            $dailyCvQuery
-                ->whereDate(
-                    'requested_at',
-                    '>=',
-                    $request->from_date
-                );
-        }
-
-        if (
-            $request->filled(
-                'to_date'
-            )
-        ) {
-            $dailyCvQuery
-                ->whereDate(
-                    'requested_at',
-                    '<=',
-                    $request->to_date
-                );
-        }
-
-        if (
-            $request->filled(
-                'search'
-            )
-        ) {
-            $search =
-                trim(
-                    (string)
-                    $request->search
-                );
-
-            $dailyCvQuery
-                ->where(
-                    function ($query) use (
-                        $search
-                    ) {
-                        if (
-                            is_numeric(
-                                $search
-                            )
-                        ) {
-                            $query
-                                ->where(
-                                    'id',
-                                    (int)
-                                    $search
-                                )
-                                ->orWhere(
-                                    'job_id',
-                                    (int)
-                                    $search
-                                )
-                                ->orWhere(
-                                    'candidate_id',
-                                    (int)
-                                    $search
-                                )
-                                ->orWhere(
-                                    'external_candidate_id',
-                                    (int)
-                                    $search
-                                );
-                        }
-
-                        $query
-                            ->orWhereHas(
-                                'candidate',
-                                function ($candidateQuery) use (
-                                    $search
-                                ) {
-                                    $candidateQuery
-                                        ->where(
-                                            'full_name',
-                                            'like',
-                                            '%' .
-                                            $search .
-                                            '%'
-                                        )
-                                        ->orWhere(
-                                            'email',
-                                            'like',
-                                            '%' .
-                                            $search .
-                                            '%'
-                                        )
-                                        ->orWhere(
-                                            'mobile_number',
-                                            'like',
-                                            '%' .
-                                            $search .
-                                            '%'
-                                        );
-                                }
-                            );
-                    }
-                );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Daily CV Counts
-        |--------------------------------------------------------------------------
-        */
-
-        $dailyCvRows =
-            $dailyCvQuery
-                ->selectRaw(
-                    'DATE(requested_at) as report_date, status, COUNT(*) as total'
-                )
-                ->groupBy(
-                    DB::raw(
-                        'DATE(requested_at)'
-                    ),
-                    'status'
-                )
-                ->orderByDesc(
-                    'report_date'
-                )
-                ->get();
-
-        $dailyCounts =
-            $dailyCvRows
-                ->groupBy(
-                    'report_date'
-                )
-                ->map(
-                    function (
-                        $rows,
-                        $date
-                    ) {
-                        return [
-                            'date' =>
-                                $date,
-
-                            'total' =>
-                                (int)
-                                $rows
-                                    ->sum(
-                                        'total'
-                                    ),
-
-                            'statuses' =>
-                                $rows
-                                    ->map(
-                                        fn ($row) => [
-                                            'id' =>
-                                                $row
-                                                    ->status,
-
-                                            'name' =>
-                                                $row
-                                                    ->status,
-
-                                            'short_code' =>
-                                                strtolower(
-                                                    str_replace(
-                                                        ' ',
-                                                        '_',
-                                                        $row
-                                                            ->status
-                                                    )
-                                                ),
-
-                                            'count' =>
-                                                (int)
-                                                $row
-                                                    ->total,
-                                        ]
-                                    )
-                                    ->values(),
-                        ];
-                    }
-                )
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Replace Status Master
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            isset(
-                $payload['data']
-                    ['master_data']
-            )
-        ) {
-            $payload['data']
-                ['master_data']
-                ['statuses'] =
-                    $ownCvStatuses;
-        }
-
-        $payload['data']
-            ['daily_counts'] =
-                $dailyCounts;
-
-        /*
-        |--------------------------------------------------------------------------
-        | Pagination Links
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            isset(
-                $payload['data']
-                    ['pagination']
-            )
-        ) {
-            $pagination =
-                $payload['data']
-                    ['pagination'];
-
-            $currentPage =
-                (int)
-                (
-                    $pagination[
-                        'current_page'
-                    ]
-                    ?? 1
-                );
-
-            $lastPage =
-                max(
-                    1,
-                    (int)
-                    (
-                        $pagination[
-                            'last_page'
-                        ]
-                        ?? 1
-                    )
-                );
-
-            $buildUrl =
-                function (
-                    int $page
-                ) use (
-                    $request
-                ) {
-                    return
-                        $request->url()
-                        .
-                        '?'
-                        .
-                        http_build_query(
-                            array_merge(
-                                $request
-                                    ->except(
-                                        'page'
-                                    ),
-                                [
-                                    'page' =>
-                                        $page,
-                                ]
-                            )
-                        );
-                };
-
-            $payload['data']
-                ['pagination']
-                ['first_page_url'] =
-                    $buildUrl(
-                        1
-                    );
-
-            $payload['data']
-                ['pagination']
-                ['last_page_url'] =
-                    $buildUrl(
-                        $lastPage
-                    );
-
-            $payload['data']
-                ['pagination']
-                ['prev_page_url'] =
-                    $currentPage > 1
-                        ? $buildUrl(
-                            $currentPage - 1
-                        )
-                        : null;
-
-            $payload['data']
-                ['pagination']
-                ['next_page_url'] =
-                    $currentPage <
-                    $lastPage
-                        ? $buildUrl(
-                            $currentPage + 1
-                        )
-                        : null;
-
-            $links =
-                [];
-
-            $links[] = [
-                'url' =>
-                    $currentPage > 1
-                        ? $buildUrl(
-                            $currentPage - 1
-                        )
-                        : null,
-
-                'label' =>
-                    '&laquo; Previous',
-
-                'active' =>
-                    false,
-            ];
-
-            for (
-                $linkPage = 1;
-                $linkPage <= $lastPage;
-                $linkPage++
-            ) {
-                $links[] = [
-                    'url' =>
-                        $buildUrl(
-                            $linkPage
-                        ),
-
-                    'label' =>
-                        (string)
-                        $linkPage,
-
-                    'active' =>
-                        $linkPage ===
-                        $currentPage,
-                ];
-            }
-
-            $links[] = [
-                'url' =>
-                    $currentPage <
-                    $lastPage
-                        ? $buildUrl(
-                            $currentPage + 1
-                        )
-                        : null,
-
-                'label' =>
-                    'Next &raquo;',
-
-                'active' =>
-                    false,
-            ];
-
-            $payload['data']
-                ['pagination']
-                ['links'] =
-                    $links;
-        }
-
-        // My CV: resolve actors from the approval's actual ATS user IDs, not
-        // only from the nested response (which may have missing relationships).
-        if (isset($payload['data']['approvals']) && is_array($payload['data']['approvals'])) {
-            $cvApprovalIds = collect($payload['data']['approvals'])
-                ->pluck('cv_approval_id')->filter()->unique()->values()->all();
-            $cvApprovalRecords = \App\Models\Approval\AtsCandidateCvApproval::query()
-                ->where('organization_id', $organizationId)
-                ->whereIn('id', $cvApprovalIds)
-                ->get(['id', 'requested_by', 'reviewed_by'])->keyBy('id');
-
-            $actorIds = $cvApprovalRecords->flatMap(fn ($record) => [
-                $record->requested_by, $record->reviewed_by,
-            ])->filter()->unique()->values()->all();
-            $cvActors = User::query()->where('organization_id', $organizationId)
-                ->whereIn('id', $actorIds)->get()->keyBy('id');
-
-                // Resolve missing ATS avatars through mapped Workassist recruiter IDs.
-            $workassistImages = [];
-            $mappingByAtsUser = AtsUserRecruiterMapping::query()
-                ->where('organization_id', $organizationId)
-                ->where('external_platform', 'workassist')
-                ->whereIn('ats_user_id', $actorIds)
-                ->whereNotNull('external_recruiter_id')
-                ->get(['ats_user_id', 'external_recruiter_id'])
-                ->keyBy('ats_user_id');
-            $externalIds = $mappingByAtsUser->pluck('external_recruiter_id')->unique()->values()->all();
-            if ($externalIds && env('WORKASSIST_API_URL') && env('WORKASSIST_ATS_AUTH_KEY')) {
-                try {
-                    $imageResponse = Http::connectTimeout(3)->timeout(10)
-                        ->withHeaders([
-                            'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
-                            'Accept' => 'application/json',
-                        ])
-                        ->post(rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/profile-images', [
-                            'recruiter_ids' => $externalIds,
-                        ]);
-                    if ($imageResponse->successful() && (int) $imageResponse->json('status') === 200) {
-                        $workassistImages = collect($imageResponse->json('data', []))
-                            ->pluck('profile_image', 'recruiter_id')->all();
-                    }
-                } catch (\Throwable $exception) {
-                    Log::warning('My CV Workassist recruiter images unavailable', ['message' => $exception->getMessage()]);
-                }
-            }
-
-
-            $jobIds = collect($payload['data']['approvals'])
-                ->pluck('job.job_id')->filter()->unique()->values()->all();
-            $jobs = JobBasicDetail::query()->whereIn('id', $jobIds)
-                ->get(['id', 'created_at'])->keyBy('id');
-
-            foreach ($payload['data']['approvals'] as &$cvItem) {
-                $approvalRecord = $cvApprovalRecords->get($cvItem['cv_approval_id'] ?? null);
-                foreach (['requested_by' => 'requested_by', 'approved_by' => 'reviewed_by'] as $cardKey => $column) {
-                    $actorId = $approvalRecord?->{$column};
-                    $actor = $actorId ? $cvActors->get((int) $actorId) : null;
-                    if (! $actor) {
-                        continue;
-                    }
-                    $person = $this->approvalCardPerson($actor);
-                    // Keep existing nonempty fields and fill missing image/actor details.
-                    $existing = data_get($cvItem, 'approval_card.' . $cardKey, []);
-                    $cvItem['approval_card'][$cardKey] = array_merge(
-                        $person,
-                        is_array($existing) ? array_filter($existing, fn ($value) => $value !== null && $value !== '') : []
-                    );
-                    $externalId = $mappingByAtsUser->get((int) $actorId)?->external_recruiter_id;
-                    $cvItem['approval_card'][$cardKey]['profile_image'] =
-                        $actor->avatar_url ?: (
-                            $actor->profile_image ?: (
-                                ($externalId ? ($workassistImages[$externalId] ?? null) : null) ?: (
-                                    $actor->avatar ? \Illuminate\Support\Facades\Storage::url($actor->avatar) : null
-                                )
-                            )
-                        );
-                }
-                $job = $jobs->get(data_get($cvItem, 'job.job_id'));
-                $cvItem['job']['created_at'] = $job?->created_at
-                    ? Carbon::parse($job->created_at)->format('Y-m-d h:i:s A')
-                    : null;
-            }
-            unset($cvItem);
-        }
-
-
-        if (isset($payload['data']['master_data']) && is_array($payload['data']['master_data'])) {
-            unset(
-                $payload['data']['master_data']['status'],
-                $payload['data']['master_data']['internal_recruiters'],
-                $payload['data']['master_data']['requested_by'],
-                $payload['data']['master_data']['owners'],
-                $payload['data']['master_data']['owner'],
-                $payload['data']['master_data']['recruiters']
-            );
-        }
-        if (isset($payload['data']['approvals']) && is_array($payload['data']['approvals'])) {
-            foreach ($payload['data']['approvals'] as &$item) {
-                unset(
-                    $item['requested_by'], $item['requested_on'],
-                    $item['reviewed_by'], $item['reviewed_on'],
-                    $item['internal_recruiters'], $item['owners'], $item['owner'],
-                    $item['audit_log']
-                );
-            }
-            unset($item);
-        }
-
-        return response()->json(
-            $payload,
-            $response->getStatusCode()
-        );
-
-    } catch (\Throwable $e) {
-
-        Log::error(
-            'My approval status error: ' .
-            $e->getMessage(),
-            [
-                'user_id' =>
-                    $request->user()?->id,
-
-                'type' =>
-                    $request->type
-                    ?? null,
-
-                'line' =>
-                    $e->getLine(),
-
-                'file' =>
-                    $e->getFile(),
-            ]
-        );
-
-        return response()->json(
-            data_res(
-                500,
-                Config::get(
-                    'api_messages.went_wrong'
-                ),
-                [
-                    'error' =>
-                        $e->getMessage(),
-                ]
-            ),
-            500
-        );
-    }
-}
-
-public function myJobSourcing(Request $request)
+ public function index(Request $request)
 {
     try {
         $user = $request->user();
-        $organizationId = $user->organization_id;
-
-        $validator = \Illuminate\Support\Facades\Validator::make(
-            $request->all(),
-            [
-                'search' => 'nullable|string|max:255',
-                'job_id' => 'nullable|integer|min:1',
-                'job_title' => 'nullable|string|max:255',
-                'candidate_id' => 'nullable|integer|min:1',
-                'name' => 'nullable|string|max:255',
-                'email' => 'nullable|string|max:255',
-                'requested_by' => 'nullable|integer|min:1',
-                'status' => 'nullable|in:all,Pending,Approved,Rejected',
-                'page' => 'nullable|integer|min:1',
-                'per_page' => 'nullable|integer|min:1|max:100',
-            ]
-        );
-
-        if ($validator->fails()) {
-            return response()->json(
-                data_res(
-                    201,
-                    config('api_messages.invalid'),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
-
-        $data = $validator->validated();
-
-        $search = trim($data['search'] ?? '');
-        $jobTitle = trim($data['job_title'] ?? '');
-        $candidateName = trim($data['name'] ?? '');
-        $email = trim($data['email'] ?? '');
-
-        $page = (int) ($data['page'] ?? 1);
-        $perPage = (int) ($data['per_page'] ?? 10);
-
-        /*
-        |--------------------------------------------------------------------------
-        | Only Login User's Created Jobs
-        |--------------------------------------------------------------------------
-        */
-
-        $jobsQuery = \App\Models\Job\JobBasicDetail::query()
-            ->where('recruiter_id', $user->id);
-
-        /*
-        |--------------------------------------------------------------------------
-        | Base Sourcing Query
-        |--------------------------------------------------------------------------
-        */
-
-        $baseQuery =
-            \App\Models\Approval\AtsCandidateCvApproval::query()
-                ->where('organization_id', $organizationId)
-                ->whereIn('job_source', [
-                    'ats_jobs_only',
-                    'ats_posted_workassist_job',
-                ])
-                ->where('requested_by', '!=', $user->id)
-                ->whereIn(
-                    'job_id',
-                    (clone $jobsQuery)->select('id')
-                );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Latest CV Approval Record
-        |--------------------------------------------------------------------------
-        */
-
-        $approvalTable =
-            (new \App\Models\Approval\AtsCandidateCvApproval())
-                ->getTable();
-
-        $baseQuery->whereNotExists(
-            function ($query) use ($approvalTable) {
-                $query->selectRaw('1')
-                    ->from($approvalTable . ' as latest_cv')
-                    ->whereColumn(
-                        'latest_cv.organization_id',
-                        $approvalTable . '.organization_id'
-                    )
-                    ->whereColumn(
-                        'latest_cv.job_id',
-                        $approvalTable . '.job_id'
-                    )
-                    ->whereColumn(
-                        'latest_cv.job_source',
-                        $approvalTable . '.job_source'
-                    )
-                    ->whereColumn(
-                        'latest_cv.candidate_source',
-                        $approvalTable . '.candidate_source'
-                    )
-                    ->whereColumn(
-                        'latest_cv.id',
-                        '>',
-                        $approvalTable . '.id'
-                    )
-                    ->where(function ($candidateQuery) use (
-                        $approvalTable
-                    ) {
-                        $candidateQuery->where(function ($local) use (
-                            $approvalTable
-                        ) {
-                            $local->where(
-                                'latest_cv.candidate_source',
-                                'ats_candidate'
-                            )->whereColumn(
-                                'latest_cv.candidate_id',
-                                $approvalTable . '.candidate_id'
-                            );
-                        })->orWhere(function ($remote) use (
-                            $approvalTable
-                        ) {
-                            $remote->where(
-                                'latest_cv.candidate_source',
-                                'workassist_candidate'
-                            )->whereColumn(
-                                'latest_cv.external_candidate_id',
-                                $approvalTable . '.external_candidate_id'
-                            );
-                        });
-                    });
-            }
-        );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Unique Sourcing Users Master
-        |--------------------------------------------------------------------------
-        */
-
-        $sourcedUserIds = (clone $baseQuery)
-            ->whereNotNull('requested_by')
-            ->distinct()
-            ->pluck('requested_by');
-
-        $sourcedByMaster = \App\Models\User::query()
-            ->where('organization_id', $organizationId)
-            ->whereIn('id', $sourcedUserIds)
-            ->orderBy('first_name')
-            ->orderBy('last_name')
-            ->get([
-                'id',
-                'first_name',
-                'last_name',
-            ])
-            ->map(function ($person) {
-                return [
-                    'id' => (int) $person->id,
-                    'name' => trim(
-                        ($person->first_name ?? '')
-                        . ' '
-                        . ($person->last_name ?? '')
-                    ),
-                ];
-            })
-            ->values();
-
-        $masterData = [
-            'sourced_by' => $sourcedByMaster,
-            'cv_approval_statuses' => [
-                'Pending',
-                'Approved',
-                'Rejected',
-            ],
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | Apply Job Filters
-        |--------------------------------------------------------------------------
-        */
-
-        $approvalQuery = clone $baseQuery;
-
-        if (! empty($data['job_id'])) {
-            $jobId = (int) $data['job_id'];
-
-            $approvalQuery->where(function ($query) use ($jobId) {
-                $query->where('job_id', $jobId)
-                    ->orWhere('external_job_id', $jobId);
-            });
-        }
-
-        if ($jobTitle !== '') {
-            $approvalQuery->whereHas(
-                'job',
-                function ($query) use ($jobTitle) {
-                    $query->where(
-                        'job_title',
-                        'like',
-                        '%' . $jobTitle . '%'
-                    );
-                }
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Candidate ID Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if (! empty($data['candidate_id'])) {
-            $candidateId = (int) $data['candidate_id'];
-
-            $approvalQuery->where(function ($query) use (
-                $candidateId
-            ) {
-                $query->where(function ($local) use (
-                    $candidateId
-                ) {
-                    $local->where(
-                        'candidate_source',
-                        'ats_candidate'
-                    )->where(
-                        'candidate_id',
-                        $candidateId
-                    );
-                })->orWhere(function ($remote) use (
-                    $candidateId
-                ) {
-                    $remote->where(
-                        'candidate_source',
-                        'workassist_candidate'
-                    )->where(
-                        'external_candidate_id',
-                        $candidateId
-                    );
-                });
-            });
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Requested By Filter
-        |--------------------------------------------------------------------------
-        |
-        | Common ATS parameter: requested_by
-        |
-        */
-
-        if (! empty($data['requested_by'])) {
-            $approvalQuery->where(
-                'requested_by',
-                (int) $data['requested_by']
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Workassist Candidate Batch Fetch
-        |--------------------------------------------------------------------------
-        */
-
-        $remoteCandidates = collect();
-
-        $fetchWorkassistCandidates = function ($ids) {
-            $result = collect();
-
-            $ids = collect($ids)
-                ->filter()
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values();
-
-            foreach ($ids->chunk(100) as $chunk) {
-                $response =
-                    \Illuminate\Support\Facades\Http::connectTimeout(5)
-                        ->timeout(20)
-                        ->withHeaders([
-                            'authkey' => env(
-                                'WORKASSIST_ATS_AUTH_KEY'
-                            ),
-                            'Accept' => 'application/json',
-                        ])
-                        ->post(
-                            rtrim(
-                                (string) env('WORKASSIST_API_URL'),
-                                '/'
-                            ) . '/api/v1/ats/job-seekers-details',
-                            [
-                                'job_seeker_ids' =>
-                                    $chunk->values()->all(),
-                            ]
-                        );
-
-                if (
-                    ! $response->successful()
-                    || (int) $response->json('status') !== 200
-                ) {
-                    throw new \RuntimeException(
-                        'Unable to fetch Workassist candidates.'
-                    );
-                }
-
-                $payload = $response->json('data', []);
-
-                $items =
-                    data_get($payload, 'job_seekers.data')
-                    ?? data_get($payload, 'job_seekers')
-                    ?? data_get($payload, 'data')
-                    ?? $payload;
-
-                foreach ($items as $item) {
-                    if (! is_array($item)) {
-                        continue;
-                    }
-
-                    $id = (int) (
-                        $item['id']
-                        ?? $item['job_seeker_id']
-                        ?? 0
-                    );
-
-                    if ($id && $chunk->contains($id)) {
-                        $result->put($id, $item);
-                    }
-                }
-            }
-
-            return $result;
-        };
-
-        /*
-        |--------------------------------------------------------------------------
-        | Candidate Name Resolver
-        |--------------------------------------------------------------------------
-        */
-
-        $resolveCandidateName = function ($candidate) {
-            if (! $candidate) {
-                return null;
-            }
-
-            $name = data_get($candidate, 'full_name')
-                ?: data_get($candidate, 'name');
-
-            if (! $name) {
-                $name = trim(
-                    data_get($candidate, 'first_name', '')
-                    . ' '
-                    . data_get($candidate, 'middle_name', '')
-                    . ' '
-                    . data_get($candidate, 'last_name', '')
-                );
-            }
-
-            return trim((string) $name) ?: null;
-        };
-
-        /*
-        |--------------------------------------------------------------------------
-        | Fetch Eligible Workassist Candidates For Search
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            $search !== ''
-            || $candidateName !== ''
-            || $email !== ''
-        ) {
-            $remoteIds = (clone $approvalQuery)
-                ->where(
-                    'candidate_source',
-                    'workassist_candidate'
-                )
-                ->whereNotNull('external_candidate_id')
-                ->distinct()
-                ->pluck('external_candidate_id');
-
-            $remoteCandidates =
-                $fetchWorkassistCandidates($remoteIds);
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Candidate Name And Email Filters
-        |--------------------------------------------------------------------------
-        */
-
-        $applyCandidateFilter = function (
-            $field,
-            $value
-        ) use (
-            $approvalQuery,
-            $remoteCandidates,
-            $resolveCandidateName
-        ) {
-            if ($value === '') {
-                return;
-            }
-
-            $matchedRemoteIds = $remoteCandidates
-                ->filter(function ($candidate) use (
-                    $field,
-                    $value,
-                    $resolveCandidateName
-                ) {
-                    $actualValue = $field === 'full_name'
-                        ? $resolveCandidateName($candidate)
-                        : data_get($candidate, 'email');
-
-                    return mb_stripos(
-                        (string) $actualValue,
-                        $value
-                    ) !== false;
-                })
-                ->keys()
-                ->all();
-
-            $approvalQuery->where(function ($query) use (
-                $field,
-                $value,
-                $matchedRemoteIds
-            ) {
-                $query->where(function ($local) use (
-                    $field,
-                    $value
-                ) {
-                    $local->where(
-                        'candidate_source',
-                        'ats_candidate'
-                    )->whereHas(
-                        'candidate',
-                        function ($candidate) use (
-                            $field,
-                            $value
-                        ) {
-                            $candidate->where(
-                                $field,
-                                'like',
-                                '%' . $value . '%'
-                            );
-                        }
-                    );
-                })->orWhere(function ($remote) use (
-                    $matchedRemoteIds
-                ) {
-                    $remote->where(
-                        'candidate_source',
-                        'workassist_candidate'
-                    )->whereIn(
-                        'external_candidate_id',
-                        $matchedRemoteIds
-                    );
-                });
-            });
-        };
-
-        $applyCandidateFilter(
-            'full_name',
-            $candidateName
-        );
-
-        $applyCandidateFilter(
-            'email',
-            $email
-        );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Common Search
-        |--------------------------------------------------------------------------
-        |
-        | Job ID
-        | External Job ID
-        | Job Title
-        | ATS Candidate ID
-        | Workassist Candidate ID
-        | Candidate Name
-        | Candidate Email
-        |
-        */
-
-        if ($search !== '') {
-            $matchedRemoteIds = $remoteCandidates
-                ->filter(function ($candidate) use (
-                    $search,
-                    $resolveCandidateName
-                ) {
-                    return mb_stripos(
-                        (string) $resolveCandidateName($candidate),
-                        $search
-                    ) !== false
-                    || mb_stripos(
-                        (string) data_get($candidate, 'email'),
-                        $search
-                    ) !== false;
-                })
-                ->keys()
-                ->all();
-
-            $approvalQuery->where(function ($query) use (
-                $search,
-                $matchedRemoteIds
-            ) {
-                $query->whereHas(
-                    'job',
-                    function ($job) use ($search) {
-                        $job->where(
-                            'job_title',
-                            'like',
-                            '%' . $search . '%'
-                        );
-                    }
-                )->orWhere(function ($local) use ($search) {
-                    $local->where(
-                        'candidate_source',
-                        'ats_candidate'
-                    )->whereHas(
-                        'candidate',
-                        function ($candidate) use ($search) {
-                            $candidate->where(
-                                'full_name',
-                                'like',
-                                '%' . $search . '%'
-                            )->orWhere(
-                                'email',
-                                'like',
-                                '%' . $search . '%'
-                            );
-                        }
-                    );
-                })->orWhere(function ($remote) use (
-                    $matchedRemoteIds
-                ) {
-                    $remote->where(
-                        'candidate_source',
-                        'workassist_candidate'
-                    )->whereIn(
-                        'external_candidate_id',
-                        $matchedRemoteIds
-                    );
-                });
-
-                if (ctype_digit($search)) {
-                    $numericSearch = (int) $search;
-
-                    $query->orWhere(
-                        'job_id',
-                        $numericSearch
-                    )->orWhere(
-                        'external_job_id',
-                        $numericSearch
-                    )->orWhere(function ($local) use (
-                        $numericSearch
-                    ) {
-                        $local->where(
-                            'candidate_source',
-                            'ats_candidate'
-                        )->where(
-                            'candidate_id',
-                            $numericSearch
-                        );
-                    })->orWhere(function ($remote) use (
-                        $numericSearch
-                    ) {
-                        $remote->where(
-                            'candidate_source',
-                            'workassist_candidate'
-                        )->where(
-                            'external_candidate_id',
-                            $numericSearch
-                        );
-                    });
-                }
-            });
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Summary Before Status Filter And Pagination
-        |--------------------------------------------------------------------------
-        */
-
-        $statusCounts = (clone $approvalQuery)
-            ->selectRaw('status, COUNT(*) as total')
-            ->groupBy('status')
-            ->pluck('total', 'status');
-
-        $summary = [
-            'total_sourced' => (int) $statusCounts->sum(),
-
-            'pending_cv' =>
-                (int) $statusCounts->get('Pending', 0),
-
-            'approved_cv' =>
-                (int) $statusCounts->get('Approved', 0),
-
-            'rejected_cv' =>
-                (int) $statusCounts->get('Rejected', 0),
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | CV Approval Status Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            ! empty($data['status'])
-            && $data['status'] !== 'all'
-        ) {
-            $approvalQuery->where(
-                'status',
-                $data['status']
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Latest 10 Jobs Pagination
-        |--------------------------------------------------------------------------
-        */
-
-        $jobs = (clone $jobsQuery)
-            ->whereIn(
-                'id',
-                (clone $approvalQuery)->select('job_id')
-            )
-            ->with([
-                'companyDetail.company',
-                'jobLocation',
-            ])
-            ->orderByDesc('created_at')
-            ->orderByDesc('id')
-            ->paginate(
-                $perPage,
-                ['*'],
-                'page',
-                $page
-            )
-            ->appends(
-                collect($data)->except('page')->all()
-            );
-
-        $jobIds = $jobs->getCollection()
-            ->pluck('id')
-            ->all();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Fetch Candidates For Paginated Jobs Only
-        |--------------------------------------------------------------------------
-        */
-
-        $approvals = (clone $approvalQuery)
-            ->whereIn('job_id', $jobIds)
-            ->with([
-                'candidate',
-                'requester',
-            ])
-            ->orderByDesc('requested_at')
-            ->orderByDesc('id')
-            ->get();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Fetch Remaining Workassist Candidate Details
-        |--------------------------------------------------------------------------
-        */
-
-        $missingRemoteIds = $approvals
-            ->where(
-                'candidate_source',
-                'workassist_candidate'
-            )
-            ->pluck('external_candidate_id')
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->diff($remoteCandidates->keys());
-
-        if ($missingRemoteIds->isNotEmpty()) {
-            $remoteCandidates = $remoteCandidates->replace(
-                $fetchWorkassistCandidates(
-                    $missingRemoteIds
-                )
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Current Pipeline Stage
-        |--------------------------------------------------------------------------
-        */
-
-        $mappings =
-            \App\Models\Candidates\CandidatePipelineMapping::query()
-                ->whereIn('job_id', $jobIds)
-                ->whereIn('job_source', [
-                    'ats_jobs_only',
-                    'ats_posted_workassist_job',
-                ])
-                ->whereIn(
-                    'pipeline_id',
-                    \Illuminate\Support\Facades\DB::table(
-                        'ats_pipelines'
-                    )
-                        ->where(
-                            'organization_id',
-                            $organizationId
-                        )
-                        ->select('id')
-                )
-                ->orderByDesc('id')
-                ->get([
-                    'id',
-                    'job_id',
-                    'job_source',
-                    'candidate_id',
-                    'external_candidate_id',
-                    'candidate_source',
-                    'pipeline_id',
-                    'pipeline_stage_id',
-                ]);
-
-        $stageIds = $mappings
-            ->pluck('pipeline_stage_id')
-            ->filter()
-            ->unique();
-
-        $stages =
-            \Illuminate\Support\Facades\DB::table(
-                'ats_pipeline_stages'
-            )
-                ->whereIn('id', $stageIds)
-                ->get([
-                    'id',
-                    'pipeline_id',
-                    'name',
-                ])
-                ->keyBy('id');
-
-        /*
-        |--------------------------------------------------------------------------
-        | Candidate And Job Source Specific Mapping Key
-        |--------------------------------------------------------------------------
-        */
-
-        $mappingKey = function ($record) {
-            $candidateId =
-                $record->candidate_source === 'workassist_candidate'
-                    ? $record->external_candidate_id
-                    : $record->candidate_id;
-
-            return implode(':', [
-                $record->job_source,
-                $record->job_id,
-                $record->candidate_source,
-                $candidateId,
-            ]);
-        };
-
-        $mappingByCandidate = $mappings
-            ->unique($mappingKey)
-            ->keyBy($mappingKey);
-
-        /*
-        |--------------------------------------------------------------------------
-        | Date And Time Formatter
-        |--------------------------------------------------------------------------
-        */
-
-        $formatDate = function ($value) {
-            if (! $value) {
-                return null;
-            }
-
-            $date = \Carbon\Carbon::parse($value)
-                ->timezone('Asia/Kolkata');
-
-            return [
-                'date' => $date->format('d-m-Y'),
-                'time' => $date->format('h:i A'),
-            ];
-        };
-
-        /*
-        |--------------------------------------------------------------------------
-        | Group Candidates By Job
-        |--------------------------------------------------------------------------
-        */
-
-        $approvalsByJob = $approvals->groupBy('job_id');
-
-        /*
-        |--------------------------------------------------------------------------
-        | Necessary UI Listing Data Only
-        |--------------------------------------------------------------------------
-        */
-
-        $rows = $jobs->getCollection()
-            ->map(function ($job) use (
-                $approvalsByJob,
-                $remoteCandidates,
-                $resolveCandidateName,
-                $mappingByCandidate,
-                $mappingKey,
-                $stages,
-                $formatDate
-            ) {
-                $jobApprovals = $approvalsByJob
-                    ->get($job->id, collect());
-
-                $candidates = $jobApprovals
-                    ->map(function ($approval) use (
-                        $remoteCandidates,
-                        $resolveCandidateName,
-                        $mappingByCandidate,
-                        $mappingKey,
-                        $stages,
-                        $formatDate
-                    ) {
-                        $isWorkassist =
-                            $approval->candidate_source
-                            === 'workassist_candidate';
-
-                        $candidateId = $isWorkassist
-                            ? $approval->external_candidate_id
-                            : $approval->candidate_id;
-
-                        $candidate = $isWorkassist
-                            ? $remoteCandidates->get(
-                                $candidateId
-                            )
-                            : $approval->candidate;
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Current Pipeline Stage
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $mapping = $mappingByCandidate
-                            ->get(
-                                $mappingKey($approval)
-                            );
-
-                        $stage = $mapping
-                            ? $stages->get(
-                                $mapping->pipeline_stage_id
-                            )
-                            : null;
-
-                        if (
-                            $stage
-                            && (int) $stage->pipeline_id
-                                !== (int) $mapping->pipeline_id
-                        ) {
-                            $stage = null;
-                        }
-
-                        $pipelineStage = $stage?->name;
-
-                        if (
-                            ! $pipelineStage
-                            && $approval->status === 'Pending'
-                        ) {
-                            $pipelineStage =
-                                'Awaiting CV Approval';
-                        }
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Sourcing Recruiter
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $requester = $approval->requester;
-
-                        return [
-                            'candidate_id' => $candidateId
-                                ? (int) $candidateId
-                                : null,
-
-                            'candidate_source' =>
-                                $approval->candidate_source,
-
-                            'candidate_name' =>
-                                $resolveCandidateName(
-                                    $candidate
-                                ),
-
-                            'sourced_by' => [
-                                'id' =>
-                                    (int) $approval->requested_by,
-
-                                'name' => $requester
-                                    ? trim(
-                                        ($requester->first_name ?? '')
-                                        . ' '
-                                        . ($requester->last_name ?? '')
-                                    )
-                                    : null,
-                            ],
-
-                            'cv_approval_status' =>
-                                $approval->status,
-
-                            'pipeline_stage' =>
-                                $pipelineStage,
-
-                            'sourced_at' =>
-                                $formatDate(
-                                    $approval->requested_at
-                                ),
-                        ];
-                    })
-                    ->values();
-
-                return [
-                    'job_id' => (int) $job->id,
-
-                    'external_job_id' =>
-                        $jobApprovals->first()?->external_job_id,
-
-                    'job_source' =>
-                        $jobApprovals->first()?->job_source,
-
-                    'job_title' =>
-                        $job->job_title,
-
-                    'company_name' =>
-                        $job->companyDetail?->company?->company_name,
-
-                    'job_location' =>
-                        $job->jobLocation
-                            ->pluck('city_name')
-                            ->filter()
-                            ->unique()
-                            ->implode(', '),
-
-                    'total_sourced' =>
-                        $candidates->count(),
-
-                    'candidates' =>
-                        $candidates,
-                ];
-            })
-            ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Final Response
-        |--------------------------------------------------------------------------
-        */
-
-        return response()->json(
-            data_res(
-                200,
-                'My job sourcing fetched successfully.',
-                [
-                    'is_read_only' => true,
-
-                    'summary' => $summary,
-
-                    'master_data' => $masterData,
-
-                    'jobs' => $rows,
-
-                    'pagination' => [
-                        'current_page' =>
-                            $jobs->currentPage(),
-
-                        'last_page' =>
-                            $jobs->lastPage(),
-
-                        'per_page' =>
-                            $jobs->perPage(),
-
-                        'total' =>
-                            $jobs->total(),
-
-                        'from' =>
-                            $jobs->firstItem(),
-
-                        'to' =>
-                            $jobs->lastItem(),
-
-                        'first_page_url' =>
-                            $jobs->url(1),
-
-                        'last_page_url' =>
-                            $jobs->url(
-                                $jobs->lastPage()
-                            ),
-
-                        'next_page_url' =>
-                            $jobs->nextPageUrl(),
-
-                        'prev_page_url' =>
-                            $jobs->previousPageUrl(),
-
-                        'links' =>
-                            $jobs->linkCollection()->values(),
-                    ],
-                ]
-            ),
-            200
-        );
-
-    } catch (\Throwable $e) {
-        \Illuminate\Support\Facades\Log::error(
-            'My job sourcing error',
-            [
-                'user_id' => $request->user()?->id,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile(),
-            ]
-        );
-
-        return response()->json(
-            data_res(
-                500,
-                config('api_messages.went_wrong'),
-                null
-            ),
-            500
-        );
-    }
-}
-
-
-// public function jobApprovals(Request $request)
-// {
-//     try {
-//         $user = $request->user();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Super Admin
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $isSuperAdmin =
-//             (int) $user->id === 1
-//             ||
-//             $user->hasRole('super-admin');
-
-//         $hasJobApprovalModulePermission =
-//             $user->can('approvals.job_approval');
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Filters
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $search = trim(
-//             (string) $request->get(
-//                 'search',
-//                 ''
-//             )
-//         );
-
-//         $statusId =
-//             $request->filled('status_id')
-//                 ? (int) $request->status_id
-//                 : null;
-
-//         $requestedBy =
-//             $request->filled('requested_by')
-//                 ? (int) $request->requested_by
-//                 : null;
-
-//         $internalRecruiterId =
-//             $request->filled(
-//                 'internal_recruiter_id'
-//             )
-//                 ? (int) $request->internal_recruiter_id
-//                 : null;
-
-//         $jobId =
-//             $request->filled('job_id')
-//                 ? (int) $request->job_id
-//                 : null;
-
-//         $companyId =
-//             $request->filled('company_id')
-//                 ? (int) $request->company_id
-//                 : null;
-
-//         $jobSource = trim(
-//             (string) $request->get(
-//                 'job_source',
-//                 ''
-//             )
-//         );
-
-//         $fromDate =
-//             $request->get('from_date');
-
-//         $toDate =
-//             $request->get('to_date');
-
-//         $sortBy =
-//             $request->get(
-//                 'sort_by',
-//                 'new_to_old'
-//             );
-
-//         $page = max(
-//             (int) $request->get(
-//                 'page',
-//                 1
-//             ),
-//             1
-//         );
-
-//         $perPage = max(
-//             (int) $request->get(
-//                 'per_page',
-//                 10
-//             ),
-//             1
-//         );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Pagination Fetch Behaviour
-//         |--------------------------------------------------------------------------
-//         |
-//         | Only page/per_page:
-//         | fetch only requested page records from DB.
-//         |
-//         | Page + any actual filter:
-//         | keep existing full-dataset filtering behaviour unchanged.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $hasAdditionalFilters =
-//             $search !== ''
-//             ||
-//             $statusId !== null
-//             ||
-//             $requestedBy !== null
-//             ||
-//             $internalRecruiterId !== null
-//             ||
-//             $jobId !== null
-//             ||
-//             $companyId !== null
-//             ||
-//             (
-//                 $jobSource !== ''
-//                 &&
-//                 $jobSource !== 'all'
-//             )
-//             ||
-//             ! empty($fromDate)
-//             ||
-//             ! empty($toDate)
-//             ||
-//             (
-//                 $request->filled('sort_by')
-//                 &&
-//                 $sortBy !== 'new_to_old'
-//             );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Allowed Job Statuses
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $allowedStatusIds = [
-//             24, // Draft
-//             25, // Under Review
-//             26, // Active
-//             28, // Rejected
-//             29, // Inactive
-//             30, // Expired
-//             31, // Approved
-//             32, // Repost
-//         ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Base ATS Query
-//         |--------------------------------------------------------------------------
-//         |
-//         | IMPORTANT:
-//         |
-//         | Approval listing always starts from local ATS jobs.
-//         |
-//         | So pure Workassist jobs can never enter this listing.
-//         |
-//         | Allowed:
-//         |
-//         | ats_jobs_only
-//         | ats_posted_workassist_job
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $baseQuery =
-//             JobBasicDetail::query()
-//                 ->whereIn(
-//                     'status_id',
-//                     $allowedStatusIds
-//                 );
-
-//         $isTracking = $request->attributes->get('internal_my_approval_tracking') === true;
-
-//         if (! $isSuperAdmin) {
-//             $baseQuery->where('recruiter_id', '!=', $user->id);
-//             $baseQuery->whereHas('internalRecruiterResponsibilities', function ($query) use ($user) {
-//                 $query->where('user_id', $user->id)
-//                     ->where('job_approval', true);
-//             });
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Status Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             $statusId
-//             &&
-//             in_array(
-//                 $statusId,
-//                 $allowedStatusIds,
-//                 true
-//             )
-//         ) {
-//             $baseQuery->where(
-//                 'status_id',
-//                 $statusId
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Job Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($jobId) {
-//             $baseQuery->where(
-//                 'id',
-//                 $jobId
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Requested By Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($requestedBy) {
-//             $baseQuery->where(
-//                 'recruiter_id',
-//                 $requestedBy
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Company Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($companyId) {
-//             $baseQuery->whereHas(
-//                 'companyDetail',
-//                 function ($query) use ($companyId) {
-//                     $query->where(
-//                         'company_id',
-//                         $companyId
-//                     );
-//                 }
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Internal Recruiter Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($internalRecruiterId) {
-//             $baseQuery->whereHas(
-//                 'internalRecruiterResponsibilities',
-//                 function ($query) use ($internalRecruiterId) {
-//                     $query
-//                         ->where(
-//                             'user_id',
-//                             $internalRecruiterId
-//                         )
-//                         ->where(
-//                             'job_approval',
-//                             true
-//                         );
-//                 }
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Date Range
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($fromDate) {
-//             $baseQuery->whereDate(
-//                 'created_at',
-//                 '>=',
-//                 $fromDate
-//             );
-//         }
-
-//         if ($toDate) {
-//             $baseQuery->whereDate(
-//                 'created_at',
-//                 '<=',
-//                 $toDate
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Search
-//         |--------------------------------------------------------------------------
-//         |
-//         | Search:
-//         |
-//         | Job title
-//         | Job ID
-//         | Location
-//         | Company name
-//         | Company code
-//         | Display company name
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($search !== '') {
-//             $baseQuery->where(
-//                 function ($query) use ($search) {
-//                     $query
-//                         ->where(
-//                             'job_title',
-//                             'like',
-//                             '%' . $search . '%'
-//                         )
-
-//                         ->orWhere(
-//                             'id',
-//                             $search
-//                         )
-
-//                         ->orWhereHas(
-//                             'jobLocation',
-//                             function ($locationQuery) use ($search) {
-//                                 $locationQuery
-//                                     ->where(
-//                                         'city_name',
-//                                         'like',
-//                                         '%' . $search . '%'
-//                                     );
-//                             }
-//                         )
-
-//                         ->orWhereHas(
-//                             'companyDetail.company',
-//                             function ($companyQuery) use ($search) {
-//                                 $companyQuery
-//                                     ->where(
-//                                         'company_name',
-//                                         'like',
-//                                         '%' . $search . '%'
-//                                     )
-//                                     ->orWhere(
-//                                         'company_code',
-//                                         'like',
-//                                         '%' . $search . '%'
-//                                     );
-//                             }
-//                         )
-
-//                         ->orWhereHas(
-//                             'primaryResponsibilityDetail',
-//                             function ($primaryQuery) use ($search) {
-//                                 $primaryQuery
-//                                     ->where(
-//                                         'display_company_name',
-//                                         'like',
-//                                         '%' . $search . '%'
-//                                     );
-//                             }
-//                         );
-//                 }
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Pagination Total / Summary Before DB Page Fetch
-//         |--------------------------------------------------------------------------
-//         |
-//         | When there are no additional filters, only the requested page rows
-//         | will be hydrated below. Total and summary are calculated separately
-//         | so existing pagination/summary response remains correct.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $dbPaginationTotal = null;
-//         $dbPaginationSummaryCounts = null;
-
-//         if (! $hasAdditionalFilters) {
-//             $dbPaginationTotal =
-//                 (int) (clone $baseQuery)
-//                     ->count();
-
-//             $dbPaginationSummaryCounts =
-//                 (clone $baseQuery)
-//                     ->select(
-//                         'status_id',
-//                         DB::raw('COUNT(*) as aggregate')
-//                     )
-//                     ->groupBy('status_id')
-//                     ->pluck(
-//                         'aggregate',
-//                         'status_id'
-//                     );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Complete Master Data Dataset Before Pagination
-//         |--------------------------------------------------------------------------
-//         |
-//         | Master data must always come from the complete permitted/filtered
-//         | approval dataset and must never depend on the current page records.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $masterAtsJobs =
-//             (clone $baseQuery)
-//                 ->with([
-//                     'status:id,name,short_code',
-
-//                     'companyDetail:id,job_basic_detail_id,company_id',
-
-//                     'companyDetail.company:id,company_code,company_name',
-
-//                     'internalRecruiterResponsibilities' =>
-//                         function ($query) {
-//                             $query
-//                                 ->where(
-//                                     'job_approval',
-//                                     true
-//                                 )
-//                                 ->with([
-//                                     'user:id,first_name,last_name,email,mobile_country_code,mobile_number,avatar,status',
-//                                 ]);
-//                         },
-//                 ])
-//                 ->get();
-
-//         $masterAtsJobIds =
-//             $masterAtsJobs
-//                 ->pluck('id')
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         $masterWorkassistMappings =
-//             AtsJobMapping::query()
-//                 ->whereIn(
-//                     'ats_job_id',
-//                     $masterAtsJobIds->all()
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'sync_status',
-//                     'published'
-//                 )
-//                 ->whereNotNull(
-//                     'external_job_id'
-//                 )
-//                 ->get()
-//                 ->keyBy(
-//                     fn ($mapping) =>
-//                         (int) $mapping->ats_job_id
-//                 );
-
-//         if (
-//             $jobSource !== ''
-//             &&
-//             $jobSource !== 'all'
-//         ) {
-//             if (
-//                 ! in_array(
-//                     $jobSource,
-//                     [
-//                         'ats_jobs_only',
-//                         'ats_posted_workassist_job',
-//                     ],
-//                     true
-//                 )
-//             ) {
-//                 $masterAtsJobs = collect([]);
-//             } else {
-//                 $masterAtsJobs =
-//                     $masterAtsJobs
-//                         ->filter(
-//                             function ($job) use (
-//                                 $jobSource,
-//                                 $masterWorkassistMappings
-//                             ) {
-//                                 $mapping =
-//                                     $masterWorkassistMappings
-//                                         ->get(
-//                                             (int) $job->id
-//                                         );
-
-//                                 $resolvedSource =
-//                                     $mapping
-//                                         ? 'ats_posted_workassist_job'
-//                                         : 'ats_jobs_only';
-
-//                                 return
-//                                     $resolvedSource
-//                                     ===
-//                                     $jobSource;
-//                             }
-//                         )
-//                         ->values();
-//             }
-//         }
-
-//         $masterRequestedByUserIds =
-//             $masterAtsJobs
-//                 ->pluck('recruiter_id')
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         $masterRequestedByUsers =
-//             User::query()
-//                 ->whereIn(
-//                     'id',
-//                     $masterRequestedByUserIds->all()
-//                 )
-//                 ->get([
-//                     'id',
-//                     'first_name',
-//                     'last_name',
-//                     'email',
-//                     'avatar',
-//                     'status',
-//                 ])
-//                 ->keyBy('id');
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Load ATS Jobs
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $atsJobs =
-//             $baseQuery
-//                 ->with([
-//                     'jobLocation:id,country_id,state_id,city_name',
-
-//                     'jobLocation.state',
-
-//                     'status:id,name,short_code',
-
-//                     'primaryResponsibilityDetail:id,job_basic_detail_id,display_company_name',
-
-//                     'primaryResponsibilityDetail.jobType:id,type,name,short_code',
-
-//                     'companyDetail:id,job_basic_detail_id,company_id,primary_hr_contact_id,external_hr_contact_id,visibility_type',
-
-//                     'companyDetail.company:id,company_code,company_name,legal_name,industry,status',
-
-//                     'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
-
-//                     'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
-
-//                     'visibilityUsers:id,first_name,last_name,email,status',
-
-//                     'internalRecruiterResponsibilities' =>
-//                         function ($query) {
-//                             $query
-//                                 ->where(
-//                                     'job_approval',
-//                                     true
-//                                 )
-//                                 ->with([
-//                                     'user:id,first_name,last_name,email,mobile_country_code,mobile_number,avatar,status',
-//                                 ]);
-//                         },
-//                 ])
-//                 ->when(
-//                     ! $hasAdditionalFilters,
-//                     function ($query) use (
-//                         $page,
-//                         $perPage
-//                     ) {
-//                         $query
-//                             ->orderByRaw(
-//                                 'COALESCE(job_post_date, created_at) DESC'
-//                             )
-//                             ->forPage(
-//                                 $page,
-//                                 $perPage
-//                             );
-//                     }
-//                 )
-//                 ->get();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS Job IDs
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $atsJobIds =
-//             $atsJobs
-//                 ->pluck('id')
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS -> Workassist Mapping
-//         |--------------------------------------------------------------------------
-//         |
-//         | Mapping present:
-//         | ats_posted_workassist_job
-//         |
-//         | Mapping absent:
-//         | ats_jobs_only
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $workassistMappings =
-//             AtsJobMapping::query()
-//                 ->whereIn(
-//                     'ats_job_id',
-//                     $atsJobIds->all()
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'sync_status',
-//                     'published'
-//                 )
-//                 ->whereNotNull(
-//                     'external_job_id'
-//                 )
-//                 ->get();
-
-//         $mappingByAtsJobId =
-//             $workassistMappings
-//                 ->keyBy(
-//                     fn ($mapping) =>
-//                         (int) $mapping->ats_job_id
-//                 );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Job Source Filter
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             $jobSource !== ''
-//             &&
-//             $jobSource !== 'all'
-//         ) {
-//             /*
-//              * Only these 2 sources are allowed.
-//              */
-//             if (
-//                 ! in_array(
-//                     $jobSource,
-//                     [
-//                         'ats_jobs_only',
-//                         'ats_posted_workassist_job',
-//                     ],
-//                     true
-//                 )
-//             ) {
-//                 $atsJobs = collect([]);
-//             } else {
-//                 $atsJobs =
-//                     $atsJobs
-//                         ->filter(
-//                             function ($job) use (
-//                                 $jobSource,
-//                                 $mappingByAtsJobId
-//                             ) {
-//                                 $mapping =
-//                                     $mappingByAtsJobId
-//                                         ->get(
-//                                             (int)
-//                                             $job->id
-//                                         );
-
-//                                 $resolvedSource =
-//                                     $mapping
-//                                         ? 'ats_posted_workassist_job'
-//                                         : 'ats_jobs_only';
-
-//                                 return
-//                                     $resolvedSource
-//                                     ===
-//                                     $jobSource;
-//                             }
-//                         )
-//                         ->values();
-//             }
-
-//             $atsJobIds =
-//                 $atsJobs
-//                     ->pluck('id')
-//                     ->filter()
-//                     ->map(
-//                         fn ($id) =>
-//                             (int) $id
-//                     )
-//                     ->values();
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Requested By Users
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $requestedByUserIds =
-//             $atsJobs
-//                 ->pluck(
-//                     'recruiter_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         $requestedByUsers =
-//             User::query()
-//                 ->whereIn(
-//                     'id',
-//                     $requestedByUserIds->all()
-//                 )
-//                 ->get([
-//                     'id',
-//                     'first_name',
-//                     'last_name',
-//                     'email',
-//                     'avatar',
-//                     'status',
-//                 ])
-//                 ->keyBy('id');
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Approved By Users
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $approvedByUserIds =
-//             $atsJobs
-//                 ->pluck(
-//                     'status_changed_by_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         $approvedByUsers =
-//             User::query()
-//                 ->whereIn(
-//                     'id',
-//                     $approvedByUserIds->all()
-//                 )
-//                 ->get([
-//                     'id',
-//                     'first_name',
-//                     'last_name',
-//                     'email',
-//                     'avatar',
-//                     'status',
-//                 ])
-//                 ->keyBy('id');
-
-//         $approvedByMappings =
-//             AtsUserRecruiterMapping::query()
-//                 ->with(
-//                     'atsUser'
-//                 )
-//                 ->whereIn(
-//                     'ats_user_id',
-//                     $approvedByUserIds->all()
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'is_active',
-//                     true
-//                 )
-//                 ->whereNotNull(
-//                     'external_recruiter_id'
-//                 )
-//                 ->get()
-//                 ->keyBy(
-//                     'ats_user_id'
-//                 );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS Posted Workassist Jobs
-//         |--------------------------------------------------------------------------
-//         |
-//         | Only Workassist jobs having ATS mapping are fetched.
-//         |
-//         | Pure Workassist jobs are never included.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $mappedJobs =
-//             $workassistMappings
-//                 ->whereIn(
-//                     'ats_job_id',
-//                     $atsJobIds->all()
-//                 )
-//                 ->values();
-
-//         $externalJobIds =
-//             $mappedJobs
-//                 ->pluck(
-//                     'external_job_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         $publishedByIds =
-//             $mappedJobs
-//                 ->pluck(
-//                     'published_by'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | External Recruiter IDs
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $externalRecruiterIds =
-//             AtsUserRecruiterMapping::query()
-//                 ->whereIn(
-//                     'ats_user_id',
-//                     $publishedByIds->all()
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'is_active',
-//                     true
-//                 )
-//                 ->whereNotNull(
-//                     'external_recruiter_id'
-//                 )
-//                 ->pluck(
-//                     'external_recruiter_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($id) =>
-//                         (int) $id
-//                 )
-//                 ->unique()
-//                 ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Workassist API
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $workassistJobs =
-//             collect([]);
-
-//         if (
-//             $externalJobIds->isNotEmpty()
-//             &&
-//             $externalRecruiterIds->isNotEmpty()
-//         ) {
-//             try {
-//                 $workassistPayload = [
-//                     'external_recruiter_ids' =>
-//                         $externalRecruiterIds->all(),
-
-//                     'page' =>
-//                         1,
-
-//                     'per_page' =>
-//                         max(
-//                             $externalJobIds->count(),
-//                             100
-//                         ),
-//                 ];
-
-//                 /*
-//                  * Status Filter
-//                  */
-//                 if ($statusId) {
-//                     $workassistPayload[
-//                         'status_id'
-//                     ] = $statusId;
-//                 }
-
-//                 /*
-//                  * Search Filter
-//                  */
-//                 if ($search !== '') {
-//                     $workassistPayload[
-//                         'search'
-//                     ] = $search;
-//                 }
-
-//                 /*
-//                  * Date Filters
-//                  */
-//                 if ($fromDate) {
-//                     $workassistPayload[
-//                         'from_date'
-//                     ] = $fromDate;
-//                 }
-
-//                 if ($toDate) {
-//                     $workassistPayload[
-//                         'to_date'
-//                     ] = $toDate;
-//                 }
-
-//                 $workassistCacheKey =
-//                     'job_approval_ats_posted_' .
-//                     md5(
-//                         json_encode([
-//                             'external_job_ids' =>
-//                                 $externalJobIds->all(),
-
-//                             'external_recruiter_ids' =>
-//                                 $externalRecruiterIds->all(),
-
-//                             'status_id' =>
-//                                 $statusId,
-
-//                             'search' =>
-//                                 $search,
-
-//                             'from_date' =>
-//                                 $fromDate,
-
-//                             'to_date' =>
-//                                 $toDate,
-//                         ])
-//                     );
-
-//                 $workassistResponse =
-//                     Cache::remember(
-//                         $workassistCacheKey,
-//                         now()->addSeconds(60),
-//                         function () use (
-//                             $workassistPayload
-//                         ) {
-//                             $response =
-//                                 Http::connectTimeout(5)
-//                                     ->timeout(15)
-//                                     ->withHeaders([
-//                                         'authkey' =>
-//                                             env(
-//                                                 'WORKASSIST_ATS_AUTH_KEY',
-//                                                 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
-//                                             ),
-
-//                                         'Accept' =>
-//                                             'application/json',
-//                                     ])
-//                                     ->post(
-//                                         rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/jobs',
-//                                         $workassistPayload
-//                                     );
-
-//                             if (
-//                                 ! $response->successful()
-//                             ) {
-//                                 throw new \Exception(
-//                                     'Unable to fetch ATS posted jobs from Workassist.'
-//                                 );
-//                             }
-
-//                             return $response->json();
-//                         }
-//                     );
-
-//                 $workassistJobs =
-//                     collect(
-//                         data_get(
-//                             $workassistResponse,
-//                             'data.jobs.data',
-//                             []
-//                         )
-//                     );
-
-//             } catch (\Throwable $e) {
-//                 /*
-//                  * Workassist failure must not hide ATS jobs.
-//                  */
-
-//                 Log::error(
-//                     'Job approval Workassist API error: ' .
-//                     $e->getMessage()
-//                 );
-
-//                 $workassistJobs =
-//                     collect([]);
-//             }
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Keep Only ATS-Mapped Workassist Jobs
-//         |--------------------------------------------------------------------------
-//         |
-//         | Extra safety:
-//         |
-//         | even if Workassist API returns additional jobs,
-//         | pure Workassist jobs are removed.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $workassistJobs =
-//             $workassistJobs
-//                 ->filter(
-//                     function ($job) use ($externalJobIds) {
-//                         $externalJobId =
-//                             $job['external_job_id']
-//                             ??
-//                             $job['workassist_job_id']
-//                             ??
-//                             $job['id']
-//                             ??
-//                             null;
-
-//                         return
-//                             $externalJobId
-//                             &&
-//                             $externalJobIds
-//                                 ->contains(
-//                                     (int)
-//                                     $externalJobId
-//                                 );
-//                     }
-//                 )
-//                 ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Workassist Jobs By ID
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $workassistJobsById =
-//             $workassistJobs
-//                 ->mapWithKeys(
-//                     function ($job) {
-//                         $externalJobId =
-//                             $job['external_job_id']
-//                             ??
-//                             $job['workassist_job_id']
-//                             ??
-//                             $job['id']
-//                             ??
-//                             null;
-
-//                         if (! $externalJobId) {
-//                             return [];
-//                         }
-
-//                         return [
-//                             (int) $externalJobId =>
-//                                 $job,
-//                         ];
-//                     }
-//                 );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Format Approval Listing
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $approvalJobs =
-//             $atsJobs
-//                 ->map(
-//                     function ($job) use (
-//                         $mappingByAtsJobId,
-//                         $workassistJobsById,
-//                         $requestedByUsers,
-//                         $approvedByUsers,
-//                         $approvedByMappings,
-//                         $user,
-//                         $isSuperAdmin,
-//                         $hasJobApprovalModulePermission,
-//                         $isTracking
-//                     ) {
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Job Source
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $mapping =
-//                             $mappingByAtsJobId
-//                                 ->get(
-//                                     (int) $job->id
-//                                 );
-
-//                         $resolvedJobSource =
-//                             $mapping
-//                                 ? 'ats_posted_workassist_job'
-//                                 : 'ats_jobs_only';
-
-//                         $externalJobId =
-//                             $mapping
-//                                 ? (int)
-//                                     $mapping->external_job_id
-//                                 : null;
-
-//                         $workassistJob =
-//                             $externalJobId
-//                                 ? $workassistJobsById
-//                                     ->get(
-//                                         $externalJobId
-//                                     )
-//                                 : null;
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Company
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $companyDetail =
-//                             $job->companyDetail;
-
-//                         $company =
-//                             $companyDetail
-//                                 ? $companyDetail->company
-//                                 : null;
-
-//                         $companyName =
-//                             $company
-//                                 ? $company->company_name
-//                                 : (
-//                                     data_get(
-//                                         $workassistJob,
-//                                         'company_name'
-//                                     )
-//                                     ??
-//                                     data_get(
-//                                         $workassistJob,
-//                                         'recruiter.company_name'
-//                                     )
-//                                     ??
-//                                     optional(
-//                                         $job
-//                                             ->primaryResponsibilityDetail
-//                                     )
-//                                         ->display_company_name
-//                                 );
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Locations
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $locations =
-//                             collect([]);
-
-//                         $locationNamesByCity = $job->jobLocation
-//                             ->mapWithKeys(function ($location) {
-//                                 $stateName = $location->state?->state_name;
-//                                 return [
-//                                     $location->city_name => $stateName
-//                                         ? $location->city_name . '-' . $stateName
-//                                         : $location->city_name,
-//                                 ];
-//                             });
-
-//                         if (
-//                             $workassistJob
-//                             &&
-//                             ! empty(
-//                                 $workassistJob[
-//                                     'locations'
-//                                 ]
-//                             )
-//                         ) {
-//                             $locations =
-//                                 collect(
-//                                     $workassistJob[
-//                                         'locations'
-//                                     ]
-//                                 )
-//                                     ->map(
-//                                         function ($location) use ($locationNamesByCity) {
-//                                             if (
-//                                                 is_string(
-//                                                     $location
-//                                                 )
-//                                             ) {
-//                                                 return [
-//                                                     'id' =>
-//                                                         null,
-
-//                                                     'name' =>
-//                                                         $locationNamesByCity->get($location, $location),
-//                                                 ];
-//                                             }
-
-//                                             return [
-//                                                 'id' =>
-//                                                     $location['id']
-//                                                     ?? null,
-
-//                                                 'name' =>
-//                                                     $locationNamesByCity->get(
-//                                                         $location['name'] ?? $location['city_name'] ?? null,
-//                                                         $location['name'] ?? $location['city_name'] ?? null
-//                                                     ),
-//                                             ];
-//                                         }
-//                                     )
-//                                     ->filter(
-//                                         fn ($location) =>
-//                                             ! empty(
-//                                                 $location['name']
-//                                             )
-//                                     )
-//                                     ->values();
-//                         }
-
-//                         if (
-//                             $locations->isEmpty()
-//                         ) {
-//                             $locations =
-//                                 $job
-//                                     ->jobLocation
-//                                     ->map(
-//                                         function ($location) use ($locationNamesByCity) {
-//                                             return [
-//                                                 'id' =>
-//                                                     $location->id,
-
-//                                                 'name' =>
-//                                                     $locationNamesByCity->get($location->city_name, $location->city_name),
-//                                             ];
-//                                         }
-//                                     )
-//                                     ->values();
-//                         }
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Requested By
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $requestedByUser =
-//                             $requestedByUsers
-//                                 ->get(
-//                                     (int)
-//                                     $job->recruiter_id
-//                                 );
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Approvers
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $approvers =
-//                             $job
-//                                 ->internalRecruiterResponsibilities
-//                                 ->map(
-//                                     function ($responsibility) {
-//                                         $approver =
-//                                             $responsibility->user;
-
-//                                         return [
-//                                             'id' =>
-//                                                 $approver
-//                                                     ? $approver->id
-//                                                     : null,
-
-//                                             'name' =>
-//                                                 $approver
-//                                                     ? trim(
-//                                                         ($approver->first_name ?? '') .
-//                                                         ' ' .
-//                                                         ($approver->last_name ?? '')
-//                                                     )
-//                                                     : null,
-
-//                                             'email' =>
-//                                                 $approver
-//                                                     ? $approver->email
-//                                                     : null,
-
-//                                             'avatar' =>
-//                                                 $approver
-//                                                     ? $approver->avatar_url
-//                                                     : null,
-
-//                                             'status' =>
-//                                                 $approver
-//                                                     ? $approver->status
-//                                                     : null,
-//                                         ];
-//                                     }
-//                                 )
-//                                 ->filter(
-//                                     fn ($approver) =>
-//                                         ! empty(
-//                                             $approver['id']
-//                                         )
-//                                 )
-//                                 ->values();
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Approved By
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $approvedByMapping =
-//                             $approvedByMappings
-//                                 ->get(
-//                                     (int) $job->status_changed_by_id
-//                                 );
-
-//                         $approvedByUser =
-//                             $approvedByMapping
-//                             &&
-//                             $approvedByMapping->atsUser
-//                                 ? $approvedByMapping->atsUser
-//                                 : $approvedByUsers
-//                                     ->get(
-//                                         (int) $job->status_changed_by_id
-//                                     );
-
-//                         $approvedBy =
-//                             $resolvedJobSource === 'ats_posted_workassist_job'
-//                                 ? data_get(
-//                                     $workassistJob,
-//                                     'approved_by'
-//                                 )
-//                                 : (
-//                                     $approvedByUser
-//                                         ? [
-//                                             'id' =>
-//                                                 $approvedByUser->id,
-
-//                                             'name' =>
-//                                                 trim(
-//                                                     ($approvedByUser->first_name ?? '') .
-//                                                     ' ' .
-//                                                     ($approvedByUser->last_name ?? '')
-//                                                 ),
-
-//                                             'email' =>
-//                                                 $approvedByUser->email,
-
-//                                             'avatar' =>
-//                                                 $approvedByUser->avatar_url,
-//                                             'profile_image' =>
-//                                                 $approvedByUser->avatar_url,
-//                                             'designation' =>
-//                                                 $this->approvalCardPerson($approvedByUser)['designation'] ?? null,
-//                                             'initials' =>
-//                                                 $this->approvalCardPerson($approvedByUser)['initials'] ?? null,
-
-//                                             'status' =>
-//                                                 $approvedByUser->status,
-//                                         ]
-//                                         : null
-//                                 );
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Can Review
-//                         |--------------------------------------------------------------------------
-//                         |
-//                         | SUPER ADMIN:
-//                         | Always true.
-//                         |
-//                         | NORMAL USER:
-//                         |
-//                         | - cannot review own job
-//                         | - must have job_approval responsibility
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         $reviewerId = (int) $job->status_changed_by_id;
-//                         $hasStarted = $reviewerId > 0 && $reviewerId !== (int) $job->recruiter_id;
-//                         $canReview = ! $isTracking && (
-//                             $isSuperAdmin || (
-//                                 (int) $job->recruiter_id !== (int) $user->id
-//                                 && $job->internalRecruiterResponsibilities->contains(
-//                                     fn ($responsibility) => (int) $responsibility->user_id === (int) $user->id
-//                                         && (bool) $responsibility->job_approval
-//                                 )
-//                                 && (! $hasStarted || $reviewerId === (int) $user->id)
-//                             )
-//                         );
-
-//                         /*
-//                         |--------------------------------------------------------------------------
-//                         | Final Response Row
-//                         |--------------------------------------------------------------------------
-//                         */
-
-//                         return [
-//                             'job_id' =>
-//                                 $job->id,
-
-//                             'ats_job_id' =>
-//                                 $job->id,
-
-//                             'workassist_job_id' =>
-//                                 $externalJobId,
-
-//                             'job_source' =>
-//                                 $resolvedJobSource,
-
-//                             'job_title' =>
-//                                 data_get(
-//                                     $workassistJob,
-//                                     'job_title'
-//                                 )
-//                                 ??
-//                                 $job->job_title,
-
-//                             'slug' =>
-//                                 data_get(
-//                                     $workassistJob,
-//                                     'slug'
-//                                 )
-//                                 ??
-//                                 $job->slug,
-
-//                             'company' => [
-//                                 'id' =>
-//                                     $company
-//                                         ? $company->id
-//                                         : null,
-
-//                                 'company_code' =>
-//                                     $company
-//                                         ? $company->company_code
-//                                         : null,
-
-//                                 'name' =>
-//                                     $companyName,
-
-//                                 'has_company_mapping' =>
-//                                     $companyDetail
-//                                         ? true
-//                                         : false,
-//                             ],
-
-//                             'locations' =>
-//                                 $locations,
-
-//                             'positions' =>
-//                                 $job
-//                                     ->num_open_position,
-
-//                             'approval_type' =>
-//                                 'job_approval',
-
-//                             'requested_by' =>
-//                                 $requestedByUser
-//                                     ? [
-//                                         'id' =>
-//                                             $requestedByUser->id,
-
-//                                         'name' =>
-//                                             trim(
-//                                                 ($requestedByUser->first_name ?? '') .
-//                                                 ' ' .
-//                                                 ($requestedByUser->last_name ?? '')
-//                                             ),
-
-//                                         'email' =>
-//                                             $requestedByUser->email,
-
-//                                         'avatar' =>
-//                                             $requestedByUser->avatar_url,
-//                                         'profile_image' =>
-//                                             $requestedByUser->avatar_url,
-//                                         'designation' =>
-//                                             $this->approvalCardPerson($requestedByUser)['designation'] ?? null,
-//                                         'initials' =>
-//                                             $this->approvalCardPerson($requestedByUser)['initials'] ?? null,
-//                                     ]
-//                                     : null,
-
-//                             'requested_on' => [
-//                                 'date' =>
-//                                     ($job->job_post_date ?? $job->created_at)
-//                                         ? Carbon::parse($job->job_post_date ?? $job->created_at)->format('Y-m-d h:i:s A')
-//                                         : null,
-
-//                                 'time' =>
-//                                     null,
-//                             ],
-
-//                             'approvers' =>
-//                                 $approvers,
-
-//                             'approved_by' =>
-//                                 $approvedBy,
-
-//                             /*
-//                              * Actual approval action progress
-//                              * will be handled later.
-//                              */
-//                             'approval_progress' => [
-//                                 'approved' =>
-//                                     0,
-
-//                                 'total' =>
-//                                     $approvers->count(),
-//                             ],
-
-//                             /*
-//                             |--------------------------------------------------------------------------
-//                             | Job Status
-//                             |--------------------------------------------------------------------------
-//                             */
-
-//                             'status' => [
-//                                 'id' =>
-//                                     $job->status_id,
-
-//                                 'name' =>
-//                                     $job->status
-//                                         ? $job->status->name
-//                                         : null,
-
-//                                 'short_code' =>
-//                                     $job->status
-//                                         ? $job->status->short_code
-//                                         : null,
-//                             ],
-
-//                             /*
-//                             |--------------------------------------------------------------------------
-//                             | Review Permission
-//                             |--------------------------------------------------------------------------
-//                             */
-
-//                             'can_review' =>
-//                                 $canReview,
-
-//                             'audit_log' =>
-//                                 $isSuperAdmin
-//                                     ? AuditLogService::getEntityLog(
-//                                         organizationId:
-//                                             $user->organization_id
-//                                             ?? 1,
-
-//                                         module:
-//                                             'job_approvals',
-
-//                                         entityType:
-//                                             'job_approval',
-
-//                                         entityId:
-//                                             $job->id
-//                                     )
-//                                     : null,
-//                         ];
-//                     }
-//                 )
-//                 ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Global Sorting
-//         |--------------------------------------------------------------------------
-//         */
-
-//         switch ($sortBy) {
-//             case 'old_to_new':
-//                 $approvalJobs =
-//                     $approvalJobs
-//                         ->sortBy(
-//                             function ($job) {
-//                                 return strtotime(
-//                                     (string)
-//                                     data_get(
-//                                         $job,
-//                                         'requested_on.date'
-//                                     )
-//                                 ) ?: 0;
-//                             }
-//                         )
-//                         ->values();
-//                 break;
-
-//             case 'a_to_z':
-//                 $approvalJobs =
-//                     $approvalJobs
-//                         ->sortBy(
-//                             'job_title',
-//                             SORT_NATURAL |
-//                             SORT_FLAG_CASE
-//                         )
-//                         ->values();
-//                 break;
-
-//             case 'z_to_a':
-//                 $approvalJobs =
-//                     $approvalJobs
-//                         ->sortByDesc(
-//                             'job_title',
-//                             SORT_NATURAL |
-//                             SORT_FLAG_CASE
-//                         )
-//                         ->values();
-//                 break;
-
-//             case 'new_to_old':
-//             default:
-//                 $approvalJobs =
-//                     $approvalJobs
-//                         ->sortByDesc(
-//                             function ($job) {
-//                                 return strtotime(
-//                                     (string)
-//                                     data_get(
-//                                         $job,
-//                                         'requested_on.date'
-//                                     )
-//                                 ) ?: 0;
-//                             }
-//                         )
-//                         ->values();
-//                 break;
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Summary
-//         |--------------------------------------------------------------------------
-//         |
-//         | Current approval listing summary uses Job Status.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $summary = [
-//             'draft' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         24
-//                     )
-//                     ->count(),
-
-//             'under_review' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         25
-//                     )
-//                     ->count(),
-
-//             'active' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         26
-//                     )
-//                     ->count(),
-
-//             'rejected' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         28
-//                     )
-//                     ->count(),
-
-//             'inactive' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         29
-//                     )
-//                     ->count(),
-
-//             'expired' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         30
-//                     )
-//                     ->count(),
-
-//             'approved' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         31
-//                     )
-//                     ->count(),
-
-//             'repost' =>
-//                 $approvalJobs
-//                     ->where(
-//                         'status.id',
-//                         32
-//                     )
-//                     ->count(),
-
-//             'total' =>
-//                 $approvalJobs->count(),
-//         ];
-
-//         if (
-//             ! $hasAdditionalFilters
-//             &&
-//             $dbPaginationSummaryCounts !== null
-//         ) {
-//             $summary = [
-//                 'draft' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[24]
-//                         ?? 0
-//                     ),
-
-//                 'under_review' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[25]
-//                         ?? 0
-//                     ),
-
-//                 'active' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[26]
-//                         ?? 0
-//                     ),
-
-//                 'rejected' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[28]
-//                         ?? 0
-//                     ),
-
-//                 'inactive' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[29]
-//                         ?? 0
-//                     ),
-
-//                 'expired' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[30]
-//                         ?? 0
-//                     ),
-
-//                 'approved' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[31]
-//                         ?? 0
-//                     ),
-
-//                 'repost' =>
-//                     (int) (
-//                         $dbPaginationSummaryCounts[32]
-//                         ?? 0
-//                     ),
-
-//                 'total' =>
-//                     (int) $dbPaginationTotal,
-//             ];
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Master Data
-//         |--------------------------------------------------------------------------
-//         |
-//         | IMPORTANT:
-//         |
-//         | Master data is generated from complete permitted approval dataset
-//         | before pagination.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $masterData = [
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Unique Available Statuses
-//             |--------------------------------------------------------------------------
-//             |
-//             | Only statuses actually available in current permitted
-//             | approval job dataset are returned.
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'status' =>
-//                 $masterAtsJobs
-//                     ->map(
-//                         function ($job) {
-//                             return [
-//                                 'id' =>
-//                                     $job->status
-//                                         ? $job->status->id
-//                                         : null,
-
-//                                 'name' =>
-//                                     $job->status
-//                                         ? $job->status->name
-//                                         : null,
-
-//                                 'short_code' =>
-//                                     $job->status
-//                                         ? $job->status->short_code
-//                                         : null,
-//                             ];
-//                         }
-//                     )
-//                     ->filter(
-//                         function ($status) {
-//                             return
-//                                 ! empty(
-//                                     $status['id']
-//                                 );
-//                         }
-//                     )
-//                     ->unique('id')
-//                     ->sortBy(
-//                         'name',
-//                         SORT_NATURAL |
-//                         SORT_FLAG_CASE
-//                     )
-//                     ->values(),
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Job Sources
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'job_source' => [
-//                 [
-//                     'id' =>
-//                         'all',
-
-//                     'name' =>
-//                         'All Jobs',
-//                 ],
-//                 [
-//                     'id' =>
-//                         'ats_jobs_only',
-
-//                     'name' =>
-//                         'ATS Jobs Only',
-//                 ],
-//                 [
-//                     'id' =>
-//                         'ats_posted_workassist_job',
-
-//                     'name' =>
-//                         'ATS Posted Workassist Jobs',
-//                 ],
-//             ],
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Jobs
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'jobs' =>
-//                 $masterAtsJobs
-//                     ->map(
-//                         function ($job) use ($masterWorkassistMappings) {
-//                             $mapping =
-//                                 $masterWorkassistMappings
-//                                     ->get(
-//                                         (int) $job->id
-//                                     );
-
-//                             return [
-//                                 'id' =>
-//                                     $job->id,
-
-//                                 'ats_job_id' =>
-//                                     $job->id,
-
-//                                 'workassist_job_id' =>
-//                                     $mapping
-//                                         ? (int) $mapping->external_job_id
-//                                         : null,
-
-//                                 'job_source' =>
-//                                     $mapping
-//                                         ? 'ats_posted_workassist_job'
-//                                         : 'ats_jobs_only',
-
-//                                 'name' =>
-//                                     $job->job_title,
-//                             ];
-//                         }
-//                     )
-//                     ->unique(
-//                         function ($job) {
-//                             return
-//                                 $job['job_source']
-//                                 .
-//                                 '-'
-//                                 .
-//                                 $job['id'];
-//                         }
-//                     )
-//                     ->sortBy(
-//                         'name',
-//                         SORT_NATURAL |
-//                         SORT_FLAG_CASE
-//                     )
-//                     ->values(),
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Requested By
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'requested_by' =>
-//                 $masterAtsJobs
-//                     ->map(
-//                         function ($job) use ($masterRequestedByUsers) {
-//                             $requestedByUser =
-//                                 $masterRequestedByUsers
-//                                     ->get(
-//                                         (int) $job->recruiter_id
-//                                     );
-
-//                             return
-//                                 $requestedByUser
-//                                     ? [
-//                                         'id' =>
-//                                             $requestedByUser->id,
-
-//                                         'name' =>
-//                                             trim(
-//                                                 ($requestedByUser->first_name ?? '') .
-//                                                 ' ' .
-//                                                 ($requestedByUser->last_name ?? '')
-//                                             ),
-
-//                                         'email' =>
-//                                             $requestedByUser->email,
-
-//                                         'avatar' =>
-//                                             $requestedByUser->avatar_url,
-//                                     ]
-//                                     : null;
-//                         }
-//                     )
-//                     ->filter()
-//                     ->unique('id')
-//                     ->sortBy(
-//                         'name',
-//                         SORT_NATURAL |
-//                         SORT_FLAG_CASE
-//                     )
-//                     ->values(),
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Internal Recruiters
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'internal_recruiters' =>
-//                 $masterAtsJobs
-//                     ->flatMap(
-//                         function ($job) {
-//                             return
-//                                 $job
-//                                     ->internalRecruiterResponsibilities
-//                                     ->map(
-//                                         function ($responsibility) {
-//                                             $approver =
-//                                                 $responsibility->user;
-
-//                                             return [
-//                                                 'id' =>
-//                                                     $approver
-//                                                         ? $approver->id
-//                                                         : null,
-
-//                                                 'name' =>
-//                                                     $approver
-//                                                         ? trim(
-//                                                             ($approver->first_name ?? '') .
-//                                                             ' ' .
-//                                                             ($approver->last_name ?? '')
-//                                                         )
-//                                                         : null,
-
-//                                                 'email' =>
-//                                                     $approver
-//                                                         ? $approver->email
-//                                                         : null,
-
-//                                                 'avatar' =>
-//                                                     $approver
-//                                                         ? $approver->avatar_url
-//                                                         : null,
-
-//                                                 'status' =>
-//                                                     $approver
-//                                                         ? $approver->status
-//                                                         : null,
-//                                             ];
-//                                         }
-//                                     );
-//                         }
-//                     )
-//                     ->filter(
-//                         fn ($recruiter) =>
-//                             ! empty(
-//                                 $recruiter['id']
-//                             )
-//                     )
-//                     ->unique('id')
-//                     ->sortBy(
-//                         'name',
-//                         SORT_NATURAL |
-//                         SORT_FLAG_CASE
-//                     )
-//                     ->values(),
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Companies
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'companies' =>
-//                 $masterAtsJobs
-//                     ->map(
-//                         function ($job) {
-//                             $company =
-//                                 $job->companyDetail
-//                                     ? $job->companyDetail->company
-//                                     : null;
-
-//                             return [
-//                                 'id' =>
-//                                     $company
-//                                         ? $company->id
-//                                         : null,
-
-//                                 'name' =>
-//                                     $company
-//                                         ? $company->company_name
-//                                         : null,
-//                             ];
-//                         }
-//                     )
-//                     ->filter(
-//                         fn ($company) =>
-//                             ! empty(
-//                                 $company['id']
-//                             )
-//                     )
-//                     ->unique('id')
-//                     ->sortBy(
-//                         'name',
-//                         SORT_NATURAL |
-//                         SORT_FLAG_CASE
-//                     )
-//                     ->values(),
-
-//             /*
-//             |--------------------------------------------------------------------------
-//             | Sort By
-//             |--------------------------------------------------------------------------
-//             */
-
-//             'sort_by' => [
-//                 [
-//                     'id' =>
-//                         'new_to_old',
-
-//                     'name' =>
-//                         'New to Old',
-//                 ],
-//                 [
-//                     'id' =>
-//                         'old_to_new',
-
-//                     'name' =>
-//                         'Old to New',
-//                 ],
-//                 [
-//                     'id' =>
-//                         'a_to_z',
-
-//                     'name' =>
-//                         'A to Z',
-//                 ],
-//                 [
-//                     'id' =>
-//                         'z_to_a',
-
-//                     'name' =>
-//                         'Z to A',
-//                 ],
-//             ],
-//         ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Pagination
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $total =
-//             ! $hasAdditionalFilters
-//                 ? (int) $dbPaginationTotal
-//                 : $approvalJobs->count();
-
-//         $lastPage =
-//             max(
-//                 (int)
-//                 ceil(
-//                     $total /
-//                     $perPage
-//                 ),
-//                 1
-//             );
-
-//         $offset =
-//             ($page - 1)
-//             *
-//             $perPage;
-
-//         $paginatedJobs =
-//             ! $hasAdditionalFilters
-//                 ? $approvalJobs
-//                     ->values()
-//                 : $approvalJobs
-//                     ->slice(
-//                         $offset,
-//                         $perPage
-//                     )
-//                     ->values();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Response
-//         |--------------------------------------------------------------------------
-//         */
-
-//         return response()->json(
-//             data_res(
-//                 200,
-//                 'Job approval list fetched successfully.',
-//                 [
-//                     'summary' =>
-//                         $summary,
-
-//                     'master_data' =>
-//                         $masterData,
-
-//                     'approvals' =>
-//                         $paginatedJobs,
-
-//                     'pagination' => [
-//                         'current_page' =>
-//                             $page,
-
-//                         'per_page' =>
-//                             $perPage,
-
-//                         'total' =>
-//                             $total,
-
-//                         'last_page' =>
-//                             $lastPage,
-
-//                         'from' =>
-//                             $total > 0
-//                                 ? $offset + 1
-//                                 : null,
-
-//                         'to' =>
-//                             $total > 0
-//                                 ? min(
-//                                     $offset +
-//                                     $perPage,
-//                                     $total
-//                                 )
-//                                 : null,
-
-//                         'has_more_pages' =>
-//                             $page <
-//                             $lastPage,
-//                     ],
-//                 ]
-//             ),
-//             200
-//         );
-
-//     } catch (\Throwable $e) {
-//         Log::error(
-//             'Job approval listing error: ' .
-//             $e->getMessage()
-//         );
-
-//         return response()->json(
-//             data_res(
-//                 500,
-//                 'Oops! Something went wrong. Please try again later.',
-//                 [
-//                     'error' =>
-//                         $e->getMessage(),
-//                 ]
-//             ),
-//             500
-//         );
-//     }
-// }
-
-public function jobApprovals(Request $request)
-{
-    try {
-        $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
+        $isTracking =
+    $request->attributes->get('internal_my_approval_tracking') === true;
 
         /*
         |--------------------------------------------------------------------------
         | Super Admin
         |--------------------------------------------------------------------------
+        |
+        | User ID 1 / super-admin:
+        | Can see ALL CV approvals.
+        |
         */
 
         $isSuperAdmin =
             (int) $user->id === 1
             ||
-            $user->hasRole('super-admin');
-
-        $hasJobApprovalModulePermission =
-            $user->can('approvals.job_approval');
-
-        /*
-        |--------------------------------------------------------------------------
-        | Filters
-        |--------------------------------------------------------------------------
-        */
-
-        $search = trim(
-            (string) $request->get(
-                'search',
-                ''
-            )
-        );
-
-        $statusId =
-            $request->filled('status_id')
-                ? (int) $request->status_id
-                : null;
-
-        $requestedBy =
-            $request->filled('requested_by')
-                ? (int) $request->requested_by
-                : null;
-
-        $internalRecruiterId =
-            $request->filled(
-                'internal_recruiter_id'
-            )
-                ? (int) $request->internal_recruiter_id
-                : null;
-
-        $jobId =
-            $request->filled('job_id')
-                ? (int) $request->job_id
-                : null;
-
-        $companyId =
-            $request->filled('company_id')
-                ? (int) $request->company_id
-                : null;
-
-        $jobSource = trim(
-            (string) $request->get(
-                'job_source',
-                ''
-            )
-        );
-
-        $fromDate =
-            $request->get('from_date');
-
-        $toDate =
-            $request->get('to_date');
-
-        $sortBy =
-            $request->get(
-                'sort_by',
-                'new_to_old'
+            (
+                method_exists($user, 'hasRole')
+                &&
+                $user->hasRole('super-admin')
             );
 
-        $page = max(
-            (int) $request->get(
-                'page',
-                1
-            ),
-            1
+        $validator = Validator::make($request->all(), [
+            'search' => ['nullable', 'string', 'max:255'],
+          'query_status' => [
+    'nullable',
+    'in:Open,In Progress,Closed'
+],
+            'job_search' => ['nullable', 'string', 'max:255'],
+            'status' => ['nullable', 'in:Pending,Approved,Rejected'],
+            'requested_by' => ['nullable', 'integer'],
+            'job_id' => ['nullable', 'integer'],
+            'pipeline_id' => ['nullable', 'integer'],
+            'internal_recruiter_id' => ['nullable', 'integer'],
+            'candidate_source' => ['nullable', 'in:ats_candidate,workassist_candidate'],
+            'job_source' => ['nullable', 'in:ats_jobs_only,ats_posted_workassist_job'],
+            'from_date' => ['nullable', 'date'],
+            'to_date' => ['nullable', 'date', 'after_or_equal:from_date'],
+            'sort_by' => ['nullable', 'in:new_to_old,old_to_new,a_to_z,z_to_a'],
+            'page' => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
+       if ($validator->fails()) {
+    return response()->json(
+        data_res(
+            422,
+            // Config::get('api_messages.invalid'),
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
+
+        $perPage = (int) $request->get(
+            'per_page',
+            10
         );
 
-        $perPage = max(
-            (int) $request->get(
-                'per_page',
-                10
-            ),
-            1
-        );
-
         /*
         |--------------------------------------------------------------------------
-        | Pagination Fetch Behaviour
+        | CV Approval Permission Jobs
         |--------------------------------------------------------------------------
         |
-        | Only page/per_page:
-        | fetch only requested page records from DB.
+        | Normal User:
         |
-        | Page + any actual filter:
-        | keep existing full-dataset filtering behaviour unchanged.
-        |--------------------------------------------------------------------------
+        | First check which jobs have:
+        |
+        | user_id     = logged-in user
+        | cv_approval = true
+        |
+        | Only CV approvals belonging to these jobs are visible.
+        |
+        | Super Admin:
+        |
+        | No job permission restriction.
+        |
         */
 
-        $hasAdditionalFilters =
-            $search !== ''
-            ||
-            $statusId !== null
-            ||
-            $requestedBy !== null
-            ||
-            $internalRecruiterId !== null
-            ||
-            $jobId !== null
-            ||
-            $companyId !== null
-            ||
-            (
-                $jobSource !== ''
-                &&
-                $jobSource !== 'all'
-            )
-            ||
-            ! empty($fromDate)
-            ||
-            ! empty($toDate)
-            ||
-            (
-                $request->filled('sort_by')
-                &&
-                $sortBy !== 'new_to_old'
-            );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Allowed Job Statuses
-        |--------------------------------------------------------------------------
-        */
-
-        $allowedStatusIds = [
-            24, // Draft
-            25, // Under Review
-            26, // Active
-            28, // Rejected
-            29, // Inactive
-            30, // Expired
-            31, // Approved
-            32, // Repost
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | Base ATS Query
-        |--------------------------------------------------------------------------
-        |
-        | IMPORTANT:
-        |
-        | Approval listing always starts from local ATS jobs.
-        |
-        | So pure Workassist jobs can never enter this listing.
-        |
-        | Allowed:
-        |
-        | ats_jobs_only
-        | ats_posted_workassist_job
-        |--------------------------------------------------------------------------
-        */
-
-        $baseQuery =
-            JobBasicDetail::query()
-                ->whereIn(
-                    'status_id',
-                    $allowedStatusIds
-                );
-
-        $isTracking = $request->attributes->get('internal_my_approval_tracking') === true;
+        $allowedJobIds = [];
 
         if (! $isSuperAdmin) {
-            $baseQuery->where('recruiter_id', '!=', $user->id);
-            $baseQuery->whereHas('internalRecruiterResponsibilities', function ($query) use ($user) {
-                $query->where('user_id', $user->id)
-                    ->where('job_approval', true);
-            });
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Status Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            $statusId
-            &&
-            in_array(
-                $statusId,
-                $allowedStatusIds,
-                true
-            )
-        ) {
-            $baseQuery->where(
-                'status_id',
-                $statusId
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Job Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if ($jobId) {
-            $baseQuery->where(
-                'id',
-                $jobId
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Requested By Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if ($requestedBy) {
-            $baseQuery->where(
-                'recruiter_id',
-                $requestedBy
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Company Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if ($companyId) {
-            $baseQuery->whereHas(
-                'companyDetail',
-                function ($query) use ($companyId) {
-                    $query->where(
-                        'company_id',
-                        $companyId
-                    );
-                }
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Internal Recruiter Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if ($internalRecruiterId) {
-            $baseQuery->whereHas(
-                'internalRecruiterResponsibilities',
-                function ($query) use ($internalRecruiterId) {
-                    $query
-                        ->where(
-                            'user_id',
-                            $internalRecruiterId
-                        )
-                        ->where(
-                            'job_approval',
-                            true
-                        );
-                }
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Date Range
-        |--------------------------------------------------------------------------
-        */
-
-        if ($fromDate) {
-            $baseQuery->whereDate(
-                'created_at',
-                '>=',
-                $fromDate
-            );
-        }
-
-        if ($toDate) {
-            $baseQuery->whereDate(
-                'created_at',
-                '<=',
-                $toDate
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Search
-        |--------------------------------------------------------------------------
-        |
-        | Search:
-        |
-        | Job title
-        | Job ID
-        | Location
-        | Company name
-        | Company code
-        | Display company name
-        |--------------------------------------------------------------------------
-        */
-
-        if ($search !== '') {
-            $baseQuery->where(
-                function ($query) use ($search) {
-                    $query
-                        ->where(
-                            'job_title',
-                            'like',
-                            '%' . $search . '%'
-                        )
-
-                        ->orWhere(
-                            'id',
-                            $search
-                        )
-
-                        ->orWhereHas(
-                            'jobLocation',
-                            function ($locationQuery) use ($search) {
-                                $locationQuery
-                                    ->where(
-                                        'city_name',
-                                        'like',
-                                        '%' . $search . '%'
-                                    );
-                            }
-                        )
-
-                        ->orWhereHas(
-                            'companyDetail.company',
-                            function ($companyQuery) use ($search) {
-                                $companyQuery
-                                    ->where(
-                                        'company_name',
-                                        'like',
-                                        '%' . $search . '%'
-                                    )
-                                    ->orWhere(
-                                        'company_code',
-                                        'like',
-                                        '%' . $search . '%'
-                                    );
-                            }
-                        )
-
-                        ->orWhereHas(
-                            'primaryResponsibilityDetail',
-                            function ($primaryQuery) use ($search) {
-                                $primaryQuery
-                                    ->where(
-                                        'display_company_name',
-                                        'like',
-                                        '%' . $search . '%'
-                                    );
-                            }
-                        );
-                }
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Pagination Total / Summary Before DB Page Fetch
-        |--------------------------------------------------------------------------
-        |
-        | When there are no additional filters, only the requested page rows
-        | will be hydrated below. Total and summary are calculated separately
-        | so existing pagination/summary response remains correct.
-        |--------------------------------------------------------------------------
-        */
-
-        $dbPaginationTotal = null;
-        $dbPaginationSummaryCounts = null;
-
-        if (! $hasAdditionalFilters) {
-            $dbPaginationTotal =
-                (int) (clone $baseQuery)
-                    ->count();
-
-            $dbPaginationSummaryCounts =
-                (clone $baseQuery)
-                    ->select(
-                        'status_id',
-                        DB::raw('COUNT(*) as aggregate')
+            $allowedJobIds =
+                AtsJobInternalRecruiterResponsibility::query()
+                    ->where(
+                        'user_id',
+                        $user->id
                     )
-                    ->groupBy('status_id')
+                    ->where(
+                        'cv_approval',
+                        true
+                    )
+                ->whereIn('job_basic_detail_id', JobBasicDetail::query()
+                    ->where('recruiter_id', '!=', $user->id)
+                    ->select('id'))
+                    ->whereNotNull(
+                        'job_basic_detail_id'
+                    )
                     ->pluck(
-                        'aggregate',
-                        'status_id'
-                    );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Complete Master Data Dataset Before Pagination
-        |--------------------------------------------------------------------------
-        |
-        | Master data must always come from the complete permitted/filtered
-        | approval dataset and must never depend on the current page records.
-        |--------------------------------------------------------------------------
-        */
-
-        $masterAtsJobs =
-            (clone $baseQuery)
-                ->with([
-                    'status:id,name,short_code',
-
-                    'companyDetail:id,job_basic_detail_id,company_id',
-
-                    'companyDetail.company:id,company_code,company_name',
-
-                    'internalRecruiterResponsibilities' =>
-                        function ($query) {
-                            $query
-                                ->where(
-                                    'job_approval',
-                                    true
-                                )
-                                ->with([
-                                    'user:id,first_name,last_name,email,mobile_country_code,mobile_number,avatar,status',
-                                ]);
-                        },
-                ])
-                ->get();
-
-        $masterAtsJobIds =
-            $masterAtsJobs
-                ->pluck('id')
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        $masterWorkassistMappings =
-            AtsJobMapping::query()
-                ->whereIn(
-                    'ats_job_id',
-                    $masterAtsJobIds->all()
-                )
-                ->where(
-                    'external_platform',
-                    'workassist'
-                )
-                ->where(
-                    'sync_status',
-                    'published'
-                )
-                ->whereNotNull(
-                    'external_job_id'
-                )
-                ->get()
-                ->keyBy(
-                    fn ($mapping) =>
-                        (int) $mapping->ats_job_id
-                );
-
-        if (
-            $jobSource !== ''
-            &&
-            $jobSource !== 'all'
-        ) {
-            if (
-                ! in_array(
-                    $jobSource,
-                    [
-                        'ats_jobs_only',
-                        'ats_posted_workassist_job',
-                    ],
-                    true
-                )
-            ) {
-                $masterAtsJobs = collect([]);
-            } else {
-                $masterAtsJobs =
-                    $masterAtsJobs
-                        ->filter(
-                            function ($job) use (
-                                $jobSource,
-                                $masterWorkassistMappings
-                            ) {
-                                $mapping =
-                                    $masterWorkassistMappings
-                                        ->get(
-                                            (int) $job->id
-                                        );
-
-                                $resolvedSource =
-                                    $mapping
-                                        ? 'ats_posted_workassist_job'
-                                        : 'ats_jobs_only';
-
-                                return
-                                    $resolvedSource
-                                    ===
-                                    $jobSource;
-                            }
-                        )
-                        ->values();
-            }
-        }
-
-        $masterRequestedByUserIds =
-            $masterAtsJobs
-                ->pluck('recruiter_id')
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        $masterRequestedByUsers =
-            User::query()
-                ->whereIn(
-                    'id',
-                    $masterRequestedByUserIds->all()
-                )
-                ->get([
-                    'id',
-                    'first_name',
-                    'last_name',
-                    'email',
-                    'avatar',
-                    'status',
-                ])
-                ->keyBy('id');
-
-        /*
-        |--------------------------------------------------------------------------
-        | Load ATS Jobs
-        |--------------------------------------------------------------------------
-        */
-
-        $atsJobs =
-            $baseQuery
-                ->with([
-                    'jobLocation:id,country_id,state_id,city_name',
-
-                    'jobLocation.state',
-
-                    'status:id,name,short_code',
-
-                    'primaryResponsibilityDetail:id,job_basic_detail_id,display_company_name',
-
-                    'primaryResponsibilityDetail.jobType:id,type,name,short_code',
-
-                    'companyDetail:id,job_basic_detail_id,company_id,primary_hr_contact_id,external_hr_contact_id,visibility_type',
-
-                    'companyDetail.company:id,company_code,company_name,legal_name,industry,status',
-
-                    'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
-
-                    'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
-
-                    'visibilityUsers:id,first_name,last_name,email,status',
-
-                    'internalRecruiterResponsibilities' =>
-                        function ($query) {
-                            $query
-                                ->where(
-                                    'job_approval',
-                                    true
-                                )
-                                ->with([
-                                    'user:id,first_name,last_name,email,mobile_country_code,mobile_number,avatar,status',
-                                ]);
-                        },
-                ])
-                ->when(
-                    ! $hasAdditionalFilters,
-                    function ($query) use (
-                        $page,
-                        $perPage
-                    ) {
-                        $query
-                            ->orderByRaw(
-                                'COALESCE(job_post_date, created_at) DESC'
-                            )
-                            ->forPage(
-                                $page,
-                                $perPage
-                            );
-                    }
-                )
-                ->get();
-
-        /*
-        |--------------------------------------------------------------------------
-        | ATS Job IDs
-        |--------------------------------------------------------------------------
-        */
-
-        $atsJobIds =
-            $atsJobs
-                ->pluck('id')
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | ATS -> Workassist Mapping
-        |--------------------------------------------------------------------------
-        |
-        | Mapping present:
-        | ats_posted_workassist_job
-        |
-        | Mapping absent:
-        | ats_jobs_only
-        |--------------------------------------------------------------------------
-        */
-
-        $workassistMappings =
-            AtsJobMapping::query()
-                ->whereIn(
-                    'ats_job_id',
-                    $atsJobIds->all()
-                )
-                ->where(
-                    'external_platform',
-                    'workassist'
-                )
-                ->where(
-                    'sync_status',
-                    'published'
-                )
-                ->whereNotNull(
-                    'external_job_id'
-                )
-                ->get();
-
-        $mappingByAtsJobId =
-            $workassistMappings
-                ->keyBy(
-                    fn ($mapping) =>
-                        (int) $mapping->ats_job_id
-                );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Job Source Filter
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            $jobSource !== ''
-            &&
-            $jobSource !== 'all'
-        ) {
-            /*
-             * Only these 2 sources are allowed.
-             */
-            if (
-                ! in_array(
-                    $jobSource,
-                    [
-                        'ats_jobs_only',
-                        'ats_posted_workassist_job',
-                    ],
-                    true
-                )
-            ) {
-                $atsJobs = collect([]);
-            } else {
-                $atsJobs =
-                    $atsJobs
-                        ->filter(
-                            function ($job) use (
-                                $jobSource,
-                                $mappingByAtsJobId
-                            ) {
-                                $mapping =
-                                    $mappingByAtsJobId
-                                        ->get(
-                                            (int)
-                                            $job->id
-                                        );
-
-                                $resolvedSource =
-                                    $mapping
-                                        ? 'ats_posted_workassist_job'
-                                        : 'ats_jobs_only';
-
-                                return
-                                    $resolvedSource
-                                    ===
-                                    $jobSource;
-                            }
-                        )
-                        ->values();
-            }
-
-            $atsJobIds =
-                $atsJobs
-                    ->pluck('id')
+                        'job_basic_detail_id'
+                    )
                     ->filter()
                     ->map(
-                        fn ($id) =>
-                            (int) $id
+                        fn ($jobId) =>
+                            (int) $jobId
                     )
-                    ->values();
+                    ->unique()
+                    ->values()
+                    ->toArray();
+// START: Own Job CV Approval Access
+
+$ownJobIds = JobBasicDetail::query()
+    ->where('recruiter_id', $user->id)
+    ->pluck('id')
+    ->map(fn ($jobId) => (int) $jobId)
+    ->toArray();
+
+$allowedJobIds = array_values(
+    array_unique(
+        array_merge($allowedJobIds, $ownJobIds)
+    )
+);
+
+// END: Own Job CV Approval Access
+                    
+        }
+
+
+
+        /*
+        |--------------------------------------------------------------------------
+        | Access Query
+        |--------------------------------------------------------------------------
+        |
+        | Super Admin:
+        | - No organization restriction
+        | - No job permission restriction
+        |
+        | Normal User:
+        | - Same organization
+        | - Only CV approval permission jobs
+        |
+        */
+
+        $accessQuery =
+            AtsCandidateCvApproval::query()
+                ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job']);
+
+        // My Approval Status uses a server-side proxy solely for own-request tracking.
+        if (! ($isSuperAdmin && $request->attributes->get('internal_my_approval_tracking') === true)) {
+            $accessQuery->where('requested_by', '!=', $user->id);
+        }
+
+        if (! $isSuperAdmin) {
+            $accessQuery
+                ->where(
+                    'organization_id',
+                    $organizationId
+                )
+                ->whereIn(
+                    'job_id',
+                    $allowedJobIds
+                );
         }
 
         /*
         |--------------------------------------------------------------------------
-        | Requested By Users
+        | Master Data Source
         |--------------------------------------------------------------------------
         */
 
-        $requestedByUserIds =
-            $atsJobs
-                ->pluck(
-                    'recruiter_id'
-                )
+        $masterApprovalQuery =
+            clone $accessQuery;
+
+        $masterJobIds =
+            (clone $masterApprovalQuery)
+                ->pluck('job_id')
                 ->filter()
                 ->map(
                     fn ($id) =>
@@ -5825,1419 +236,392 @@ public function jobApprovals(Request $request)
                 ->unique()
                 ->values();
 
-        $requestedByUsers =
-            User::query()
-                ->whereIn(
-                    'id',
-                    $requestedByUserIds->all()
-                )
-                ->get([
-                    'id',
-                    'first_name',
-                    'last_name',
-                    'email',
-                    'avatar',
-                    'status',
-                ])
-                ->keyBy('id');
+       
 
         /*
         |--------------------------------------------------------------------------
-        | Approved By Users
+        | Pipeline Master
         |--------------------------------------------------------------------------
         */
 
-        $approvedByUserIds =
-            $atsJobs
-                ->pluck(
-                    'status_changed_by_id'
-                )
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        $approvedByUsers =
-            User::query()
-                ->whereIn(
-                    'id',
-                    $approvedByUserIds->all()
-                )
-                ->get([
-                    'id',
-                    'first_name',
-                    'last_name',
-                    'email',
-                    'avatar',
-                    'status',
-                ])
-                ->keyBy('id');
-
-        $approvedByMappings =
-            AtsUserRecruiterMapping::query()
+        $masterPipelineMappings =
+            JobPipelineMapping::query()
                 ->with(
-                    'atsUser'
+                    'pipeline:id,name,status'
                 )
-                ->whereIn(
-                    'ats_user_id',
-                    $approvedByUserIds->all()
-                )
-                ->where(
-                    'external_platform',
-                    'workassist'
-                )
-                ->where(
-                    'is_active',
-                    true
-                )
-                ->whereNotNull(
-                    'external_recruiter_id'
-                )
-                ->get()
-                ->keyBy(
-                    'ats_user_id'
-                );
-
-        /*
-        |--------------------------------------------------------------------------
-        | ATS Posted Workassist Jobs
-        |--------------------------------------------------------------------------
-        |
-        | Only Workassist jobs having ATS mapping are fetched.
-        |
-        | Pure Workassist jobs are never included.
-        |--------------------------------------------------------------------------
-        */
-
-        $mappedJobs =
-            $workassistMappings
-                ->whereIn(
-                    'ats_job_id',
-                    $atsJobIds->all()
-                )
-                ->values();
-
-        $externalJobIds =
-            $mappedJobs
-                ->pluck(
-                    'external_job_id'
-                )
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        $publishedByIds =
-            $mappedJobs
-                ->pluck(
-                    'published_by'
-                )
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | External Recruiter IDs
-        |--------------------------------------------------------------------------
-        */
-
-        $externalRecruiterIds =
-            AtsUserRecruiterMapping::query()
-                ->whereIn(
-                    'ats_user_id',
-                    $publishedByIds->all()
-                )
-                ->where(
-                    'external_platform',
-                    'workassist'
-                )
-                ->where(
-                    'is_active',
-                    true
-                )
-                ->whereNotNull(
-                    'external_recruiter_id'
-                )
-                ->pluck(
-                    'external_recruiter_id'
-                )
-                ->filter()
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
-                ->unique()
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Workassist API
-        |--------------------------------------------------------------------------
-        */
-
-        $workassistJobs =
-            collect([]);
-
-        if (
-            $externalJobIds->isNotEmpty()
-            &&
-            $externalRecruiterIds->isNotEmpty()
-        ) {
-            try {
-                $workassistPayload = [
-                    'external_recruiter_ids' =>
-                        $externalRecruiterIds->all(),
-
-                    'page' =>
-                        1,
-
-                    'per_page' =>
-                        max(
-                            $externalJobIds->count(),
-                            100
-                        ),
-                ];
-
-                /*
-                 * Status Filter
-                 */
-                if ($statusId) {
-                    $workassistPayload[
-                        'status_id'
-                    ] = $statusId;
-                }
-
-                /*
-                 * Search Filter
-                 */
-                if ($search !== '') {
-                    $workassistPayload[
-                        'search'
-                    ] = $search;
-                }
-
-                /*
-                 * Date Filters
-                 */
-                if ($fromDate) {
-                    $workassistPayload[
-                        'from_date'
-                    ] = $fromDate;
-                }
-
-                if ($toDate) {
-                    $workassistPayload[
-                        'to_date'
-                    ] = $toDate;
-                }
-
-                $workassistCacheKey =
-                    'job_approval_ats_posted_' .
-                    md5(
-                        json_encode([
-                            'external_job_ids' =>
-                                $externalJobIds->all(),
-
-                            'external_recruiter_ids' =>
-                                $externalRecruiterIds->all(),
-
-                            'status_id' =>
-                                $statusId,
-
-                            'search' =>
-                                $search,
-
-                            'from_date' =>
-                                $fromDate,
-
-                            'to_date' =>
-                                $toDate,
-                        ])
-                    );
-
-                $workassistResponse =
-                    Cache::remember(
-                        $workassistCacheKey,
-                        now()->addSeconds(60),
-                        function () use (
-                            $workassistPayload
-                        ) {
-                            $response =
-                                Http::connectTimeout(5)
-                                    ->timeout(15)
-                                    ->withHeaders([
-                                        'authkey' =>
-                                            env(
-                                                'WORKASSIST_ATS_AUTH_KEY',
-                                                'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
-                                            ),
-
-                                        'Accept' =>
-                                            'application/json',
-                                    ])
-                                    ->post(
-                                        rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/jobs',
-                                        $workassistPayload
-                                    );
-
-                            if (
-                                ! $response->successful()
-                            ) {
-                                throw new \Exception(
-                                    'Unable to fetch ATS posted jobs from Workassist.'
-                                );
-                            }
-
-                            return $response->json();
-                        }
-                    );
-
-                $workassistJobs =
-                    collect(
-                        data_get(
-                            $workassistResponse,
-                            'data.jobs.data',
-                            []
-                        )
-                    );
-
-            } catch (\Throwable $e) {
-                /*
-                 * Workassist failure must not hide ATS jobs.
-                 */
-
-                Log::error(
-                    'Job approval Workassist API error: ' .
-                    $e->getMessage()
-                );
-
-                $workassistJobs =
-                    collect([]);
-            }
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Keep Only ATS-Mapped Workassist Jobs
-        |--------------------------------------------------------------------------
-        |
-        | Extra safety:
-        |
-        | even if Workassist API returns additional jobs,
-        | pure Workassist jobs are removed.
-        |--------------------------------------------------------------------------
-        */
-
-        $workassistJobs =
-            $workassistJobs
-                ->filter(
-                    function ($job) use ($externalJobIds) {
-                        $externalJobId =
-                            $job['external_job_id']
-                            ??
-                            $job['workassist_job_id']
-                            ??
-                            $job['id']
-                            ??
-                            null;
-
-                        return
-                            $externalJobId
-                            &&
-                            $externalJobIds
-                                ->contains(
-                                    (int)
-                                    $externalJobId
-                                );
-                    }
-                )
-                ->values();
-
-        /*
-        |--------------------------------------------------------------------------
-        | Workassist Jobs By ID
-        |--------------------------------------------------------------------------
-        */
-
-        $workassistJobsById =
-            $workassistJobs
-                ->mapWithKeys(
-                    function ($job) {
-                        $externalJobId =
-                            $job['external_job_id']
-                            ??
-                            $job['workassist_job_id']
-                            ??
-                            $job['id']
-                            ??
-                            null;
-
-                        if (! $externalJobId) {
-                            return [];
-                        }
-
-                        return [
-                            (int) $externalJobId =>
-                                $job,
-                        ];
-                    }
-                );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Format Approval Listing
-        |--------------------------------------------------------------------------
-        */
-
-        $approvalJobs =
-            $atsJobs
-                ->map(
-                    function ($job) use (
-                        $mappingByAtsJobId,
-                        $workassistJobsById,
-                        $requestedByUsers,
-                        $approvedByUsers,
-                        $approvedByMappings,
-                        $user,
-                        $isSuperAdmin,
-                        $hasJobApprovalModulePermission,
-                        $isTracking
+                ->when(
+                    ! $isSuperAdmin,
+                    function ($query) use (
+                        $organizationId
                     ) {
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Job Source
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $mapping =
-                            $mappingByAtsJobId
-                                ->get(
-                                    (int) $job->id
-                                );
-
-                        $resolvedJobSource =
-                            $mapping
-                                ? 'ats_posted_workassist_job'
-                                : 'ats_jobs_only';
-
-                        $externalJobId =
-                            $mapping
-                                ? (int)
-                                    $mapping->external_job_id
-                                : null;
-
-                        $workassistJob =
-                            $externalJobId
-                                ? $workassistJobsById
-                                    ->get(
-                                        $externalJobId
-                                    )
-                                : null;
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Company
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $companyDetail =
-                            $job->companyDetail;
-
-                        $company =
-                            $companyDetail
-                                ? $companyDetail->company
-                                : null;
-
-                        $companyName =
-                            $company
-                                ? $company->company_name
-                                : (
-                                    data_get(
-                                        $workassistJob,
-                                        'company_name'
-                                    )
-                                    ??
-                                    data_get(
-                                        $workassistJob,
-                                        'recruiter.company_name'
-                                    )
-                                    ??
-                                    optional(
-                                        $job
-                                            ->primaryResponsibilityDetail
-                                    )
-                                        ->display_company_name
-                                );
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Locations
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $locations =
-                            collect([]);
-
-                        $locationNamesByCity = $job->jobLocation
-                            ->mapWithKeys(function ($location) {
-                                $stateName = $location->state?->state_name;
-                                return [
-                                    $location->city_name => $stateName
-                                        ? $location->city_name . '-' . $stateName
-                                        : $location->city_name,
-                                ];
-                            });
-
-                        if (
-                            $workassistJob
-                            &&
-                            ! empty(
-                                $workassistJob[
-                                    'locations'
-                                ]
-                            )
-                        ) {
-                            $locations =
-                                collect(
-                                    $workassistJob[
-                                        'locations'
-                                    ]
-                                )
-                                    ->map(
-                                        function ($location) use ($locationNamesByCity) {
-                                            if (
-                                                is_string(
-                                                    $location
-                                                )
-                                            ) {
-                                                return [
-                                                    'id' =>
-                                                        null,
-
-                                                    'name' =>
-                                                        $locationNamesByCity->get($location, $location),
-                                                ];
-                                            }
-
-                                            return [
-                                                'id' =>
-                                                    $location['id']
-                                                    ?? null,
-
-                                                'name' =>
-                                                    $locationNamesByCity->get(
-                                                        $location['name'] ?? $location['city_name'] ?? null,
-                                                        $location['name'] ?? $location['city_name'] ?? null
-                                                    ),
-                                            ];
-                                        }
-                                    )
-                                    ->filter(
-                                        fn ($location) =>
-                                            ! empty(
-                                                $location['name']
-                                            )
-                                    )
-                                    ->values();
-                        }
-
-                        if (
-                            $locations->isEmpty()
-                        ) {
-                            $locations =
-                                $job
-                                    ->jobLocation
-                                    ->map(
-                                        function ($location) use ($locationNamesByCity) {
-                                            return [
-                                                'id' =>
-                                                    $location->id,
-
-                                                'name' =>
-                                                    $locationNamesByCity->get($location->city_name, $location->city_name),
-                                            ];
-                                        }
-                                    )
-                                    ->values();
-                        }
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Requested By
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $requestedByUser =
-                            $requestedByUsers
-                                ->get(
-                                    (int)
-                                    $job->recruiter_id
-                                );
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Approvers
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $approvers =
-                            $job
-                                ->internalRecruiterResponsibilities
-                                ->map(
-                                    function ($responsibility) {
-                                        $approver =
-                                            $responsibility->user;
-
-                                        return [
-                                            'id' =>
-                                                $approver
-                                                    ? $approver->id
-                                                    : null,
-
-                                            'name' =>
-                                                $approver
-                                                    ? trim(
-                                                        ($approver->first_name ?? '') .
-                                                        ' ' .
-                                                        ($approver->last_name ?? '')
-                                                    )
-                                                    : null,
-
-                                            'email' =>
-                                                $approver
-                                                    ? $approver->email
-                                                    : null,
-
-                                            'avatar' =>
-                                                $approver
-                                                    ? $approver->avatar_url
-                                                    : null,
-
-                                            'status' =>
-                                                $approver
-                                                    ? $approver->status
-                                                    : null,
-                                        ];
-                                    }
-                                )
-                                ->filter(
-                                    fn ($approver) =>
-                                        ! empty(
-                                            $approver['id']
-                                        )
-                                )
-                                ->values();
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Approved By
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $approvedByMapping =
-                            $approvedByMappings
-                                ->get(
-                                    (int) $job->status_changed_by_id
-                                );
-
-                        $approvedByUser =
-                            $approvedByMapping
-                            &&
-                            $approvedByMapping->atsUser
-                                ? $approvedByMapping->atsUser
-                                : $approvedByUsers
-                                    ->get(
-                                        (int) $job->status_changed_by_id
-                                    );
-
-                        $approvedBy =
-                            $resolvedJobSource === 'ats_posted_workassist_job'
-                                ? data_get(
-                                    $workassistJob,
-                                    'approved_by'
-                                )
-                                : (
-                                    $approvedByUser
-                                        ? [
-                                            'id' =>
-                                                $approvedByUser->id,
-
-                                            'name' =>
-                                                trim(
-                                                    ($approvedByUser->first_name ?? '') .
-                                                    ' ' .
-                                                    ($approvedByUser->last_name ?? '')
-                                                ),
-
-                                            'email' =>
-                                                $approvedByUser->email,
-
-                                            'avatar' =>
-                                                $approvedByUser->avatar_url,
-                                            'profile_image' =>
-                                                $approvedByUser->avatar_url,
-                                            'designation' =>
-                                                $this->approvalCardPerson($approvedByUser)['designation'] ?? null,
-                                            'initials' =>
-                                                $this->approvalCardPerson($approvedByUser)['initials'] ?? null,
-
-                                            'status' =>
-                                                $approvedByUser->status,
-                                        ]
-                                        : null
-                                );
-
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Can Review
-                        |--------------------------------------------------------------------------
-                        |
-                        | SUPER ADMIN:
-                        | Always true.
-                        |
-                        | NORMAL USER:
-                        |
-                        | - cannot review own job
-                        | - must have job_approval responsibility
-                        |--------------------------------------------------------------------------
-                        */
-
-                        $reviewerId = (int) $job->status_changed_by_id;
-                        $hasStarted = $reviewerId > 0 && $reviewerId !== (int) $job->recruiter_id;
-                        $canReview = ! $isTracking && (
-                            $isSuperAdmin || (
-                                (int) $job->recruiter_id !== (int) $user->id
-                                && $job->internalRecruiterResponsibilities->contains(
-                                    fn ($responsibility) => (int) $responsibility->user_id === (int) $user->id
-                                        && (bool) $responsibility->job_approval
-                                )
-                                && (! $hasStarted || $reviewerId === (int) $user->id)
-                            )
+                        $query->where(
+                            'organization_id',
+                            $organizationId
                         );
+                    }
+                )
+                ->whereIn(
+                    'job_id',
+                    $masterJobIds->all()
+                )
+                ->where(
+                    'status',
+                    'active'
+                )
+                ->get();
 
-                        /*
-                        |--------------------------------------------------------------------------
-                        | Final Response Row
-                        |--------------------------------------------------------------------------
-                        */
+      
+        /*
+        |--------------------------------------------------------------------------
+        | Job Search Master
+        |--------------------------------------------------------------------------
+        */
 
-                        $reviewedAt = (int) $job->status_id === 28
-                            ? (data_get($workassistJob, 'rejected_date') ?? $job->rejected_date)
-                            : (data_get($workassistJob, 'approved_date') ?? $job->approved_date);
+        $jobSearch =
+            trim(
+                (string)
+                $request->get(
+                    'job_search',
+                    ''
+                )
+            );
 
-                        $cardApprovedBy = null;
+        $masterJobs =
+            JobBasicDetail::query()
+                ->whereIn(
+                    'id',
+                    $masterJobIds->all()
+                )
+                ->when(
+                    $jobSearch !== '',
+                    function ($jobQuery) use (
+                        $jobSearch
+                    ) {
+                        $jobQuery->where(
+                            function ($q) use (
+                                $jobSearch
+                            ) {
+                                $q->where(
+                                    'job_title',
+                                    'like',
+                                    '%' .
+                                    $jobSearch .
+                                    '%'
+                                );
 
-                        if ($reviewedAt) {
-                            if ($resolvedJobSource === 'ats_posted_workassist_job' && is_array($approvedBy)) {
-                                $name = trim((string) ($approvedBy['name'] ?? ''));
-                                $parts = preg_split('/\s+/', $name, -1, PREG_SPLIT_NO_EMPTY);
-                                $cardApprovedBy = [
-                                    'id' => $approvedBy['id'] ?? null,
-                                    'name' => $name ?: null,
-                                    'email' => $approvedBy['email'] ?? null,
-                                    'designation' => (array) ($approvedBy['designation'] ?? []),
-                                    'profile_image' => $approvedBy['profile_image'] ?? $approvedBy['avatar'] ?? null,
-                                    'initials' => $approvedBy['initials'] ?? ($parts ? strtoupper(mb_substr($parts[0], 0, 1) . (count($parts) > 1 ? mb_substr(end($parts), 0, 1) : '')) : null),
-                                ];
-                            } else {
-                                $cardApprovedBy = $this->approvalCardPerson($approvedByUser);
-                            }
-                        }
-
-                        return [
-                            'job_id' =>
-                                $job->id,
-
-                            'ats_job_id' =>
-                                $job->id,
-
-                            'workassist_job_id' =>
-                                $externalJobId,
-
-                            'job_source' =>
-                                $resolvedJobSource,
-
-                            'job_title' =>
-                                data_get(
-                                    $workassistJob,
-                                    'job_title'
-                                )
-                                ??
-                                $job->job_title,
-
-                            'slug' =>
-                                data_get(
-                                    $workassistJob,
-                                    'slug'
-                                )
-                                ??
-                                $job->slug,
-
-                            'company' => [
-                                'id' =>
-                                    $company
-                                        ? $company->id
-                                        : null,
-
-                                'company_code' =>
-                                    $company
-                                        ? $company->company_code
-                                        : null,
-
-                                'name' =>
-                                    $companyName,
-
-                                'has_company_mapping' =>
-                                    $companyDetail
-                                        ? true
-                                        : false,
-                            ],
-
-                            'locations' =>
-                                $locations,
-
-                            'positions' =>
-                                $job
-                                    ->num_open_position,
-
-                            'approval_type' =>
-                                'job_approval',
-
-                            'approval_card' => [
-                                'requested_by' => $this->approvalCardPerson($requestedByUser),
-                                'requested_at' => $job->job_post_date ?? $job->created_at,
-                                'approved_by' => $cardApprovedBy,
-                                'reviewed_at' => $reviewedAt,
-                                'status' => $job->status?->name,
-                            ],
-
-                            'requested_by' =>
-                                $requestedByUser
-                                    ? [
-                                        'id' =>
-                                            $requestedByUser->id,
-
-                                        'name' =>
-                                            trim(
-                                                ($requestedByUser->first_name ?? '') .
-                                                ' ' .
-                                                ($requestedByUser->last_name ?? '')
-                                            ),
-
-                                        'email' =>
-                                            $requestedByUser->email,
-
-                                        'avatar' =>
-                                            $requestedByUser->avatar_url,
-                                        'profile_image' =>
-                                            $requestedByUser->avatar_url,
-                                        'designation' =>
-                                            $this->approvalCardPerson($requestedByUser)['designation'] ?? null,
-                                        'initials' =>
-                                            $this->approvalCardPerson($requestedByUser)['initials'] ?? null,
-                                    ]
-                                    : null,
-
-                            'requested_on' => [
-                                'date' =>
-                                    ($job->job_post_date ?? $job->created_at)
-                                        ? Carbon::parse($job->job_post_date ?? $job->created_at)->format('Y-m-d h:i:s A')
-                                        : null,
-
-                                'time' =>
-                                    null,
-                            ],
-
-                            'approvers' =>
-                                $approvers,
-
-                            'approved_by' =>
-                                $approvedBy,
-
-                            /*
-                             * Actual approval action progress
-                             * will be handled later.
-                             */
-                            'approval_progress' => [
-                                'approved' =>
-                                    0,
-
-                                'total' =>
-                                    $approvers->count(),
-                            ],
-
-                            /*
-                            |--------------------------------------------------------------------------
-                            | Job Status
-                            |--------------------------------------------------------------------------
-                            */
-
-                            'status' => [
-                                'id' =>
-                                    $job->status_id,
-
-                                'name' =>
-                                    $job->status
-                                        ? $job->status->name
-                                        : null,
-
-                                'short_code' =>
-                                    $job->status
-                                        ? $job->status->short_code
-                                        : null,
-                            ],
-
-                            /*
-                            |--------------------------------------------------------------------------
-                            | Review Permission
-                            |--------------------------------------------------------------------------
-                            */
-
-                            'can_review' =>
-                                $canReview,
-
-                            'audit_log' =>
-                                $isSuperAdmin
-                                    ? AuditLogService::getEntityLog(
-                                        organizationId:
-                                            $user->organization_id
-                                            ?? 1,
-
-                                        module:
-                                            'job_approvals',
-
-                                        entityType:
-                                            'job_approval',
-
-                                        entityId:
-                                            $job->id
+                                if (
+                                    is_numeric(
+                                        $jobSearch
                                     )
-                                    : null,
+                                ) {
+                                    $q->orWhere(
+                                        'id',
+                                        (int)
+                                        $jobSearch
+                                    );
+                                }
+                            }
+                        );
+                    }
+                )
+                ->get([
+                    'id',
+                    'job_title',
+                ])
+                ->map(
+                    function ($job) {
+                        return [
+                            'id' =>
+                                $job->id,
+
+                            'name' =>
+                                $job->job_title,
                         ];
                     }
+                )
+                ->sortBy(
+                    'name',
+                    SORT_NATURAL |
+                    SORT_FLAG_CASE
                 )
                 ->values();
 
         /*
         |--------------------------------------------------------------------------
-        | Global Sorting
+        | CV Approval Status Master
         |--------------------------------------------------------------------------
         */
 
-        switch ($sortBy) {
-            case 'old_to_new':
-                $approvalJobs =
-                    $approvalJobs
-                        ->sortBy(
-                            function ($job) {
-                                return strtotime(
-                                    (string)
-                                    data_get(
-                                        $job,
-                                        'requested_on.date'
-                                    )
-                                ) ?: 0;
-                            }
-                        )
-                        ->values();
-                break;
+        $masterStatuses =
+            collect([
+                [
+                    'id' =>
+                        'Pending',
 
-            case 'a_to_z':
-                $approvalJobs =
-                    $approvalJobs
-                        ->sortBy(
-                            'job_title',
-                            SORT_NATURAL |
-                            SORT_FLAG_CASE
-                        )
-                        ->values();
-                break;
+                    'name' =>
+                        'Pending',
 
-            case 'z_to_a':
-                $approvalJobs =
-                    $approvalJobs
-                        ->sortByDesc(
-                            'job_title',
-                            SORT_NATURAL |
-                            SORT_FLAG_CASE
-                        )
-                        ->values();
-                break;
+                    'short_code' =>
+                        'pending',
+                ],
+                [
+                    'id' =>
+                        'Approved',
 
-            case 'new_to_old':
-            default:
-                $approvalJobs =
-                    $approvalJobs
-                        ->sortByDesc(
-                            function ($job) {
-                                return strtotime(
-                                    (string)
-                                    data_get(
-                                        $job,
-                                        'requested_on.date'
-                                    )
-                                ) ?: 0;
-                            }
-                        )
-                        ->values();
-                break;
-        }
+                    'name' =>
+                        'Approved',
+
+                    'short_code' =>
+                        'approved',
+                ],
+                [
+                    'id' =>
+                        'Rejected',
+
+                    'name' =>
+                        'Rejected',
+
+                    'short_code' =>
+                        'rejected',
+                ],
+            ]);
 
         /*
         |--------------------------------------------------------------------------
-        | Summary
+        | Requested By Master
         |--------------------------------------------------------------------------
-        |
-        | Current approval listing summary uses Job Status.
+        */
+$masterRequestedBy = collect();
+
+if (! $isTracking) {
+    $requestedByIds = (clone $masterApprovalQuery)
+        ->pluck('requested_by')
+        ->filter()
+        ->unique()
+        ->values();
+
+    $masterRequestedBy = User::query()
+        ->whereIn('id', $requestedByIds->all())
+        ->get([
+            'id',
+            'first_name',
+            'last_name',
+            'email',
+            'avatar',
+        ])
+        ->map(fn ($requestedUser) => [
+            'id' => $requestedUser->id,
+
+            'name' => trim(
+                ($requestedUser->first_name ?? '') . ' ' .
+                ($requestedUser->last_name ?? '')
+            ),
+
+            'email' => $requestedUser->email,
+
+            'avatar' => $requestedUser->avatar,
+        ])
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+}
+        /*
+        |--------------------------------------------------------------------------
+        | Internal Recruiters Master
+        |--------------------------------------------------------------------------
+        */
+$masterInternalRecruiters = collect();
+
+if (! $isTracking) {
+    $masterInternalRecruiterIds =
+        AtsJobInternalRecruiterResponsibility::query()
+            ->whereIn(
+                'job_basic_detail_id',
+                $masterJobIds->all()
+            )
+            ->where('cv_approval', true)
+            ->pluck('user_id')
+            ->filter()
+            ->unique()
+            ->values();
+
+    $masterInternalRecruiters = User::query()
+        ->whereIn(
+            'id',
+            $masterInternalRecruiterIds->all()
+        )
+        ->get([
+            'id',
+            'first_name',
+            'last_name',
+            'email',
+            'avatar',
+            'status',
+        ])
+        ->map(fn ($internalUser) => [
+            'id' => $internalUser->id,
+
+            'name' => trim(
+                ($internalUser->first_name ?? '') . ' ' .
+                ($internalUser->last_name ?? '')
+            ),
+
+            'email' => $internalUser->email,
+
+            'avatar' => $internalUser->avatar,
+
+            'status' => $internalUser->status,
+        ])
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+}
+        /*
+        |--------------------------------------------------------------------------
+        | Pipeline Master
         |--------------------------------------------------------------------------
         */
 
-        $summary = [
-            'draft' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        24
-                    )
-                    ->count(),
+        $masterPipelines =
+            $masterPipelineMappings
+                ->filter(
+                    fn ($mapping) =>
+                        $mapping->pipeline
+                )
+                ->map(
+                    fn ($mapping) => [
+                        'id' =>
+                            $mapping->pipeline_id,
 
-            'under_review' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        25
-                    )
-                    ->count(),
+                        'name' =>
+                            $mapping
+                                ->pipeline
+                                ?->name,
+                    ]
+                )
+                ->unique('id')
+                ->sortBy(
+                    'name',
+                    SORT_NATURAL |
+                    SORT_FLAG_CASE
+                )
+                ->values();
 
-            'active' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        26
-                    )
-                    ->count(),
+        /*
+        |--------------------------------------------------------------------------
+        | Candidate Sources Master
+        |--------------------------------------------------------------------------
+        */
 
-            'rejected' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        28
-                    )
-                    ->count(),
+        $masterCandidateSources =
+            (clone $masterApprovalQuery)
+                ->whereNotNull(
+                    'candidate_source'
+                )
+                ->select(
+                    'candidate_source'
+                )
+                ->distinct()
+                ->pluck(
+                    'candidate_source'
+                )
+                ->map(
+                    fn ($source) => [
+                        'id' =>
+                            $source,
 
-            'inactive' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        29
-                    )
-                    ->count(),
+                        'name' =>
+                            $source ===
+                            'ats_candidate'
+                                ? 'ATS Candidate'
+                                : 'Workassist Candidate',
+                    ]
+                )
+                ->values();
 
-            'expired' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        30
-                    )
-                    ->count(),
+        /*
+        |--------------------------------------------------------------------------
+        | Job Sources Master
+        |--------------------------------------------------------------------------
+        */
 
-            'approved' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        31
-                    )
-                    ->count(),
+        $masterJobSources =
+            (clone $masterApprovalQuery)
+                ->whereNotNull(
+                    'job_source'
+                )
+                ->select(
+                    'job_source'
+                )
+                ->distinct()
+                ->pluck(
+                    'job_source'
+                )
+                ->map(
+                    fn ($source) => [
+                        'id' =>
+                            $source,
 
-            'repost' =>
-                $approvalJobs
-                    ->where(
-                        'status.id',
-                        32
-                    )
-                    ->count(),
-
-            'total' =>
-                $approvalJobs->count(),
-        ];
-
-        if (
-            ! $hasAdditionalFilters
-            &&
-            $dbPaginationSummaryCounts !== null
-        ) {
-            $summary = [
-                'draft' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[24]
-                        ?? 0
-                    ),
-
-                'under_review' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[25]
-                        ?? 0
-                    ),
-
-                'active' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[26]
-                        ?? 0
-                    ),
-
-                'rejected' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[28]
-                        ?? 0
-                    ),
-
-                'inactive' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[29]
-                        ?? 0
-                    ),
-
-                'expired' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[30]
-                        ?? 0
-                    ),
-
-                'approved' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[31]
-                        ?? 0
-                    ),
-
-                'repost' =>
-                    (int) (
-                        $dbPaginationSummaryCounts[32]
-                        ?? 0
-                    ),
-
-                'total' =>
-                    (int) $dbPaginationTotal,
-            ];
-        }
+                        'name' =>
+                            $source ===
+                            'ats_jobs_only'
+                                ? 'ATS Jobs Only'
+                                : 'ATS Posted Workassist Job',
+                    ]
+                )
+                ->values();
 
         /*
         |--------------------------------------------------------------------------
         | Master Data
         |--------------------------------------------------------------------------
-        |
-        | IMPORTANT:
-        |
-        | Master data is generated from complete permitted approval dataset
-        | before pagination.
-        |--------------------------------------------------------------------------
         */
 
         $masterData = [
+            'query_status' => [
+    [
+        'id' => 'Open',
+        'name' => 'Open',
+        'short_code' => 'open',
+    ],
+    [
+        'id' => 'In Progress',
+        'name' => 'In Progress',
+        'short_code' => 'in_progress',
+    ],
+    [
+        'id' => 'Closed',
+        'name' => 'Closed',
+        'short_code' => 'closed',
+    ],
+],
+            'statuses' =>
+                $masterStatuses,
 
-            /*
-            |--------------------------------------------------------------------------
-            | Unique Available Statuses
-            |--------------------------------------------------------------------------
-            |
-            | Only statuses actually available in current permitted
-            | approval job dataset are returned.
-            |--------------------------------------------------------------------------
-            */
-
-            'status' =>
-                $masterAtsJobs
-                    ->map(
-                        function ($job) {
-                            return [
-                                'id' =>
-                                    $job->status
-                                        ? $job->status->id
-                                        : null,
-
-                                'name' =>
-                                    $job->status
-                                        ? $job->status->name
-                                        : null,
-
-                                'short_code' =>
-                                    $job->status
-                                        ? $job->status->short_code
-                                        : null,
-                            ];
-                        }
-                    )
-                    ->filter(
-                        function ($status) {
-                            return
-                                ! empty(
-                                    $status['id']
-                                );
-                        }
-                    )
-                    ->unique('id')
-                    ->sortBy(
-                        'name',
-                        SORT_NATURAL |
-                        SORT_FLAG_CASE
-                    )
-                    ->values(),
-
-            /*
-            |--------------------------------------------------------------------------
-            | Job Sources
-            |--------------------------------------------------------------------------
-            */
-
-            'job_source' => [
-                [
-                    'id' =>
-                        'all',
-
-                    'name' =>
-                        'All Jobs',
-                ],
-                [
-                    'id' =>
-                        'ats_jobs_only',
-
-                    'name' =>
-                        'ATS Jobs Only',
-                ],
-                [
-                    'id' =>
-                        'ats_posted_workassist_job',
-
-                    'name' =>
-                        'ATS Posted Workassist Jobs',
-                ],
-            ],
-
-            /*
-            |--------------------------------------------------------------------------
-            | Jobs
-            |--------------------------------------------------------------------------
-            */
+            'job_search' =>
+                $jobSearch,
 
             'jobs' =>
-                $masterAtsJobs
-                    ->map(
-                        function ($job) use ($masterWorkassistMappings) {
-                            $mapping =
-                                $masterWorkassistMappings
-                                    ->get(
-                                        (int) $job->id
-                                    );
+                $masterJobs,
 
-                            return [
-                                'id' =>
-                                    $job->id,
-
-                                'ats_job_id' =>
-                                    $job->id,
-
-                                'workassist_job_id' =>
-                                    $mapping
-                                        ? (int) $mapping->external_job_id
-                                        : null,
-
-                                'job_source' =>
-                                    $mapping
-                                        ? 'ats_posted_workassist_job'
-                                        : 'ats_jobs_only',
-
-                                'name' =>
-                                    $job->job_title,
-                            ];
-                        }
-                    )
-                    ->unique(
-                        function ($job) {
-                            return
-                                $job['job_source']
-                                .
-                                '-'
-                                .
-                                $job['id'];
-                        }
-                    )
-                    ->sortBy(
-                        'name',
-                        SORT_NATURAL |
-                        SORT_FLAG_CASE
-                    )
-                    ->values(),
-
-            /*
-            |--------------------------------------------------------------------------
-            | Requested By
-            |--------------------------------------------------------------------------
-            */
+            'pipelines' =>
+                $masterPipelines,
 
             'requested_by' =>
-                $masterAtsJobs
-                    ->map(
-                        function ($job) use ($masterRequestedByUsers) {
-                            $requestedByUser =
-                                $masterRequestedByUsers
-                                    ->get(
-                                        (int) $job->recruiter_id
-                                    );
-
-                            return
-                                $requestedByUser
-                                    ? [
-                                        'id' =>
-                                            $requestedByUser->id,
-
-                                        'name' =>
-                                            trim(
-                                                ($requestedByUser->first_name ?? '') .
-                                                ' ' .
-                                                ($requestedByUser->last_name ?? '')
-                                            ),
-
-                                        'email' =>
-                                            $requestedByUser->email,
-
-                                        'avatar' =>
-                                            $requestedByUser->avatar_url,
-                                    ]
-                                    : null;
-                        }
-                    )
-                    ->filter()
-                    ->unique('id')
-                    ->sortBy(
-                        'name',
-                        SORT_NATURAL |
-                        SORT_FLAG_CASE
-                    )
-                    ->values(),
-
-            /*
-            |--------------------------------------------------------------------------
-            | Internal Recruiters
-            |--------------------------------------------------------------------------
-            */
+                $masterRequestedBy,
 
             'internal_recruiters' =>
-                $masterAtsJobs
-                    ->flatMap(
-                        function ($job) {
-                            return
-                                $job
-                                    ->internalRecruiterResponsibilities
-                                    ->map(
-                                        function ($responsibility) {
-                                            $approver =
-                                                $responsibility->user;
+                $masterInternalRecruiters,
 
-                                            return [
-                                                'id' =>
-                                                    $approver
-                                                        ? $approver->id
-                                                        : null,
+            'candidate_sources' =>
+                $masterCandidateSources,
 
-                                                'name' =>
-                                                    $approver
-                                                        ? trim(
-                                                            ($approver->first_name ?? '') .
-                                                            ' ' .
-                                                            ($approver->last_name ?? '')
-                                                        )
-                                                        : null,
-
-                                                'email' =>
-                                                    $approver
-                                                        ? $approver->email
-                                                        : null,
-
-                                                'avatar' =>
-                                                    $approver
-                                                        ? $approver->avatar_url
-                                                        : null,
-
-                                                'status' =>
-                                                    $approver
-                                                        ? $approver->status
-                                                        : null,
-                                            ];
-                                        }
-                                    );
-                        }
-                    )
-                    ->filter(
-                        fn ($recruiter) =>
-                            ! empty(
-                                $recruiter['id']
-                            )
-                    )
-                    ->unique('id')
-                    ->sortBy(
-                        'name',
-                        SORT_NATURAL |
-                        SORT_FLAG_CASE
-                    )
-                    ->values(),
-
-            /*
-            |--------------------------------------------------------------------------
-            | Companies
-            |--------------------------------------------------------------------------
-            */
-
-            'companies' =>
-                $masterAtsJobs
-                    ->map(
-                        function ($job) {
-                            $company =
-                                $job->companyDetail
-                                    ? $job->companyDetail->company
-                                    : null;
-
-                            return [
-                                'id' =>
-                                    $company
-                                        ? $company->id
-                                        : null,
-
-                                'name' =>
-                                    $company
-                                        ? $company->company_name
-                                        : null,
-                            ];
-                        }
-                    )
-                    ->filter(
-                        fn ($company) =>
-                            ! empty(
-                                $company['id']
-                            )
-                    )
-                    ->unique('id')
-                    ->sortBy(
-                        'name',
-                        SORT_NATURAL |
-                        SORT_FLAG_CASE
-                    )
-                    ->values(),
-
-            /*
-            |--------------------------------------------------------------------------
-            | Sort By
-            |--------------------------------------------------------------------------
-            */
+            'job_sources' =>
+                $masterJobSources,
 
             'sort_by' => [
                 [
@@ -7273,42 +657,1717 @@ public function jobApprovals(Request $request)
 
         /*
         |--------------------------------------------------------------------------
+        | Listing Filters
+        |--------------------------------------------------------------------------
+        */
+
+        $query =
+            clone $accessQuery;
+          // START: CV Approval Query Status Filter
+
+$queryViewer = $request->attributes->get(
+    'internal_approval_query_viewer',
+    $user
+);
+
+$visibleApprovalQueries = app(
+    \App\Services\Approvals\ApprovalQueryService::class
+)->scope($queryViewer)
+    ->where('approval_type', 'cv');
+
+if ($request->filled('query_status')) {
+
+    $queryStatus = $request->input('query_status');
+
+    $query->whereHas(
+        'approvalQueries',
+        function ($approvalQuery) use (
+            $visibleApprovalQueries,
+            $queryStatus
+        ) {
+            $approvalQuery
+                ->where(
+                    'ats_approval_queries.status',
+                    $queryStatus
+                )
+                ->whereIn(
+                    'ats_approval_queries.id',
+                    (clone $visibleApprovalQueries)
+                        ->where(
+                            'status',
+                            $queryStatus
+                        )
+                        ->select('ats_approval_queries.id')
+                );
+        }
+    );
+}
+
+// END: CV Approval Query Status Filter
+
+        /*
+        |--------------------------------------------------------------------------
+        | Job
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'job_id'
+            )
+        ) {
+            $query->where(
+                'job_id',
+                (int)
+                $request->job_id
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Pipeline
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'pipeline_id'
+            )
+        ) {
+            $pipelineJobIds =
+                JobPipelineMapping::query()
+                    ->when(
+                        ! $isSuperAdmin,
+                        function ($pipelineQuery) use (
+                            $organizationId
+                        ) {
+                            $pipelineQuery
+                                ->where(
+                                    'organization_id',
+                                    $organizationId
+                                );
+                        }
+                    )
+                    ->where(
+                        'pipeline_id',
+                        (int)
+                        $request
+                            ->pipeline_id
+                    )
+                    ->where(
+                        'status',
+                        'active'
+                    )
+                    ->whereNotNull(
+                        'job_id'
+                    )
+                    ->pluck(
+                        'job_id'
+                    )
+                    ->filter()
+                    ->map(
+                        fn ($id) =>
+                            (int) $id
+                    )
+                    ->unique()
+                    ->values()
+                    ->toArray();
+
+            $query->whereIn(
+                'job_id',
+                $pipelineJobIds
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Requested By
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'requested_by'
+            )
+        ) {
+            $query->where(
+                'requested_by',
+                (int)
+                $request->requested_by
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Candidate Source
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'candidate_source'
+            )
+        ) {
+            $query->where(
+                'candidate_source',
+                $request
+                    ->candidate_source
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Job Source
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'job_source'
+            )
+        ) {
+            $query->where(
+                'job_source',
+                $request
+                    ->job_source
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Internal Recruiter
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'internal_recruiter_id'
+            )
+        ) {
+            $internalRecruiterJobIds =
+                AtsJobInternalRecruiterResponsibility::query()
+                    ->where(
+                        'user_id',
+                        (int)
+                        $request
+                            ->internal_recruiter_id
+                    )
+                    ->where(
+                        'cv_approval',
+                        true
+                    )
+                    ->whereNotNull(
+                        'job_basic_detail_id'
+                    )
+                    ->pluck(
+                        'job_basic_detail_id'
+                    )
+                    ->filter()
+                    ->map(
+                        fn ($id) =>
+                            (int) $id
+                    )
+                    ->unique()
+                    ->values()
+                    ->toArray();
+
+            $query->whereIn(
+                'job_id',
+                $internalRecruiterJobIds
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | From Date
+        |--------------------------------------------------------------------------
+        */
+
+       // CV Approval Status Wise Date Filter
+$approvalDateColumn = "
+    CASE
+        WHEN ats_candidate_cv_approvals.status
+            IN ('Approved', 'Rejected')
+        THEN ats_candidate_cv_approvals.reviewed_at
+        ELSE ats_candidate_cv_approvals.requested_at
+    END
+";
+
+if ($request->filled('from_date')) {
+    $query->whereDate(
+        DB::raw($approvalDateColumn),
+        '>=',
+        $request->from_date
+    );
+}
+
+if ($request->filled('to_date')) {
+    $query->whereDate(
+        DB::raw($approvalDateColumn),
+        '<=',
+        $request->to_date
+    );
+}
+
+      
+
+        /*
+        |--------------------------------------------------------------------------
+        | Search
+        |--------------------------------------------------------------------------
+        */
+
+      if ($request->filled('search')) {
+
+    $search = trim(
+        (string) $request->search
+    );
+
+    $query->where(
+        function ($q) use (
+            $search,
+            $visibleApprovalQueries
+        ) {
+
+            if (is_numeric($search)) {
+
+                $q->where(
+                    'id',
+                    (int) $search
+                )
+                ->orWhere(
+                    'job_id',
+                    (int) $search
+                )
+                ->orWhere(
+                    'candidate_id',
+                    (int) $search
+                )
+                ->orWhere(
+                    'external_candidate_id',
+                    (int) $search
+                );
+            }
+
+            $q->orWhereHas(
+                'candidate',
+                function ($candidateQuery) use ($search) {
+
+                    $candidateQuery
+                        ->where(
+                            'full_name',
+                            'like',
+                            '%' . $search . '%'
+                        )
+                        ->orWhere(
+                            'email',
+                            'like',
+                            '%' . $search . '%'
+                        )
+                        ->orWhere(
+                            'mobile_number',
+                            'like',
+                            '%' . $search . '%'
+                        )
+                        ->orWhere(
+                            'current_location',
+                            'like',
+                            '%' . $search . '%'
+                        );
+                }
+            );
+
+            $q->orWhereHas(
+                'job',
+                function ($jobQuery) use ($search) {
+
+                    $jobQuery->where(
+                        'job_title',
+                        'like',
+                        '%' . $search . '%'
+                    );
+                }
+            );
+
+            $q->orWhereHas(
+                'job.companyDetail.company',
+                function ($companyQuery) use ($search) {
+
+                    $companyQuery
+                        ->where(
+                            'company_name',
+                            'like',
+                            '%' . $search . '%'
+                        )
+                        ->orWhere(
+                            'company_code',
+                            'like',
+                            '%' . $search . '%'
+                        );
+
+                    // Company ID Search
+                    if (ctype_digit($search)) {
+
+                        $companyQuery->orWhere(
+                            'id',
+                            (int) $search
+                        );
+                    }
+                }
+            );
+
+            // Query ID Search
+            if (ctype_digit($search)) {
+
+                $q->orWhereHas(
+                    'approvalQueries',
+                    function ($approvalQuery) use (
+                        $search,
+                        $visibleApprovalQueries
+                    ) {
+                        $approvalQuery
+                            ->where(
+                                'ats_approval_queries.id',
+                                (int) $search
+                            )
+                            ->whereIn(
+                                'ats_approval_queries.id',
+                                (clone $visibleApprovalQueries)
+                                    ->select(
+                                        'ats_approval_queries.id'
+                                    )
+                            );
+                    }
+                );
+            }
+        }
+    );
+}
+
+        /*
+        |--------------------------------------------------------------------------
+        | Summary
+        |--------------------------------------------------------------------------
+        */
+
+        $summaryQuery =
+            clone $query;
+
+        $summary = [
+            'pending' =>
+                (clone $summaryQuery)
+                    ->where(
+                        'status',
+                        'Pending'
+                    )
+                    ->count(),
+
+            'approved' =>
+                (clone $summaryQuery)
+                    ->where(
+                        'status',
+                        'Approved'
+                    )
+                    ->count(),
+
+            'rejected' =>
+                (clone $summaryQuery)
+                    ->where(
+                        'status',
+                        'Rejected'
+                    )
+                    ->count(),
+
+            'total' =>
+                (clone $summaryQuery)
+                    ->count(),
+        ];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Status Filter
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->filled(
+                'status'
+            )
+        ) {
+            $query->where(
+                'status',
+                $request->status
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Sorting
+        |--------------------------------------------------------------------------
+        */
+
+        $sortBy =
+            $request->get(
+                'sort_by',
+                'new_to_old'
+            );
+
+        switch ($sortBy) {
+            case 'old_to_new':
+                $query->orderBy(
+                    'requested_at',
+                    'asc'
+                );
+                break;
+
+            case 'a_to_z':
+                $query->orderBy(
+                    JobBasicDetail::query()
+                        ->select(
+                            'job_title'
+                        )
+                        ->whereColumn(
+                            'ats_job_basic_details.id',
+                            'ats_candidate_cv_approvals.job_id'
+                        )
+                        ->limit(1),
+                    'asc'
+                );
+                break;
+
+            case 'z_to_a':
+                $query->orderBy(
+                    JobBasicDetail::query()
+                        ->select(
+                            'job_title'
+                        )
+                        ->whereColumn(
+                            'ats_job_basic_details.id',
+                            'ats_candidate_cv_approvals.job_id'
+                        )
+                        ->limit(1),
+                    'desc'
+                );
+                break;
+
+            case 'new_to_old':
+            default:
+                $query->orderBy(
+                    'requested_at',
+                    'desc'
+                );
+                break;
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Relations
+        |--------------------------------------------------------------------------
+        */
+
+        $query->with([
+            'candidate',
+
+            'job:id,recruiter_id,job_title,slug,status_id',
+
+            'job.companyDetail:id,job_basic_detail_id,company_id,primary_hr_contact_id,external_hr_contact_id,visibility_type',
+
+            'job.companyDetail.company:id,company_code,company_name,legal_name,industry,website,status',
+
+            'job.companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
+
+            'job.companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
+
+            'requester:id,first_name,last_name,email,avatar',
+
+            'reviewer:id,first_name,last_name,email,avatar',
+        ]);
+
+        /*
+        |--------------------------------------------------------------------------
         | Pagination
         |--------------------------------------------------------------------------
         */
 
-        $total =
-            ! $hasAdditionalFilters
-                ? (int) $dbPaginationTotal
-                : $approvalJobs->count();
-
-        $lastPage =
-            max(
-                (int)
-                ceil(
-                    $total /
-                    $perPage
-                ),
-                1
+        $paginated =
+            $query->paginate(
+                $perPage
             );
+            // Work Manage CV Approval Source - Current Page
+$workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
+    ->whereIn(
+        'cv_approval_id',
+        collect($paginated->items())->pluck('id')->all()
+    )
+    ->whereNotNull('cv_approval_id')
+    ->distinct()
+    ->pluck('cv_approval_id')
+    ->map(fn ($id) => (int) $id)
+    ->all();
 
-        $offset =
-            ($page - 1)
-            *
-            $perPage;
+        /*
+        |--------------------------------------------------------------------------
+        | Workassist Candidate IDs - Current Page
+        |--------------------------------------------------------------------------
+        */
 
-        $paginatedJobs =
-            ! $hasAdditionalFilters
-                ? $approvalJobs
-                    ->values()
-                : $approvalJobs
-                    ->slice(
-                        $offset,
-                        $perPage
-                    )
-                    ->values();
+        $workassistCandidateIds =
+            collect(
+                $paginated->items()
+            )
+                ->filter(
+                    fn ($approval) =>
+                        $approval->candidate_source ===
+                        'workassist_candidate'
+                        &&
+                        ! empty(
+                            $approval->external_candidate_id
+                        )
+                )
+                ->pluck(
+                    'external_candidate_id'
+                )
+                ->filter()
+                ->map(
+                    fn ($id) =>
+                        (int) $id
+                )
+                ->unique()
+                ->values()
+                ->toArray();
 
-                  // START: APPROVAL QUERY SECTION
+        /*
+        |--------------------------------------------------------------------------
+        | Workassist Candidate Details
+        |--------------------------------------------------------------------------
+        |
+        | Same candidate-detail API used by candidate module.
+        |
+        */
+
+        $workassistCandidatesById =
+            collect();
+
+        if (
+            ! empty(
+                $workassistCandidateIds
+            )
+        ) {
+            try {
+                $workassistCandidateResponse =
+                    Http::timeout(20)
+                        ->connectTimeout(8)
+                        ->withHeaders([
+                            'authkey' =>
+                                env(
+                                    'WORKASSIST_ATS_AUTH_KEY',
+                                    'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
+                                ),
+
+                            'Accept' =>
+                                'application/json',
+                        ])
+                        ->post(
+                            rtrim(
+                                env(
+                                    'WORKASSIST_API_URL'
+                                ),
+                                '/'
+                            )
+                            .
+                            '/api/v1/ats/job-seekers-details',
+                            [
+                                'job_seeker_ids' =>
+                                    $workassistCandidateIds,
+                            ]
+                        );
+
+                if (
+                    $workassistCandidateResponse
+                        ->successful()
+                    &&
+                    (
+                        $workassistCandidateResponse
+                            ->json()['status']
+                        ?? null
+                    ) == 200
+                ) {
+                    $workassistCandidateData =
+                        $workassistCandidateResponse
+                            ->json()['data']
+                        ?? [];
+
+                    /*
+                    |--------------------------------------------------------------------------
+                    | Support Nested Response If API Returns It
+                    |--------------------------------------------------------------------------
+                    */
+
+                    if (
+                        isset(
+                            $workassistCandidateData[
+                                'job_seekers'
+                            ]
+                        )
+                    ) {
+                        $workassistCandidateData =
+                            data_get(
+                                $workassistCandidateData,
+                                'job_seekers.data',
+                                data_get(
+                                    $workassistCandidateData,
+                                    'job_seekers',
+                                    []
+                                )
+                            );
+                    }
+
+                    if (
+                        isset(
+                            $workassistCandidateData[
+                                'data'
+                            ]
+                        )
+                        &&
+                        is_array(
+                            $workassistCandidateData[
+                                'data'
+                            ]
+                        )
+                    ) {
+                        $workassistCandidateData =
+                            $workassistCandidateData[
+                                'data'
+                            ];
+                    }
+
+                    $workassistCandidatesById =
+                        collect(
+                            $workassistCandidateData
+                        )
+                            ->filter(
+                                fn ($candidate) =>
+                                    is_array(
+                                        $candidate
+                                    )
+                            )
+                            ->keyBy(
+                                fn ($candidate) =>
+                                    (int)
+                                    data_get(
+                                        $candidate,
+                                        'id'
+                                    )
+                            );
+                }
+
+            } catch (\Throwable $e) {
+                Log::warning(
+                    'CV approval Workassist candidate details fetch error: ' .
+                    $e->getMessage(),
+                    [
+                        'external_candidate_ids' =>
+                            $workassistCandidateIds,
+                    ]
+                );
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Current Page Job IDs
+        |--------------------------------------------------------------------------
+        */
+
+        $pageJobIds =
+            collect(
+                $paginated->items()
+            )
+                ->pluck(
+                    'job_id'
+                )
+                ->filter()
+                ->map(
+                    fn ($id) =>
+                        (int) $id
+                )
+                ->unique()
+                ->values();
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval Responsibility Rows
+        |--------------------------------------------------------------------------
+        */
+
+       $responsibilityRows =
+    AtsJobInternalRecruiterResponsibility::query()
+        ->when(! $isTracking, function ($query) {
+            $query->with([
+                'user:id,first_name,last_name,email,avatar,status',
+            ]);
+        })
+        ->whereIn(
+            'job_basic_detail_id',
+            $pageJobIds->all()
+        )
+        ->where('cv_approval', true)
+        ->get()
+        ->groupBy('job_basic_detail_id');
+
+        /*
+        |--------------------------------------------------------------------------
+        | Pipeline Mapping
+        |--------------------------------------------------------------------------
+        */
+
+        $pipelineMappings =
+            JobPipelineMapping::query()
+                ->with([
+                    'pipeline:id,name,status',
+                ])
+                ->when(
+                    ! $isSuperAdmin,
+                    function ($pipelineQuery) use (
+                        $organizationId
+                    ) {
+                        $pipelineQuery
+                            ->where(
+                                'organization_id',
+                                $organizationId
+                            );
+                    }
+                )
+                ->whereIn(
+                    'job_id',
+                    $pageJobIds
+                        ->all()
+                )
+                ->where(
+                    'status',
+                    'active'
+                )
+                ->get()
+                ->groupBy(
+                    fn ($mapping) =>
+                        $mapping->job_id .
+                        '|' .
+                        $mapping->job_source
+                );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Prepare Approval Listing
+        |--------------------------------------------------------------------------
+        */
+
+        $approvals =
+            collect(
+                $paginated->items()
+            )
+                ->map(
+                   function ($approval) use (
+    $user,
+    $isSuperAdmin,
+    $organizationId,
+    $responsibilityRows,
+    $pipelineMappings,
+    $workassistCandidatesById,
+    $workManageApprovalIds,
+    $isTracking
+) {
+                        $job =
+                            $approval->job;
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Candidate
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $candidateData = [
+                            'id' =>
+                                $approval->candidate_source ===
+                                'ats_candidate'
+                                    ? $approval->candidate_id
+                                    : $approval->external_candidate_id,
+
+                            'candidate_id' =>
+                                $approval->candidate_id,
+
+                            'external_candidate_id' =>
+                                $approval->external_candidate_id,
+
+                            'candidate_source' =>
+                                $approval->candidate_source,
+
+                            'name' =>
+                                null,
+
+                            'email' =>
+                                null,
+
+                            'mobile_number' =>
+                                null,
+
+                            'location' =>
+                                null,
+
+                            'profile_image' =>
+                                null,
+                        ];
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | ATS Candidate
+                        |--------------------------------------------------------------------------
+                        */
+
+                        if (
+                            $approval->candidate_source ===
+                            'ats_candidate'
+                            &&
+                            $approval->candidate
+                        ) {
+                            $candidateData['name'] =
+                                $approval
+                                    ->candidate
+                                    ->full_name;
+
+                            $candidateData['email'] =
+                                $approval
+                                    ->candidate
+                                    ->email;
+
+                            $candidateData['mobile_number'] =
+                                trim(
+                                    (
+                                        $approval
+                                            ->candidate
+                                            ->mobile_country_code
+                                        ?? ''
+                                    )
+                                    .
+                                    ' '
+                                    .
+                                    (
+                                        $approval
+                                            ->candidate
+                                            ->mobile_number
+                                        ?? ''
+                                    )
+                                );
+
+                            $candidateData['location'] =
+                                $approval
+                                    ->candidate
+                                    ->current_location;
+
+                            $candidateData['profile_image'] =
+                                $approval
+                                    ->candidate
+                                    ->profile_image
+                                ?? null;
+                        }
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Workassist Candidate
+                        |--------------------------------------------------------------------------
+                        */
+
+                        if (
+                            $approval->candidate_source ===
+                            'workassist_candidate'
+                        ) {
+                            $workassistCandidate =
+                                $workassistCandidatesById
+                                    ->get(
+                                        (int)
+                                        $approval
+                                            ->external_candidate_id
+                                    );
+
+                            if (
+                                $workassistCandidate
+                            ) {
+                                /*
+                                |--------------------------------------------------------------------------
+                                | Candidate Name
+                                |--------------------------------------------------------------------------
+                                */
+
+                                $firstName =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'first_name'
+                                    );
+
+                                $middleName =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'middle_name'
+                                    );
+
+                                $lastName =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'last_name'
+                                    );
+
+                                $fullName =
+                                    trim(
+                                        ($firstName ?? '') .
+                                        ' ' .
+                                        ($middleName ?? '') .
+                                        ' ' .
+                                        ($lastName ?? '')
+                                    );
+
+                                if (
+                                    $fullName === ''
+                                ) {
+                                    $fullName =
+                                        data_get(
+                                            $workassistCandidate,
+                                            'full_name'
+                                        )
+                                        ??
+                                        data_get(
+                                            $workassistCandidate,
+                                            'name'
+                                        );
+                                }
+
+                                $candidateData[
+                                    'name'
+                                ] =
+                                    $fullName;
+
+                                /*
+                                |--------------------------------------------------------------------------
+                                | Email
+                                |--------------------------------------------------------------------------
+                                */
+
+                                $candidateData[
+                                    'email'
+                                ] =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'email'
+                                    );
+
+                                /*
+                                |--------------------------------------------------------------------------
+                                | Mobile
+                                |--------------------------------------------------------------------------
+                                */
+
+                                $countryCode =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'country_code'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'mobile_country_code'
+                                    );
+
+                                $mobileNumber =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'mobile_number'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'mobile'
+                                    );
+
+                                $candidateData[
+                                    'mobile_number'
+                                ] =
+                                    trim(
+                                        ($countryCode ?? '') .
+                                        ' ' .
+                                        ($mobileNumber ?? '')
+                                    );
+
+                                /*
+                                |--------------------------------------------------------------------------
+                                | Personal Details / Location
+                                |--------------------------------------------------------------------------
+                                */
+
+                                $personalDetails =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'personal_details'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'personalDetails'
+                                    )
+                                    ??
+                                    [];
+
+                                $location =
+                                    data_get(
+                                        $personalDetails,
+                                        'city.name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $personalDetails,
+                                        'city.city_name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $personalDetails,
+                                        'current_location.name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $personalDetails,
+                                        'current_location.city_name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $personalDetails,
+                                        'current_location'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'current_location.name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'current_location.city_name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'current_location'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'location.city_name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'location.name'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'location'
+                                    );
+
+                                if (
+                                    is_array(
+                                        $location
+                                    )
+                                ) {
+                                    $location =
+                                        $location[
+                                            'city_name'
+                                        ]
+                                        ??
+                                        $location[
+                                            'name'
+                                        ]
+                                        ??
+                                        null;
+                                }
+
+                                $candidateData[
+                                    'location'
+                                ] =
+                                    $location;
+
+                                /*
+                                |--------------------------------------------------------------------------
+                                | Profile Image
+                                |--------------------------------------------------------------------------
+                                */
+
+                                $profileImage =
+                                    data_get(
+                                        $workassistCandidate,
+                                        'profile_image.profile_image'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'profileImage.profile_image'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'profile_image.file_path'
+                                    )
+                                    ??
+                                    data_get(
+                                        $workassistCandidate,
+                                        'profile_image'
+                                    );
+
+                                if (
+                                    is_array(
+                                        $profileImage
+                                    )
+                                ) {
+                                    $profileImage =
+                                        data_get(
+                                            $profileImage,
+                                            'profile_image'
+                                        )
+                                        ??
+                                        data_get(
+                                            $profileImage,
+                                            'file_path'
+                                        );
+                                }
+
+                                $candidateData[
+                                    'profile_image'
+                                ] =
+                                    $profileImage;
+                            }
+                        }
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Company
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $companyDetail =
+                            $job?->companyDetail;
+
+                        $company =
+                            $companyDetail
+                                ?->company;
+
+                        $primaryHr =
+                            $companyDetail
+                                ?->primaryHr;
+
+                        $externalHr =
+                            $companyDetail
+                                ?->externalHr;
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Pipeline
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $pipelineKey =
+                            $approval->job_id .
+                            '|' .
+                            $approval->job_source;
+
+                        $pipelineMapping =
+                            collect(
+                                $pipelineMappings->get(
+                                    $pipelineKey,
+                                    collect([])
+                                )
+                            )
+                                ->first();
+
+                        $pipelineData = [
+                            'mapping_id' =>
+                                $pipelineMapping?->id,
+
+                            'pipeline_id' =>
+                                $pipelineMapping
+                                    ?->pipeline_id,
+
+                            'name' =>
+                                $pipelineMapping
+                                    ?->pipeline
+                                    ?->name,
+
+                            'status' =>
+                                $pipelineMapping
+                                    ?->status,
+                        ];
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | CV Approval Recruiters For THIS Job
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $jobResponsibilities =
+                            collect(
+                                $responsibilityRows->get(
+                                    $approval->job_id,
+                                    collect([])
+                                )
+                            );
+
+                       $internalRecruiters = collect();
+
+if (! $isTracking) {
+    $internalRecruiters = $jobResponsibilities
+        ->map(function ($responsibility) {
+            $recruiter = $responsibility->user;
+
+            if (! $recruiter) {
+                return null;
+            }
+
+            return [
+                'id' => $recruiter->id,
+
+                'name' => trim(
+                    ($recruiter->first_name ?? '') . ' ' .
+                    ($recruiter->last_name ?? '')
+                ),
+
+                'email' => $recruiter->email,
+
+                'avatar' => $recruiter->avatar,
+
+                'status' => $recruiter->status,
+
+                'cv_approval' => true,
+            ];
+        })
+        ->filter()
+        ->values();
+}
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Login User CV Approval Permission For THIS Job
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $hasCvApprovalPermission =
+                            $jobResponsibilities
+                                ->contains(
+                                    function (
+                                        $responsibility
+                                    ) use ($user) {
+                                        return
+                                            (int)
+                                            $responsibility
+                                                ->user_id ===
+                                            (int)
+                                            $user->id
+                                            &&
+                                            (bool)
+                                            $responsibility
+                                                ->cv_approval;
+                                    }
+                                );
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Can Review
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $isCompanyNullableJob =
+                            ! $companyDetail
+                            ||
+                            empty(
+                                $companyDetail->company_id
+                            );
+
+                        $isJobCreator =
+                            $job
+                            &&
+                            (int) $job->recruiter_id ===
+                            (int) $user->id;
+
+                        $hasCvApprovalModulePermission =
+                            $user->can(
+                                'approvals.cv_approval'
+                            );
+
+                       $canReview = $job
+    && ($isSuperAdmin || (
+        (int) $approval->requested_by !== (int) $user->id
+        && (
+            $isJobCreator
+            || $hasCvApprovalPermission
+        )
+    ))
+    && ($approval->status === 'Pending' || (
+        $approval->status === 'Rejected'
+        && ($isSuperAdmin || (int) $approval->reviewed_by === (int) $user->id)
+    ));
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Requested By
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $requestedBy =
+                            $approval->requester
+                                ? [
+                                    'id' =>
+                                        $approval
+                                            ->requester
+                                            ->id,
+
+                                    'name' =>
+                                        trim(
+                                            ($approval->requester->first_name ?? '') .
+                                            ' ' .
+                                            ($approval->requester->last_name ?? '')
+                                        ),
+
+                                    'email' =>
+                                        $approval
+                                            ->requester
+                                            ->email,
+
+                                    'avatar' =>
+                                        $approval
+                                            ->requester
+                                            ->avatar,
+                                ]
+                                : null;
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Reviewed By
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $reviewedBy =
+                            $approval->reviewer
+                                ? [
+                                    'id' =>
+                                        $approval
+                                            ->reviewer
+                                            ->id,
+
+                                    'name' =>
+                                        trim(
+                                            ($approval->reviewer->first_name ?? '') .
+                                            ' ' .
+                                            ($approval->reviewer->last_name ?? '')
+                                        ),
+
+                                    'email' =>
+                                        $approval
+                                            ->reviewer
+                                            ->email,
+
+                                    'avatar' =>
+                                        $approval
+                                            ->reviewer
+                                            ->avatar,
+                                ]
+                                : null;
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Requested On
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $requestedOn =
+                            null;
+
+                        if (
+                            $approval
+                                ->requested_at
+                        ) {
+                            $requestedAt =
+                                Carbon::parse(
+                                    $approval
+                                        ->requested_at
+                                );
+
+                            $requestedOn = [
+                                'date' =>
+                                    $requestedAt
+                                        ->format(
+                                            'd M Y'
+                                        ),
+
+                                'time' =>
+                                    $requestedAt
+                                        ->format(
+                                            'h:i A'
+                                        ),
+
+                                'datetime' =>
+                                    $requestedAt
+                                        ->format(
+                                            'Y-m-d H:i:s'
+                                        ),
+                            ];
+                        }
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Reviewed On
+                        |--------------------------------------------------------------------------
+                        */
+
+                        $reviewedOn =
+                            null;
+
+                        if (
+                            $approval
+                                ->reviewed_at
+                        ) {
+                            $reviewedAt =
+                                Carbon::parse(
+                                    $approval
+                                        ->reviewed_at
+                                );
+
+                            $reviewedOn = [
+                                'date' =>
+                                    $reviewedAt
+                                        ->format(
+                                            'd M Y'
+                                        ),
+
+                                'time' =>
+                                    $reviewedAt
+                                        ->format(
+                                            'h:i A'
+                                        ),
+
+                                'datetime' =>
+                                    $reviewedAt
+                                        ->format(
+                                            'Y-m-d H:i:s'
+                                        ),
+                            ];
+                        }
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Existing Response
+                        |--------------------------------------------------------------------------
+                        */
+
+                      return [
+    'cv_approval_id' =>
+        $approval->id,
+
+    'approval_source' =>
+        in_array((int) $approval->id, $workManageApprovalIds, true)
+            ? 'Work Manage'
+            : 'Candidate List',
+
+    'candidate' =>
+        $candidateData,
+
+                            'job' => [
+                                'job_id' =>
+                                    $approval
+                                        ->job_id,
+
+                                'ats_job_id' =>
+                                    $approval
+                                        ->job_id,
+
+                                'workassist_job_id' =>
+                                    $approval
+                                        ->external_job_id,
+
+                                'job_source' =>
+                                    $approval
+                                        ->job_source,
+
+                                'job_title' =>
+                                    $job
+                                        ?->job_title,
+
+                                'slug' =>
+                                    $job
+                                        ?->slug,
+
+                                'pipeline_id' =>
+                                    $pipelineMapping
+                                        ?->pipeline_id,
+                            ],
+
+                            'pipeline' =>
+                                $pipelineData,
+
+                            'company' => [
+                                'id' =>
+                                    $company
+                                        ?->id,
+
+                                'company_code' =>
+                                    $company
+                                        ?->company_code,
+
+                                'name' =>
+                                    $company
+                                        ?->company_name,
+
+                                'legal_name' =>
+                                    $company
+                                        ?->legal_name,
+
+                                'industry' =>
+                                    $company
+                                        ?->industry,
+
+                                'website' =>
+                                    $company
+                                        ?->website,
+
+                                'status' =>
+                                    $company
+                                        ?->status,
+                            ],
+
+                            'primary_hr' =>
+                                $primaryHr
+                                    ? [
+                                        'id' =>
+                                            $primaryHr
+                                                ->id,
+
+                                        'name' =>
+                                            $primaryHr
+                                                ->full_name,
+
+                                        'email' =>
+                                            $primaryHr
+                                                ->work_email,
+
+                                        'designation' =>
+                                            $primaryHr
+                                                ->designation,
+
+                                        'is_primary' =>
+                                            (bool)
+                                            $primaryHr
+                                                ->is_primary,
+
+                                        'status' =>
+                                            $primaryHr
+                                                ->status,
+                                    ]
+                                    : null,
+
+                            'external_hr' =>
+                                $externalHr
+                                    ? [
+                                        'id' =>
+                                            $externalHr
+                                                ->id,
+
+                                        'name' =>
+                                            $externalHr
+                                                ->full_name,
+
+                                        'email' =>
+                                            $externalHr
+                                                ->work_email,
+
+                                        'designation' =>
+                                            $externalHr
+                                                ->designation,
+
+                                        'is_primary' =>
+                                            (bool)
+                                            $externalHr
+                                                ->is_primary,
+
+                                        'status' =>
+                                            $externalHr
+                                                ->status,
+                                    ]
+                                    : null,
+
+                            'approval_card' => [
+                                'requested_by' => $this->approvalCardPerson($approval->requester),
+                                'requested_at' => $approval->requested_at,
+                                'approved_by' => $this->approvalCardPerson($approval->reviewer),
+                                'reviewed_at' => $approval->reviewed_at,
+                                'status' => $approval->status,
+                            ],
+                            'requested_by' =>
+                                $requestedBy,
+
+                            'requested_on' =>
+                                $requestedOn,
+
+                            'internal_recruiters' =>
+                                $internalRecruiters,
+
+                            'status' => [
+                                'name' =>
+                                    $approval
+                                        ->status,
+
+                                'short_code' =>
+                                    strtolower(
+                                        str_replace(
+                                            ' ',
+                                            '_',
+                                            $approval
+                                                ->status
+                                        )
+                                    ),
+                            ],
+
+                            'reviewed_by' =>
+                                $reviewedBy,
+
+                            'reviewed_on' =>
+                                $reviewedOn,
+
+                            'remarks' =>
+                                $approval
+                                    ->remarks,
+
+                            'rejection_reason' =>
+                                $approval
+                                    ->rejection_reason,
+
+                            'can_review' =>
+                                $canReview,
+
+                            'can_view_cv' =>
+                                true,
+
+                            'can_assign_to_pipeline' =>
+                                $approval
+                                    ->status ===
+                                'Approved',
+
+                            'audit_log' =>
+    ($isSuperAdmin && ! $isTracking)
+        ? AuditLogService::getEntityLog(
+            organizationId: $organizationId,
+            module: 'cv_approvals',
+            entityType: 'cv_approval',
+            entityId: $approval->id
+        )
+        : null,
+                        ];
+                    }
+                )
+                ->values();
+                // START: APPROVAL QUERY SECTION
 
 $queryService = app(
     \App\Services\Approvals\ApprovalQueryService::class
@@ -7319,38 +2378,38 @@ $queryViewer = $request->attributes->get(
     $user
 );
 
-$approvalJobIds = $paginatedJobs
-    ->pluck('ats_job_id')
+$approvalIds = $approvals
+    ->pluck('cv_approval_id')
     ->all();
 
 $queryFlagsById = $queryService->listQueryFlags(
     $queryViewer,
-    'job',
-    $approvalJobIds
+    'cv',
+    $approvalIds
 );
 
 $queryDetailsById = $queryService->listQueryDetails(
     $queryViewer,
-    'job',
-    $approvalJobIds
+    'cv',
+    $approvalIds
 );
 
-$paginatedJobs = $paginatedJobs->map(
+$approvals = $approvals->map(
     function ($item) use (
         $queryFlagsById,
         $queryDetailsById,
         $queryService
     ) {
 
-        $atsJobId = (int) (
-            $item['ats_job_id'] ?? 0
+        $approvalId = (int) (
+            $item['cv_approval_id'] ?? 0
         );
 
         $item['query'] =
-            $queryFlagsById[$atsJobId] ?? null;
+            $queryFlagsById[$approvalId] ?? null;
 
         $item['query_details'] =
-            $queryDetailsById[$atsJobId]
+            $queryDetailsById[$approvalId]
             ?? $queryService->emptyListQueryDetails();
 
         return $item;
@@ -7361,14 +2420,14 @@ $paginatedJobs = $paginatedJobs->map(
 
         /*
         |--------------------------------------------------------------------------
-        | Response
+        | Existing Response
         |--------------------------------------------------------------------------
         */
 
         return response()->json(
             data_res(
                 200,
-                'Job approval list fetched successfully.',
+                'CV approvals fetched successfully.',
                 [
                     'summary' =>
                         $summary,
@@ -7377,38 +2436,36 @@ $paginatedJobs = $paginatedJobs->map(
                         $masterData,
 
                     'approvals' =>
-                        $paginatedJobs,
+                        $approvals,
 
                     'pagination' => [
                         'current_page' =>
-                            $page,
+                            $paginated
+                                ->currentPage(),
 
                         'per_page' =>
-                            $perPage,
+                            $paginated
+                                ->perPage(),
 
                         'total' =>
-                            $total,
+                            $paginated
+                                ->total(),
 
                         'last_page' =>
-                            $lastPage,
+                            $paginated
+                                ->lastPage(),
 
                         'from' =>
-                            $total > 0
-                                ? $offset + 1
-                                : null,
+                            $paginated
+                                ->firstItem(),
 
                         'to' =>
-                            $total > 0
-                                ? min(
-                                    $offset +
-                                    $perPage,
-                                    $total
-                                )
-                                : null,
+                            $paginated
+                                ->lastItem(),
 
                         'has_more_pages' =>
-                            $page <
-                            $lastPage,
+                            $paginated
+                                ->hasMorePages(),
                     ],
                 ]
             ),
@@ -7417,14 +2474,23 @@ $paginatedJobs = $paginatedJobs->map(
 
     } catch (\Throwable $e) {
         Log::error(
-            'Job approval listing error: ' .
-            $e->getMessage()
+            'CV approval listing error: ' .
+            $e->getMessage(),
+            [
+                'line' =>
+                    $e->getLine(),
+
+                'file' =>
+                    $e->getFile(),
+            ]
         );
 
         return response()->json(
             data_res(
                 500,
-                'Oops! Something went wrong. Please try again later.',
+                Config::get(
+                    'api_messages.went_wrong'
+                ),
                 [
                     'error' =>
                         $e->getMessage(),
@@ -7436,14 +2502,1343 @@ $paginatedJobs = $paginatedJobs->map(
 }
 
 
-public function changeJobApprovalStatus(
-    Request $request,
-    $jobId
-) {
+
+public function master(Request $request)
+{
+    try {
+        $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
+
+        $isSuperAdmin =
+            (int) $user->id === 1
+            || $user->hasRole('super-admin');
+
+        $allowedJobIds = [];
+
+        if (! $isSuperAdmin) {
+            $allowedJobIds = AtsJobInternalRecruiterResponsibility::query()
+                ->where('user_id', $user->id)
+                ->where('cv_approval', true)
+                ->whereIn('job_basic_detail_id', JobBasicDetail::query()
+                    ->where('recruiter_id', '!=', $user->id)
+                    ->select('id'))
+                ->pluck('job_basic_detail_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->toArray();
+                // START: Own Job CV Approval Master Access
+
+$ownJobIds = JobBasicDetail::query()
+    ->where('recruiter_id', $user->id)
+    ->pluck('id')
+    ->map(fn ($jobId) => (int) $jobId)
+    ->toArray();
+
+$allowedJobIds = array_values(
+    array_unique(
+        array_merge($allowedJobIds, $ownJobIds)
+    )
+);
+
+// END: Own Job CV Approval Master Access
+        }
+
+
+
+        $approvalQuery = AtsCandidateCvApproval::query()
+            ->where('organization_id', $organizationId)
+            ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
+            ->where('requested_by', '!=', $user->id);
+
+        if (! $isSuperAdmin) {
+            $approvalQuery->whereIn('job_id', $allowedJobIds);
+        }
+
+        $approvalJobIds = (clone $approvalQuery)
+            ->pluck('job_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values();
+
+        $jobCounts = (clone $approvalQuery)
+            ->selectRaw('job_id, COUNT(*) as total_count')
+            ->groupBy('job_id')
+            ->pluck('total_count', 'job_id');
+
+        $pendingCounts = (clone $approvalQuery)
+            ->where('status', 'Pending')
+            ->selectRaw('job_id, COUNT(*) as total_count')
+            ->groupBy('job_id')
+            ->pluck('total_count', 'job_id');
+
+        $approvedCounts = (clone $approvalQuery)
+            ->where('status', 'Approved')
+            ->selectRaw('job_id, COUNT(*) as total_count')
+            ->groupBy('job_id')
+            ->pluck('total_count', 'job_id');
+
+        $rejectedCounts = (clone $approvalQuery)
+            ->where('status', 'Rejected')
+            ->selectRaw('job_id, COUNT(*) as total_count')
+            ->groupBy('job_id')
+            ->pluck('total_count', 'job_id');
+
+        $pipelineMappings = JobPipelineMapping::query()
+            ->with('pipeline:id,name,status')
+            ->where('organization_id', $organizationId)
+            ->whereIn('job_id', $approvalJobIds->all())
+            ->where('status', 'active')
+            ->get();
+
+        $jobs = JobBasicDetail::query()
+            ->with([
+                'companyDetail:id,job_basic_detail_id,company_id',
+                'companyDetail.company:id,company_code,company_name',
+            ])
+            ->whereIn('id', $approvalJobIds->all())
+            ->get(['id', 'job_title', 'slug'])
+            ->map(function ($job) use (
+                $approvalQuery,
+                $pipelineMappings,
+                $jobCounts,
+                $pendingCounts,
+                $approvedCounts,
+                $rejectedCounts
+            ) {
+                $company = $job->companyDetail?->company;
+                $sample = (clone $approvalQuery)
+                    ->where('job_id', $job->id)
+                    ->first(['job_source']);
+
+                $pipelineMapping = $pipelineMappings
+                    ->first(function ($mapping) use ($job, $sample) {
+                        return
+                            (int) $mapping->job_id === (int) $job->id
+                            && $mapping->job_source === ($sample?->job_source ?? null);
+                    });
+
+                return [
+                    'id' => $job->id,
+                    'name' => $job->job_title,
+                    'slug' => $job->slug,
+                    'pipeline_id' => $pipelineMapping?->pipeline_id,
+                    'pipeline_name' => $pipelineMapping?->pipeline?->name,
+                    'company' => [
+                        'id' => $company?->id,
+                        'name' => $company?->company_name,
+                        'company_code' => $company?->company_code,
+                    ],
+                    'cv_approval_count' => (int) ($jobCounts[$job->id] ?? 0),
+                    'pending_count' => (int) ($pendingCounts[$job->id] ?? 0),
+                    'approved_count' => (int) ($approvedCounts[$job->id] ?? 0),
+                    'rejected_count' => (int) ($rejectedCounts[$job->id] ?? 0),
+                ];
+            })
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        $statuses = (clone $approvalQuery)
+            ->whereNotNull('status')
+            ->select('status')
+            ->distinct()
+            ->orderBy('status')
+            ->pluck('status')
+            ->map(fn ($status) => [
+                'id' => $status,
+                'name' => $status,
+                'short_code' => strtolower(str_replace(' ', '_', $status)),
+            ])
+            ->values();
+
+        $requestedByIds = (clone $approvalQuery)
+            ->pluck('requested_by')
+            ->filter()
+            ->unique()
+            ->values();
+
+        $requestedBy = User::query()
+            ->whereIn('id', $requestedByIds->all())
+            ->get(['id', 'first_name', 'last_name', 'email', 'avatar'])
+            ->map(fn ($requestedUser) => [
+                'id' => $requestedUser->id,
+                'name' => trim(($requestedUser->first_name ?? '') . ' ' . ($requestedUser->last_name ?? '')),
+                'email' => $requestedUser->email,
+                'avatar' => $requestedUser->avatar,
+            ])
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        $internalRecruiterIds = AtsJobInternalRecruiterResponsibility::query()
+            ->whereIn('job_basic_detail_id', $approvalJobIds->all())
+            ->where('cv_approval', true)
+            ->pluck('user_id')
+            ->filter()
+            ->unique()
+            ->values();
+
+        $internalRecruiters = User::query()
+            ->whereIn('id', $internalRecruiterIds->all())
+            ->get(['id', 'first_name', 'last_name', 'email', 'avatar', 'status'])
+            ->map(fn ($internalUser) => [
+                'id' => $internalUser->id,
+                'name' => trim(($internalUser->first_name ?? '') . ' ' . ($internalUser->last_name ?? '')),
+                'email' => $internalUser->email,
+                'avatar' => $internalUser->avatar,
+                'status' => $internalUser->status,
+            ])
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        $pipelines = $pipelineMappings
+            ->filter(fn ($mapping) => $mapping->pipeline)
+            ->map(fn ($mapping) => [
+                'id' => $mapping->pipeline_id,
+                'name' => $mapping->pipeline?->name,
+            ])
+            ->unique('id')
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        $candidateSources = (clone $approvalQuery)
+            ->whereNotNull('candidate_source')
+            ->select('candidate_source')
+            ->distinct()
+            ->pluck('candidate_source')
+            ->map(fn ($source) => [
+                'id' => $source,
+                'name' => $source === 'ats_candidate' ? 'ATS Candidate' : 'Workassist Candidate',
+            ])
+            ->values();
+
+        $jobSources = (clone $approvalQuery)
+            ->whereNotNull('job_source')
+            ->select('job_source')
+            ->distinct()
+            ->pluck('job_source')
+            ->map(fn ($source) => [
+                'id' => $source,
+                'name' => $source === 'ats_jobs_only'
+                    ? 'ATS Jobs Only'
+                    : 'ATS Posted Workassist Job',
+            ])
+            ->values();
+
+        return response()->json(
+            data_res(
+                200,
+                'CV approval master data fetched successfully.',
+                [
+                    'statuses' => $statuses,
+                    'query_raised' => [
+    [
+        'id' => true,
+        'name' => 'Query Raised',
+    ],
+    [
+        'id' => false,
+        'name' => 'Query Not Raised',
+    ],
+],
+                    'requested_by' => $requestedBy,
+                    'jobs' => $jobs,
+                    'pipelines' => $pipelines,
+                    'internal_recruiters' => $internalRecruiters,
+                    'candidate_sources' => $candidateSources,
+                    'job_sources' => $jobSources,
+                    'sort_by' => [
+                        ['id' => 'new_to_old', 'name' => 'New to Old'],
+                        ['id' => 'old_to_new', 'name' => 'Old to New'],
+                        ['id' => 'a_to_z', 'name' => 'A to Z'],
+                        ['id' => 'z_to_a', 'name' => 'Z to A'],
+                    ],
+                ]
+            ),
+            200
+        );
+
+    } catch (\Throwable $e) {
+        Log::error(
+            'CV approval master data error: ' . $e->getMessage(),
+            [
+                'line' => $e->getLine(),
+                'file' => $e->getFile(),
+            ]
+        );
+
+        return response()->json(
+            data_res(
+                500,
+                Config::get('api_messages.went_wrong'),
+                ['error' => $e->getMessage()]
+            ),
+            500
+        );
+    }
+}
+ public function review(Request $request, $approvalId)
+{
     DB::beginTransaction();
 
     try {
         $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
+
+        $isSuperAdmin =
+            (int) $user->id === 1
+            || $user->hasRole('super-admin');
+
+        $validator = Validator::make($request->all(), [
+            'action' => ['required', 'in:Approved,Rejected'],
+            'remarks' => ['nullable', 'string'],
+            'rejection_reason' => [
+                'nullable',
+                'string',
+                'required_if:action,Rejected',
+            ],
+        ]);
+
+       if ($validator->fails()) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            // Config::get('api_messages.invalid'),
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval =
+            AtsCandidateCvApproval::query()
+                ->where(
+                    'id',
+                    $approvalId
+                )
+                ->where(
+                    'organization_id',
+                    $organizationId
+                )
+                ->lockForUpdate()
+                ->first();
+
+        if (! $cvApproval) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    404,
+                    'CV approval request not found.',
+                    [
+                        'cv_approval_id' =>
+                            $approvalId,
+                    ]
+                ),
+                404
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Job
+        |--------------------------------------------------------------------------
+        */
+
+        $job =
+            JobBasicDetail::query()
+                ->where(
+                    'id',
+                    $cvApproval->job_id
+                )
+                ->first();
+
+        if (! $job) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    404,
+                    'Job associated with this CV approval request was not found.',
+                    [
+                        'cv_approval_id' =>
+                            $cvApproval->id,
+
+                        'job_id' =>
+                            $cvApproval->job_id,
+                    ]
+                ),
+                404
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Review Permission
+        |--------------------------------------------------------------------------
+        |
+        | Allowed only when:
+        |
+        | 1. Super Admin
+        | OR
+        | 2. Login user has cv_approval = true for THIS job.
+        |
+        | Job creator does NOT get review permission automatically.
+        |--------------------------------------------------------------------------
+        */
+
+        $hasCvApprovalPermission = AtsJobInternalRecruiterResponsibility::query()
+            ->where('job_basic_detail_id', $job->id)
+            ->where('user_id', $user->id)
+            ->where('cv_approval', true)
+            ->exists();
+            $isJobCreator =
+    (int) $job->recruiter_id === (int) $user->id;
+
+           if (
+    ! $isSuperAdmin
+    &&
+    (
+        (int) $cvApproval->requested_by === (int) $user->id
+        ||
+        (
+            ! $isJobCreator
+            && ! $hasCvApprovalPermission
+        )
+    )
+) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(
+                        403,
+                        'You are not authorized to review this CV. Only Super Admin or an internal recruiter with CV approval permission for this job can approve or reject it.',
+                        [
+                            'cv_approval_id' =>
+                                $cvApproval->id,
+
+                            'job_id' =>
+                                $job->id,
+
+                            'job_title' =>
+                                $job->job_title,
+
+                            'is_super_admin' =>
+                                false,
+
+                            'has_cv_approval_permission' =>
+                                false,
+                        ]
+                    ),
+                    403
+                );
+            }
+        /*
+        |--------------------------------------------------------------------------
+        | Already Reviewed
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+             $cvApproval->status !== 'Pending'
+            && ! ($cvApproval->status === 'Rejected'
+                && $request->action === 'Approved'
+                && ($isSuperAdmin || (int) $cvApproval->reviewed_by === (int) $user->id))
+        ) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    422,
+                    'This CV approval request has already been reviewed and cannot be reviewed again.',
+                    [
+                        'cv_approval_id' =>
+                            $cvApproval->id,
+
+                        'current_status' =>
+                            $cvApproval->status,
+
+                        'reviewed_by' =>
+                            $cvApproval->reviewed_by,
+
+                        'reviewed_at' =>
+                            $cvApproval->reviewed_at,
+                    ]
+                ),
+                422
+            );
+        }
+
+        $auditOldState = [
+            'status' =>
+                $cvApproval->status,
+
+            'reviewed_by' =>
+                $cvApproval->reviewed_by,
+
+            'reviewed_at' =>
+                $cvApproval->reviewed_at
+                    ? Carbon::parse($cvApproval->reviewed_at)
+                        ->format('Y-m-d H:i:s')
+                    : null,
+
+            'remarks' =>
+                $cvApproval->remarks,
+
+            'rejection_reason' =>
+                $cvApproval->rejection_reason,
+        ];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Update CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval->status =
+            $request->action;
+
+        $cvApproval->reviewed_by =
+            $user->id;
+
+        $cvApproval->reviewed_at =
+            now();
+
+        $cvApproval->remarks =
+            $request->remarks;
+
+        $cvApproval->rejection_reason =
+            $request->action === 'Rejected'
+                ? $request->rejection_reason
+                : null;
+
+        $cvApproval->save();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Auto Assign Approved Candidate To Job Pipeline
+        |--------------------------------------------------------------------------
+        |
+        | ONLY Approved CV:
+        |
+        | Job
+        |   ↓
+        | JobPipelineMapping
+        |   ↓
+        | Assigned Pipeline
+        |   ↓
+        | First ACTIVE + REQUIRED stage
+        |   ↓
+        | CandidatePipelineMapping
+        |
+        | Rejected CV:
+        | No pipeline mapping will be created.
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $request->action ===
+            'Approved'
+        ) {
+
+            /*
+            |--------------------------------------------------------------------------
+            | Get Pipeline Assigned To Exact Job
+            |--------------------------------------------------------------------------
+            |
+            | Pipeline does NOT come from ats_job_basic_details.
+            | It comes from ats_job_pipeline_mappings.
+            |--------------------------------------------------------------------------
+            */
+
+            $jobPipelineMapping =
+                JobPipelineMapping::query()
+                    ->where(
+                        'organization_id',
+                        $organizationId
+                    )
+                    ->where(
+                        'job_id',
+                        $job->id
+                    )
+                    ->where(
+                        'job_source',
+                        $cvApproval->job_source
+                    )
+                    ->where(
+                        'status',
+                        'active'
+                    )
+                    ->lockForUpdate()
+                    ->first();
+
+            if (! $jobPipelineMapping) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(
+                        422,
+                        'No active pipeline is aligned with this job. Please align a pipeline before approving the candidate CV.',
+                        [
+                            'cv_approval_id' =>
+                                $cvApproval->id,
+
+                            'job_id' =>
+                                $job->id,
+
+                            'job_source' =>
+                                $cvApproval->job_source,
+                        ]
+                    ),
+                    422
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Validate Assigned Pipeline
+            |--------------------------------------------------------------------------
+            */
+
+            $pipeline =
+                \App\Models\Pipeline\Pipeline::query()
+                    ->where(
+                        'id',
+                        $jobPipelineMapping
+                            ->pipeline_id
+                    )
+                    ->where(
+                        'organization_id',
+                        $organizationId
+                    )
+                    ->where(
+                        'status',
+                        'active'
+                    )
+                    ->first();
+
+            if (! $pipeline) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(
+                        422,
+                        'The pipeline aligned with this job is inactive or not available.',
+                        [
+                            'job_id' =>
+                                $job->id,
+
+                            'pipeline_id' =>
+                                $jobPipelineMapping
+                                    ->pipeline_id,
+                        ]
+                    ),
+                    422
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | First Active Required Stage
+            |--------------------------------------------------------------------------
+            |
+            | Requirement:
+            |
+            | Candidate must automatically enter the FIRST stage
+            | where:
+            |
+            | status      = active
+            | is_required = true
+            |
+            | sorted by sort_order ASC.
+            |--------------------------------------------------------------------------
+            */
+
+            $firstRequiredStage =
+                \App\Models\Pipeline\PipelineStage::query()
+                    ->where(
+                        'pipeline_id',
+                        $pipeline->id
+                    )
+                    ->where(
+                        'status',
+                        'active'
+                    )
+                    ->where(
+                        'is_required',
+                        true
+                    )
+                    ->orderBy(
+                        'sort_order',
+                        'asc'
+                    )
+                    ->first();
+
+            if (! $firstRequiredStage) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(
+                        422,
+                        'No active required stage found in the pipeline aligned with this job.',
+                        [
+                            'job_id' =>
+                                $job->id,
+
+                            'pipeline_id' =>
+                                $pipeline->id,
+                        ]
+                    ),
+                    422
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Existing Candidate Pipeline Mapping Check
+            |--------------------------------------------------------------------------
+            |
+            | Same candidate + same job should never create duplicate mapping.
+            |--------------------------------------------------------------------------
+            */
+
+            $candidateMappingQuery =
+                \App\Models\Candidates\CandidatePipelineMapping::query()
+                    ->where(
+                        'candidate_source',
+                        $cvApproval
+                            ->candidate_source
+                    )
+                    ->where(
+                        'job_source',
+                        $cvApproval
+                            ->job_source
+                    )
+                    ->where(
+                        'job_id',
+                        $job->id
+                    )
+                    ->whereNull(
+                        'external_job_id'
+                    );
+
+            /*
+            |--------------------------------------------------------------------------
+            | ATS Candidate
+            |--------------------------------------------------------------------------
+            */
+
+            if (
+                $cvApproval->candidate_source ===
+                'ats_candidate'
+            ) {
+                $candidateMappingQuery
+                    ->where(
+                        'candidate_id',
+                        $cvApproval
+                            ->candidate_id
+                    )
+                    ->whereNull(
+                        'external_candidate_id'
+                    );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Workassist Candidate
+            |--------------------------------------------------------------------------
+            */
+
+            if (
+                $cvApproval->candidate_source ===
+                'workassist_candidate'
+            ) {
+                $candidateMappingQuery
+                    ->whereNull(
+                        'candidate_id'
+                    )
+                    ->where(
+                        'external_candidate_id',
+                        $cvApproval
+                            ->external_candidate_id
+                    );
+            }
+
+            $candidatePipelineMapping =
+                $candidateMappingQuery
+                    ->lockForUpdate()
+                    ->first();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Create Candidate Pipeline Mapping
+            |--------------------------------------------------------------------------
+            |
+            | Existing mapping:
+            | Do NOT create duplicate.
+            | Do NOT reset/move existing candidate.
+            |
+            | New mapping:
+            | Automatically add to first required stage.
+            |--------------------------------------------------------------------------
+            */
+
+            if (! $candidatePipelineMapping) {
+
+                $candidatePipelineMapping =
+                    \App\Models\Candidates\CandidatePipelineMapping::create([
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Candidate
+                        |--------------------------------------------------------------------------
+                        */
+
+                        'candidate_source' =>
+                            $cvApproval
+                                ->candidate_source,
+
+                        'candidate_id' =>
+                            $cvApproval
+                                ->candidate_source ===
+                                'ats_candidate'
+                                    ? $cvApproval
+                                        ->candidate_id
+                                    : null,
+
+                        'external_candidate_id' =>
+                            $cvApproval
+                                ->candidate_source ===
+                                'workassist_candidate'
+                                    ? $cvApproval
+                                        ->external_candidate_id
+                                    : null,
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Job
+                        |--------------------------------------------------------------------------
+                        */
+
+                        'job_source' =>
+                            $cvApproval
+                                ->job_source,
+
+                        'job_id' =>
+                            $job->id,
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | ATS-created jobs use local job_id.
+                        |
+                        | Same structure as manual pipeline assignment.
+                        |--------------------------------------------------------------------------
+                        */
+
+                        'external_job_id' =>
+                            null,
+
+                        /*
+                        |--------------------------------------------------------------------------
+                        | Pipeline
+                        |--------------------------------------------------------------------------
+                        */
+
+                        'pipeline_id' =>
+                            $pipeline->id,
+
+                        'pipeline_stage_id' =>
+                            $firstRequiredStage
+                                ->id,
+
+                        'stage' =>
+                            $firstRequiredStage
+                                ->slug,
+
+                        'status' =>
+                            'active',
+
+                        'created_by' =>
+                            $user->id,
+                    ]);
+
+                /*
+                |--------------------------------------------------------------------------
+                | Candidate Activity
+                |--------------------------------------------------------------------------
+                |
+                | Same activity as manual candidate pipeline assignment.
+                |--------------------------------------------------------------------------
+                */
+
+                \App\Services\CandidateActivityLogger::log(
+                    $candidatePipelineMapping,
+                    'candidate_mapped',
+                    'Candidate added to pipeline',
+                    'Candidate was mapped to the job pipeline.',
+                    [
+                        'pipeline_stage_id' =>
+                            $firstRequiredStage
+                                ->id,
+
+                        'to_stage_id' =>
+                            $firstRequiredStage
+                                ->id,
+
+                        'actor_id' =>
+                            $user->id,
+
+                        'metadata' => [
+                            'stage_name' =>
+                                $firstRequiredStage
+                                    ->name,
+
+                            'stage_slug' =>
+                                $firstRequiredStage
+                                    ->slug,
+
+                            'job_source' =>
+                                $candidatePipelineMapping
+                                    ->job_source,
+                        ],
+                    ]
+                               );
+            }
+
+   // Create or synchronize approved ATS application.
+app(CandidateApplicationService::class)->sync(
+    $candidatePipelineMapping,
+    $cvApproval
+);
+
+} elseif (
+    $request->action === 'Rejected'
+) {
+
+    // Rejected CV application without pipeline assignment.
+    app(CandidateApplicationService::class)->syncRejectedCv(
+        $cvApproval
+    );
+}
+
+$auditNewState = [
+            'status' =>
+                $cvApproval->status,
+
+            'reviewed_by' =>
+                $cvApproval->reviewed_by,
+
+            'reviewed_at' =>
+                $cvApproval->reviewed_at
+                    ? Carbon::parse($cvApproval->reviewed_at)
+                        ->format('Y-m-d H:i:s')
+                    : null,
+
+            'remarks' =>
+                $cvApproval->remarks,
+
+            'rejection_reason' =>
+                $cvApproval->rejection_reason,
+        ];
+
+        $auditChangedFields = [];
+
+        foreach ($auditNewState as $field => $newValue) {
+            $oldValue = $auditOldState[$field] ?? null;
+
+            if ($oldValue !== $newValue) {
+                $auditChangedFields[$field] = [
+                    'old' => $oldValue,
+                    'new' => $newValue,
+                ];
+            }
+        }
+
+        if (! empty($auditChangedFields)) {
+            AuditLogService::log(
+                module: 'cv_approvals',
+                entityType: 'cv_approval',
+                entityId: $cvApproval->id,
+                action: 'updated',
+                actor: $user,
+                data: [
+                    'cv_approval' => [
+                        'id' => $cvApproval->id,
+                        'job_id' => $cvApproval->job_id,
+                        'job_source' => $cvApproval->job_source,
+                        'external_job_id' => $cvApproval->external_job_id,
+                        'candidate_source' => $cvApproval->candidate_source,
+                        'candidate_id' => $cvApproval->candidate_id,
+                        'external_candidate_id' => $cvApproval->external_candidate_id,
+                    ],
+                    'changed_fields' => $auditChangedFields,
+                ],
+                organizationId: $organizationId
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Commit
+        |--------------------------------------------------------------------------
+        */
+
+        DB::commit();
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval Review Notification
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $cvApproval->requested_by
+            &&
+            (int) $cvApproval->requested_by !==
+            (int) $user->id
+        ) {
+            $isCvApproved =
+                $request->action ===
+                'Approved';
+
+            AtsNotificationService::send(
+                userId:
+                    (int) $cvApproval->requested_by,
+
+                module:
+                    'approvals',
+
+                process:
+                    'candidate_cv_approval',
+
+                type:
+                    $isCvApproved
+                        ? 'candidate_cv_approved'
+                        : 'candidate_cv_rejected',
+
+                title:
+                    $isCvApproved
+                        ? 'Candidate CV Approved'
+                        : 'Candidate CV Rejected',
+
+                message:
+                    $isCvApproved
+                        ? 'Candidate CV has been approved and added to the job pipeline.'
+                        : 'Candidate CV has been rejected.',
+
+                entityType:
+                    'cv_approval',
+
+                entityId:
+                    (int) $cvApproval->id,
+
+                data: [
+                    'cv_approval_id' =>
+                        (int) $cvApproval->id,
+
+                    'candidate_source' =>
+                        $cvApproval->candidate_source,
+
+                    'candidate_id' =>
+                        $cvApproval->candidate_id
+                            ? (int) $cvApproval->candidate_id
+                            : null,
+
+                    'external_candidate_id' =>
+                        $cvApproval->external_candidate_id
+                            ? (int) $cvApproval->external_candidate_id
+                            : null,
+
+                    'job_id' =>
+                        (int) $cvApproval->job_id,
+
+                    'external_job_id' =>
+                        $cvApproval->external_job_id
+                            ? (int) $cvApproval->external_job_id
+                            : null,
+
+                    'job_source' =>
+                        $cvApproval->job_source,
+
+                    'status' =>
+                        $cvApproval->status,
+
+                    'reviewed_by' =>
+                        (int) $user->id,
+
+                    'remarks' =>
+                        $cvApproval->remarks,
+
+                    'rejection_reason' =>
+                        $cvApproval->rejection_reason,
+                ],
+
+                redirectData:
+                    $isCvApproved
+                        ? [
+                            'module' =>
+                                'pipeline',
+
+                            'screen' =>
+                                'pipeline_board',
+
+                            'cv_approval_id' =>
+                                (int) $cvApproval->id,
+
+                            'candidate_source' =>
+                                $cvApproval->candidate_source,
+
+                            'candidate_id' =>
+                                $cvApproval->candidate_id
+                                    ? (int) $cvApproval->candidate_id
+                                    : null,
+
+                            'external_candidate_id' =>
+                                $cvApproval->external_candidate_id
+                                    ? (int) $cvApproval->external_candidate_id
+                                    : null,
+
+                            'job_id' =>
+                                (int) $cvApproval->job_id,
+
+                            'external_job_id' =>
+                                $cvApproval->external_job_id
+                                    ? (int) $cvApproval->external_job_id
+                                    : null,
+
+                            'job_source' =>
+                                $cvApproval->job_source,
+
+                            'pipeline_id' =>
+                                isset($candidatePipelineMapping)
+                                    && $candidatePipelineMapping
+                                    ? (int) $candidatePipelineMapping->pipeline_id
+                                    : null,
+
+                            'pipeline_stage_id' =>
+                                isset($candidatePipelineMapping)
+                                    && $candidatePipelineMapping
+                                    ? (int) $candidatePipelineMapping->pipeline_stage_id
+                                    : null,
+                        ]
+                        : [
+                            'module' =>
+                                'approvals',
+
+                            'screen' =>
+                                'candidate_cv_approval',
+
+                            'cv_approval_id' =>
+                                (int) $cvApproval->id,
+
+                            'candidate_source' =>
+                                $cvApproval->candidate_source,
+
+                            'candidate_id' =>
+                                $cvApproval->candidate_id
+                                    ? (int) $cvApproval->candidate_id
+                                    : null,
+
+                            'external_candidate_id' =>
+                                $cvApproval->external_candidate_id
+                                    ? (int) $cvApproval->external_candidate_id
+                                    : null,
+
+                            'job_id' =>
+                                (int) $cvApproval->job_id,
+
+                            'external_job_id' =>
+                                $cvApproval->external_job_id
+                                    ? (int) $cvApproval->external_job_id
+                                    : null,
+
+                            'job_source' =>
+                                $cvApproval->job_source,
+
+                            'tab' =>
+                                'cv_approval',
+                        ],
+
+                organizationId:
+                    $organizationId,
+
+                createdBy:
+                    (int) $user->id
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Response
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval =
+            $cvApproval
+                ->fresh()
+                ->load([
+                    'candidate',
+                    'job',
+                    'requester:id,first_name,last_name,email',
+                    'reviewer:id,first_name,last_name,email',
+                ]);
+
+        return response()->json(
+            data_res(
+                200,
+                $request->action === 'Approved'
+                    ? 'Candidate CV approved successfully.'
+                    : 'Candidate CV rejected successfully.',
+                [
+                    'cv_approval_id' =>
+                        $cvApproval->id,
+
+                    'status' =>
+                        $cvApproval->status,
+
+                    'can_assign_to_pipeline' =>
+                        $cvApproval->status ===
+                        'Approved',
+
+                    'candidate' => [
+                        'candidate_source' =>
+                            $cvApproval
+                                ->candidate_source,
+
+                        'candidate_id' =>
+                            $cvApproval
+                                ->candidate_id,
+
+                        'external_candidate_id' =>
+                            $cvApproval
+                                ->external_candidate_id,
+
+                        'name' =>
+                            $cvApproval
+                                ->candidate
+                                ?->full_name,
+                    ],
+
+                    'job' => [
+                        'job_id' =>
+                            $cvApproval
+                                ->job_id,
+
+                        'external_job_id' =>
+                            $cvApproval
+                                ->external_job_id,
+
+                        'job_source' =>
+                            $cvApproval
+                                ->job_source,
+
+                        'job_title' =>
+                            $cvApproval
+                                ->job
+                                ?->job_title,
+                    ],
+
+                    'reviewed_by' =>
+                        $cvApproval->reviewer
+                            ? [
+                                'id' =>
+                                    $cvApproval
+                                        ->reviewer
+                                        ->id,
+
+                                'name' =>
+                                    trim(
+                                        ($cvApproval
+                                            ->reviewer
+                                            ->first_name ?? '')
+                                        .
+                                        ' '
+                                        .
+                                        ($cvApproval
+                                            ->reviewer
+                                            ->last_name ?? '')
+                                    ),
+
+                                'email' =>
+                                    $cvApproval
+                                        ->reviewer
+                                        ->email,
+                            ]
+                            : null,
+
+                    'reviewed_at' =>
+                        $cvApproval
+                            ->reviewed_at,
+
+                    'remarks' =>
+                        $cvApproval
+                            ->remarks,
+
+                    'rejection_reason' =>
+                        $cvApproval
+                            ->rejection_reason,
+                ]
+            ),
+            200
+        );
+
+    } catch (\Throwable $e) {
+        DB::rollBack();
+
+        Log::error(
+            'Candidate CV review error: ' .
+            $e->getMessage(),
+            [
+                'cv_approval_id' =>
+                    $approvalId,
+
+                'action' =>
+                    $request->action
+                    ?? null,
+
+                'line' =>
+                    $e->getLine(),
+
+                'file' =>
+                    $e->getFile(),
+            ]
+        );
+
+        return response()->json(
+            data_res(
+                500,
+                Config::get(
+                    'api_messages.went_wrong'
+                ),
+                [
+                    'error' =>
+                        $e->getMessage(),
+                ]
+            ),
+            500
+        );
+    }
+}
+
+public function requestApproval(Request $request)
+{
+    DB::beginTransaction();
+
+    try {
+        $user = $request->user();
+
+        $organizationId =
+            $user->organization_id
+            ?? 1;
 
         /*
         |--------------------------------------------------------------------------
@@ -7456,98 +3851,132 @@ public function changeJobApprovalStatus(
             ||
             $user->hasRole('super-admin');
 
-        $hasJobApprovalModulePermission =
-            $user->can('approvals.job_approval');
-
-        /*
-        |--------------------------------------------------------------------------
-        | Exact Job Status Mapping
-        |--------------------------------------------------------------------------
-        |
-        | These names are exactly same as ats_master_statuses.
-        |--------------------------------------------------------------------------
-        */
-
-        $statusMap = [
-            'Draft' => 24,
-            'Under Review' => 25,
-            'Active' => 26,
-            'Rejected' => 28,
-            'Inactive' => 29,
-            'Expired' => 30,
-            'Approved' => 31,
-            'Repost' => 32,
-        ];
-
         /*
         |--------------------------------------------------------------------------
         | Validation
+        |--------------------------------------------------------------------------
+        |
+        | CV Approval belongs only to ATS-created jobs:
+        |
+        | ats_jobs_only
+        | ats_posted_workassist_job
+        |
         |--------------------------------------------------------------------------
         */
 
         $validator =
             Validator::make(
-                array_merge(
-                    $request->all(),
-                    [
-                        'job_id' =>
-                            $jobId,
-                    ]
-                ),
+                $request->all(),
                 [
+                    'job_source' => [
+                        'required',
+                        'in:ats_jobs_only,ats_posted_workassist_job',
+                    ],
+
                     'job_id' => [
                         'required',
                         'integer',
                         'exists:ats_job_basic_details,id',
                     ],
 
-                    'action' => [
+                    'candidate_source' => [
                         'required',
-                        'string',
-                        Rule::in(
-                            array_keys(
-                                $statusMap
-                            )
-                        ),
+                        'in:ats_candidate,workassist_candidate',
                     ],
 
-                    'remark' => [
-                        Rule::requiredIf(
-                            fn () =>
-                                $request->action ===
-                                'Rejected'
-                        ),
+                    'candidate_id' => [
                         'nullable',
-                        'string',
+                        'integer',
+                    ],
+
+                    'external_candidate_id' => [
+                        'nullable',
+                        'integer',
                     ],
                 ]
             );
 
-        if ($validator->fails()) {
-            DB::rollBack();
-
-            return response()->json(
-                data_res(
-                    201,
-                    Config::get(
-                        'api_messages.invalid'
-                    ),
-                    $validator->errors()
-                ),
-                201
-            );
-        }
-
         /*
         |--------------------------------------------------------------------------
-        | Target Status
+        | Candidate Source Validation
         |--------------------------------------------------------------------------
         */
 
-        $targetStatusId =
-            $statusMap[
-                $request->action
-            ];
+        $validator->after(
+            function ($validator) use ($request) {
+
+                /*
+                |--------------------------------------------------------------------------
+                | ATS Candidate
+                |--------------------------------------------------------------------------
+                */
+
+                if (
+                    $request->candidate_source ===
+                    'ats_candidate'
+                    &&
+                    ! $request->filled(
+                        'candidate_id'
+                    )
+                ) {
+                    $validator
+                        ->errors()
+                        ->add(
+                            'candidate_id',
+                            'Candidate ID is required for ATS candidate.'
+                        );
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Workassist Candidate
+                |--------------------------------------------------------------------------
+                */
+
+                if (
+                    $request->candidate_source ===
+                    'workassist_candidate'
+                    &&
+                    ! $request->filled(
+                        'external_candidate_id'
+                    )
+                ) {
+                    $validator
+                        ->errors()
+                        ->add(
+                            'external_candidate_id',
+                            'External candidate ID is required for Workassist candidate.'
+                        );
+                }
+            }
+        );
+
+        // if ($validator->fails()) {
+        //     DB::rollBack();
+
+        //     return response()->json(
+        //         data_res(
+        //             201,
+        //             Config::get(
+        //                 'api_messages.invalid'
+        //             ),
+        //             $validator->errors()
+        //         ),
+        //         201
+        //     );
+        // }
+       if ($validator->fails()) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         /*
         |--------------------------------------------------------------------------
@@ -7557,18 +3986,10 @@ public function changeJobApprovalStatus(
 
         $job =
             JobBasicDetail::query()
-                ->with([
-                    'companyDetail',
-
-                    'visibilityUsers:id',
-
-                    'internalRecruiterResponsibilities',
-                ])
                 ->where(
                     'id',
-                    $jobId
+                    $request->job_id
                 )
-                ->lockForUpdate()
                 ->first();
 
         if (! $job) {
@@ -7577,106 +3998,145 @@ public function changeJobApprovalStatus(
             return response()->json(
                 data_res(
                     404,
-                    'Job not found.',
-                    null
+                    'ATS job not found.',
+                    [
+                        'job_id' =>
+                            $request->job_id,
+                    ]
                 ),
                 404
             );
         }
 
-        $auditOldStatusId =
-            $job->status_id;
+        /*
+        |--------------------------------------------------------------------------
+        | Request Permission
+        |--------------------------------------------------------------------------
+        |
+        | Candidate CV can be sent for approval by:
+        |
+        | 1. Super Admin
+        | 2. Job Creator
+        | 3. Logged-in user having sourcing = true for THIS job
+        |
+        | First take login user ID and match it with the exact job responsibility.
+        |
+        |--------------------------------------------------------------------------
+        */
 
-        $auditOldAdminStatusId =
-            $job->admin_status_id;
-
-        $auditOldIsPublished =
-            $job->is_published;
-
-        // The row is locked above, so competing reviewers cannot claim it simultaneously.
-        if (! $isSuperAdmin) {
-            if ((int) $job->recruiter_id === (int) $user->id) {
-                DB::rollBack();
-                return response()->json(data_res(403, 'You cannot change approval status of a job created by you.', null), 403);
-            }
-
-            $hasJobApprovalPermission = $job->internalRecruiterResponsibilities->contains(
-                fn ($responsibility) => (int) $responsibility->user_id === (int) $user->id
-                    && (bool) $responsibility->job_approval
-            );
-
-            if (! $hasJobApprovalPermission) {
-                DB::rollBack();
-                return response()->json(data_res(403, 'You do not have job approval permission for this job.', null), 403);
-            }
-
-            $reviewerId = (int) $job->status_changed_by_id;
-            $hasStarted = $reviewerId > 0 && $reviewerId !== (int) $job->recruiter_id;
-            if ($hasStarted && $reviewerId !== (int) $user->id) {
-                DB::rollBack();
-                return response()->json(data_res(403, 'Only the existing reviewer or Super Admin can change the approval status of this job.', null), 403);
-            }
-        }
-
-        if (in_array((int) $targetStatusId, [26, 28, 31], true)
-    && app(\App\Services\Approvals\ApprovalQueryService::class)->hasActiveQueries(
-        (int) (User::query()->whereKey($job->recruiter_id)->value('organization_id') ?? 1),
-        'job', (int) $job->id
-    )) {
-    DB::rollBack();
-    return response()->json(data_res(409, 'Approval process is restricted. Please close all active queries before approving or rejecting.', ['has_active_queries' => true]), 409);
-}
+        $loginUserId =
+            (int) $user->id;
 
         /*
         |--------------------------------------------------------------------------
-        | Same Status Check
+        | Job Creator Check
+        |--------------------------------------------------------------------------
+        */
+
+        $isJobCreator =
+            (int) $job->recruiter_id ===
+            $loginUserId;
+
+        /*
+        |--------------------------------------------------------------------------
+        | Sourcing Permission Check
+        |--------------------------------------------------------------------------
+        |
+        | Permission is checked from job responsibility only:
+        |
+        | job_basic_detail_id = current job
+        | user_id             = login user
+        | sourcing            = true
+        |
+        | Company internal owner mapping is NOT involved here.
+        |
+        |--------------------------------------------------------------------------
+        */
+
+        $hasSourcingPermission =
+            AtsJobInternalRecruiterResponsibility::query()
+                ->where(
+                    'job_basic_detail_id',
+                    $job->id
+                )
+                ->where(
+                    'user_id',
+                    $loginUserId
+                )
+                ->where(
+                    'sourcing',
+                    true
+                )
+                ->exists();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Final Permission
         |--------------------------------------------------------------------------
         */
 
         if (
-            (int) $job->status_id
-            ===
-            (int) $targetStatusId
+            ! $isSuperAdmin
+            &&
+            ! $isJobCreator
+            &&
+            ! $hasSourcingPermission
         ) {
             DB::rollBack();
 
             return response()->json(
                 data_res(
-                    200,
-                    'Job is already in ' .
-                    $request->action .
-                    ' status.',
+                    403,
+                    'You are not authorized to send a candidate for CV approval for this job. Only Super Admin, the job creator, or an internal recruiter with sourcing permission for this job can perform this action.',
                     [
                         'job_id' =>
                             $job->id,
 
-                        'current_status' => [
-                            'id' =>
-                                $job->status_id,
+                        'job_title' =>
+                            $job->job_title,
 
-                            'name' =>
-                                $request->action,
-                        ],
+                        'user_id' =>
+                            $loginUserId,
+
+                        'is_job_creator' =>
+                            $isJobCreator,
+
+                        'is_super_admin' =>
+                            $isSuperAdmin,
+
+                        'has_sourcing_permission' =>
+                            $hasSourcingPermission,
                     ]
                 ),
-                200
+                403
             );
         }
+        // Active job validation before CV approval request.
+if ((int) $job->status_id !== 26) {
+
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            'CV approval can only be requested for an active job.',
+            [
+                'job_id' => $job->id,
+                'job_title' => $job->job_title,
+                'status_id' => (int) $job->status_id,
+            ]
+        ),
+        422
+    );
+}
 
         /*
         |--------------------------------------------------------------------------
-        | Resolve Job Source
-        |--------------------------------------------------------------------------
-        |
-        | Mapping exists:
-        | ats_posted_workassist_job
-        |
-        | Mapping absent:
-        | ats_jobs_only
+        | Validate Job Source
         |--------------------------------------------------------------------------
         */
 
-        $mapping =
+        $jobMapping =
             AtsJobMapping::query()
                 ->where(
                     'ats_job_id',
@@ -7695,135 +4155,172 @@ public function changeJobApprovalStatus(
                 )
                 ->first();
 
-        $jobSource =
-            $mapping
-                ? 'ats_posted_workassist_job'
-                : 'ats_jobs_only';
-
-        /*
-        |--------------------------------------------------------------------------
-        | Update ATS Job
-        |--------------------------------------------------------------------------
-        |
-        | status_id + admin_status_id always remain synchronized.
-        |--------------------------------------------------------------------------
-        */
-
-        $job->status_id =
-            $targetStatusId;
-
-        $job->admin_status_id =
-            (int) $targetStatusId === 26 ? 31 : (int) $targetStatusId;
-
-        $job->status_changed_by_id =
-            $user->id;
-
-        /*
-        |--------------------------------------------------------------------------
-        | Publish Flag
-        |--------------------------------------------------------------------------
-        |
-        | Active means live/published.
-        |
-        | Other status changes do not blindly force any old custom logic.
-        |--------------------------------------------------------------------------
-        */
-
-        if ((int) $job->is_published !== 3) {
-            $job->is_published = (int) $targetStatusId === 26 ? 3 : 2;
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Status Change / Approval Time
-        |--------------------------------------------------------------------------
-        |
-        | Exact India current time.
-        |
-        | Example:
-        | Approve at 02:30 PM
-        | => 2026-08-29 14:30:00
-        |--------------------------------------------------------------------------
-        */
-
-        $changedAt =
-            Carbon::now(
-                'Asia/Kolkata'
-            )->format(
-                'Y-m-d H:i:s'
-            );
-
-        /*
-        |--------------------------------------------------------------------------
-        | Keep Existing Job Update Flow
-        |--------------------------------------------------------------------------
-        */
-
-        if ($request->action === 'Active') {
-            $job->approved_date = $changedAt;
-            $job->rejected_date = null;
-            $job->read_at_by_admin = $changedAt;
-        }
-
-        if ($request->action === 'Rejected') {
-            $job->admin_status_id = 28;
-            $job->approved_date = null;
-            $job->rejected_date = $changedAt;
-            $job->read_at_by_admin = $changedAt;
-        }
-
-        // Ensure approval/rejection dates are mutually exclusive for every target status.
-        if ((int) $job->status_id === 28) {
-            $job->approved_date = null;
-            $job->rejected_date = $job->rejected_date ?: $changedAt;
-        } else {
-            $job->approved_date = $job->approved_date ?: $changedAt;
-            $job->rejected_date = null;
-        }
-
-        $job->updated_at =
-            $changedAt;
-
-        $job->save();
-
-        if ($request->action === 'Rejected') {
-            \App\Models\JobChecklistRemark::updateOrCreate(
-                ['ats_job_id' => $job->id],
-                ['remark' => $request->remark]
-            );
-        }
-
-        if ($request->action === 'Active') {
-            \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-        }
-
-        // Non-rejected statuses must not retain rejection remarks.
-        if ((int) $job->status_id !== 28 && $request->action !== 'Active') {
-            \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-        }
-
         /*
         |--------------------------------------------------------------------------
         | ATS Posted Workassist Job
         |--------------------------------------------------------------------------
-        |
-        | Update Workassist after saving ATS inside the transaction.
-        |
-        | If Workassist fails:
-        | ATS local changes will be rolled back.
+        */
+
+        if (
+            $request->job_source ===
+            'ats_posted_workassist_job'
+            &&
+            ! $jobMapping
+        ) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    422,
+                    'The selected job is not an ATS posted Workassist job.',
+                    [
+                        'job_id' =>
+                            $job->id,
+
+                        'job_source' =>
+                            $request->job_source,
+                    ]
+                ),
+                422
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | ATS Only Job
         |--------------------------------------------------------------------------
         */
 
-        if ($mapping) {
-            $approverWorkassistMapping =
+        if (
+            $request->job_source ===
+            'ats_jobs_only'
+            &&
+            $jobMapping
+        ) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    422,
+                    'The selected job is posted on Workassist. Please use ats_posted_workassist_job as job source.',
+                    [
+                        'job_id' =>
+                            $job->id,
+
+                        'workassist_job_id' =>
+                            $jobMapping
+                                ->external_job_id,
+                    ]
+                ),
+                422
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | External Job ID
+        |--------------------------------------------------------------------------
+        */
+
+        $externalJobId =
+            $jobMapping
+                ? $jobMapping
+                    ->external_job_id
+                : null;
+
+   /*
+|--------------------------------------------------------------------------
+| ATS Candidate Validation
+|--------------------------------------------------------------------------
+*/
+
+$candidate = null;
+
+if (
+    $request->candidate_source ===
+    'ats_candidate'
+) {
+    $candidate =
+        Candidate::query()
+            ->where(
+                'id',
+                $request->candidate_id
+            )
+            ->where(
+                'organization_id',
+                $organizationId
+            )
+            ->first();
+
+    if (! $candidate) {
+        DB::rollBack();
+
+        return response()->json(
+            data_res(
+                404,
+                'ATS candidate not found.',
+                [
+                    'candidate_id' =>
+                        $request->candidate_id,
+                ]
+            ),
+            404
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Candidate DOB Validation
+    |--------------------------------------------------------------------------
+    */
+
+  if (blank($candidate->date_of_birth)) {
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            'DOB is required before sending approval.',
+            [
+                'date_of_birth' => [
+                    'DOB is required before sending approval.'
+                ]
+            ]
+        ),
+        422
+    );
+}
+}
+
+/*
+|--------------------------------------------------------------------------
+| Workassist Candidate Validation
+|--------------------------------------------------------------------------
+*/
+
+        if (
+            $request->candidate_source ===
+            'workassist_candidate'
+        ) {
+            $visibleUserIds =
+                method_exists(
+                    $user,
+                    'visibleUserIds'
+                )
+                    ? $user->visibleUserIds()
+                    : [$user->id];
+
+            /*
+            |--------------------------------------------------------------------------
+            | Workassist Recruiter Mapping
+            |--------------------------------------------------------------------------
+            */
+
+            $externalRecruiterIds =
                 AtsUserRecruiterMapping::query()
-                    ->where(
-                        'organization_id',
-                        $user->organization_id
-                    )
-                    ->where(
+                    ->whereIn(
                         'ats_user_id',
-                        $user->id
+                        $visibleUserIds
                     )
                     ->where(
                         'external_platform',
@@ -7836,184 +4333,498 @@ public function changeJobApprovalStatus(
                     ->whereNotNull(
                         'external_recruiter_id'
                     )
-                    ->first();
-
-            if (! $approverWorkassistMapping) {
-                DB::rollBack();
-
-                return response()->json(
-                    data_res(
-                        422,
-                        'Workassist mapping not found for the approving user.',
-                        null
-                    ),
-                    422
-                );
-            }
-
-            $workassistResponse =
-                Http::connectTimeout(5)
-                    ->timeout(15)
-                    ->withHeaders([
-                        'authkey' =>
-                            env(
-                                'WORKASSIST_ATS_AUTH_KEY',
-                                'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
-                            ),
-
-                        'Accept' =>
-                            'application/json',
-                    ])
-                    ->post(
-                        rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job/approval-status-change',
-                        [
-                            'external_job_id' =>
-                                $mapping
-                                    ->external_job_id,
-
-                            /*
-                             * Exact same status name.
-                             */
-
-                            'action' =>
-                                $request->action,
-
-                            'status_changed_by_id' =>
-                                (int) $approverWorkassistMapping
-                                    ->external_recruiter_id,
-
-                            ...(
-                                $request->action ===
-                                'Rejected'
-                                    ? [
-                                        'remark' =>
-                                            $request->remark,
-                                    ]
-                                    : []
-                            ),
-                        ]
-                    );
-
-            $workassistData =
-                $workassistResponse
-                    ->json();
+                    ->pluck(
+                        'external_recruiter_id'
+                    )
+                    ->filter()
+                    ->map(
+                        fn ($id) =>
+                            (int) $id
+                    )
+                    ->unique()
+                    ->values()
+                    ->toArray();
 
             if (
-                ! $workassistResponse
-                    ->successful()
-                ||
-                (int)
-                (
-                    $workassistData[
-                        'status'
-                    ]
-                    ?? 0
+                empty(
+                    $externalRecruiterIds
                 )
-                !==
-                200
             ) {
                 DB::rollBack();
 
-                Log::error(
-                    'Workassist job status change failed.',
-                    [
-                        'ats_job_id' =>
-                            $job->id,
-
-                        'external_job_id' =>
-                            $mapping
-                                ->external_job_id,
-
-                        'action' =>
-                            $request->action,
-
-                        'response' =>
-                            $workassistData,
-                    ]
+                return response()->json(
+                    data_res(
+                        403,
+                        'Workassist recruiter mapping not found for this ATS user.',
+                        null
+                    ),
+                    403
                 );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Verify Workassist Candidate
+            |--------------------------------------------------------------------------
+            */
+
+            $candidateCheckResponse =
+                Http::withHeaders([
+                    'authkey' =>
+                        env(
+                            'WORKASSIST_ATS_AUTH_KEY',
+                            'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
+                        ),
+
+                    'Accept' =>
+                        'application/json',
+                ])
+                    ->post(
+                        rtrim(
+                            env(
+                                'WORKASSIST_API_URL'
+                            ),
+                            '/'
+                        )
+                        .
+                        '/api/v1/ats/check-job-candidate-access',
+                        [
+                            'external_candidate_id' =>
+                                $request
+                                    ->external_candidate_id,
+
+                            'external_recruiter_ids' =>
+                                $externalRecruiterIds,
+
+                            'check_job' =>
+                                false,
+
+                            'check_candidate' =>
+                                true,
+                        ]
+                    );
+
+            if (
+                ! $candidateCheckResponse
+                    ->successful()
+            ) {
+                DB::rollBack();
 
                 return response()->json(
                     data_res(
-                        422,
-                        'Unable to update job status on Workassist.',
+                        500,
+                        'Unable to verify Workassist candidate access.',
                         [
-                            'job_id' =>
-                                $job->id,
-
-                            'external_job_id' =>
-                                $mapping
-                                    ->external_job_id,
-
-                            'action' =>
-                                $request->action,
-
                             'workassist_response' =>
-                                $workassistData,
+                                $candidateCheckResponse
+                                    ->json(),
                         ]
                     ),
-                    422
+                    500
+                );
+            }
+
+            $candidateCheckData =
+                $candidateCheckResponse
+                    ->json();
+
+            if (
+                (
+                    $candidateCheckData[
+                        'status'
+                    ]
+                    ?? null
+                ) != 200
+            ) {
+                DB::rollBack();
+
+                return response()->json(
+                    data_res(
+                        $candidateCheckData[
+                            'status'
+                        ]
+                        ?? 403,
+
+                        $candidateCheckData[
+                            'message'
+                        ]
+                        ?? 'You are not authorized to manage this Workassist candidate.',
+
+                        $candidateCheckData[
+                            'data'
+                        ]
+                        ?? null
+                    ),
+                    $candidateCheckData[
+                        'status'
+                    ]
+                    ?? 403
                 );
             }
         }
 
+        /*
+        |--------------------------------------------------------------------------
+        | Existing CV Approval Check
+        |--------------------------------------------------------------------------
+        |
+        | IMPORTANT:
+        |
+        | Same Candidate + Same Job
+        | can have ONLY ONE CV approval request.
+        |
+        | Existing status can be:
+        |
+        | Pending
+        | Approved
+        | Rejected
+        |
+        | In ALL cases another request for same candidate + same job
+        | is NOT allowed.
+        |
+        | Same candidate + DIFFERENT job is allowed.
+        |
+        |--------------------------------------------------------------------------
+        */
+/*
+|--------------------------------------------------------------------------
+| Candidate Ownership Validation
+|--------------------------------------------------------------------------
+*/
 
+try {
+    $ownership = app(CandidateOwnershipService::class)->resolve(
+        (int) $organizationId,
+        (int) $job->id,
+        (string) $request->candidate_source,
+        (int) (
+            $request->candidate_source === 'ats_candidate'
+                ? $request->candidate_id
+                : $request->external_candidate_id
+        ),
+        (int) $user->id
+    );
 
-        $auditChangedFields = [];
+} catch (\Illuminate\Validation\ValidationException $e) {
+
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            collect($e->errors())->flatten()->first(),
+            $e->errors()
+        ),
+        422
+    );
+}
+        $existingQuery =
+            AtsCandidateCvApproval::query()
+                ->where(
+                    'organization_id',
+                    $organizationId
+                )
+                ->where(
+                    'job_id',
+                    $job->id
+                )
+                ->where(
+                    'candidate_source',
+                    $request->candidate_source
+                );
+
+        /*
+        |--------------------------------------------------------------------------
+        | ATS Candidate Existing Check
+        |--------------------------------------------------------------------------
+        */
 
         if (
-            (int) $auditOldStatusId !==
-            (int) $job->status_id
+            $request->candidate_source ===
+            'ats_candidate'
         ) {
-            $auditChangedFields['status_id'] = [
-                'old' => $auditOldStatusId,
-                'new' => $job->status_id,
-            ];
+            $existingQuery
+                ->where(
+                    'candidate_id',
+                    $request->candidate_id
+                );
         }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Workassist Candidate Existing Check
+        |--------------------------------------------------------------------------
+        */
 
         if (
-            (int) $auditOldAdminStatusId !==
-            (int) $job->admin_status_id
+            $request->candidate_source ===
+            'workassist_candidate'
         ) {
-            $auditChangedFields['admin_status_id'] = [
-                'old' => $auditOldAdminStatusId,
-                'new' => $job->admin_status_id,
-            ];
+            $existingQuery
+                ->where(
+                    'external_candidate_id',
+                    $request
+                        ->external_candidate_id
+                );
         }
 
-        if (
-            (int) $auditOldIsPublished !==
-            (int) $job->is_published
-        ) {
-            $auditChangedFields['is_published'] = [
-                'old' => $auditOldIsPublished,
-                'new' => $job->is_published,
-            ];
-        }
+       $existingApproval =
+    $existingQuery
+        ->where('status', '!=', 'Rejected')
+        ->orderByDesc('id')
+        ->lockForUpdate()
+        ->first();
 
-        if (! empty($auditChangedFields)) {
-            AuditLogService::log(
-                module: 'job_approvals',
-                entityType: 'job_approval',
-                entityId: $job->id,
-                action: 'updated',
-                actor: $user,
-                data: [
-                    'approval' => [
-                        'job_id' => $job->id,
-                        'job_source' => $jobSource,
-                        'external_job_id' => $mapping
-                            ? $mapping->external_job_id
-                            : null,
-                        'action' => $request->action,
-                        'remark' => $request->action === 'Rejected'
-                            ? $request->remark
-                            : null,
-                    ],
-                    'changed_fields' => $auditChangedFields,
-                ],
-                organizationId: $user->organization_id ?? 1
+        /*
+        |--------------------------------------------------------------------------
+        | Duplicate Request Block
+        |--------------------------------------------------------------------------
+        |
+        | Pending  -> cannot request again
+| Approved -> cannot request again
+| Rejected -> can request again
+        |
+        |--------------------------------------------------------------------------
+        */
+
+        if ($existingApproval) {
+            DB::rollBack();
+
+            $existingStatus =
+                $existingApproval->status;
+
+            if (
+                $existingStatus ===
+                'Pending'
+            ) {
+                $duplicateMessage =
+                    'This candidate CV is already pending for approval for this job.';
+            } elseif (
+                $existingStatus ===
+                'Approved'
+            ) {
+                $duplicateMessage =
+                    'This candidate CV is already approved for this job and cannot be sent for approval again.';
+            } elseif (
+                $existingStatus ===
+                'Rejected'
+            ) {
+                $duplicateMessage =
+                    'This candidate CV has already been rejected for this job and cannot be sent for approval again.';
+            } else {
+                $duplicateMessage =
+                    'This candidate has already been sent for CV approval for this job.';
+            }
+
+            return response()->json(
+                data_res(
+                    422,
+                    $duplicateMessage,
+                    [
+                        'cv_approval_id' =>
+                            $existingApproval
+                                ->id,
+
+                        'status' =>
+                            $existingApproval
+                                ->status,
+
+                        'job_id' =>
+                            $existingApproval
+                                ->job_id,
+
+                        'external_job_id' =>
+                            $existingApproval
+                                ->external_job_id,
+
+                        'job_source' =>
+                            $existingApproval
+                                ->job_source,
+
+                        'candidate_source' =>
+                            $existingApproval
+                                ->candidate_source,
+
+                        'candidate_id' =>
+                            $existingApproval
+                                ->candidate_id,
+
+                        'external_candidate_id' =>
+                            $existingApproval
+                                ->external_candidate_id,
+
+                        'can_request_again_for_same_job' =>
+                            false,
+
+                        'can_request_for_other_job' =>
+                            true,
+
+                        'can_assign_to_pipeline' =>
+                            $existingApproval
+                                ->status ===
+                            'Approved',
+                    ]
+                ),
+                422
             );
         }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Current India Time
+        |--------------------------------------------------------------------------
+        |
+        | IMPORTANT:
+        |
+        | Do not use plain now() here.
+        |
+        | Example:
+        | Actual request = 11:52 AM
+        | DB requested_at = 2026-08-29 11:52:xx
+        |--------------------------------------------------------------------------
+        */
+
+        $requestedAt =
+            Carbon::now(
+                'Asia/Kolkata'
+            )->format(
+                'Y-m-d H:i:s'
+            );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Create CV Approval Request
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval =
+            AtsCandidateCvApproval::create([
+                'organization_id' =>
+                    $organizationId,
+
+                /*
+                |--------------------------------------------------------------------------
+                | Candidate
+                |--------------------------------------------------------------------------
+                */
+
+                'candidate_source' =>
+                    $request
+                        ->candidate_source,
+
+                'candidate_id' =>
+                    $request
+                        ->candidate_source ===
+                        'ats_candidate'
+                            ? $request
+                                ->candidate_id
+                            : null,
+
+                'external_candidate_id' =>
+                    $request
+                        ->candidate_source ===
+                        'workassist_candidate'
+                            ? $request
+                                ->external_candidate_id
+                            : null,
+
+                /*
+                |--------------------------------------------------------------------------
+                | Job
+                |--------------------------------------------------------------------------
+                */
+
+                'job_source' =>
+                    $request
+                        ->job_source,
+
+                'job_id' =>
+                    $job->id,
+
+                'external_job_id' =>
+                    $externalJobId,
+
+                /*
+                |--------------------------------------------------------------------------
+                | Status
+                |--------------------------------------------------------------------------
+                */
+
+                'status' =>
+                    'Pending',
+
+                /*
+                |--------------------------------------------------------------------------
+                | Requested By
+                |--------------------------------------------------------------------------
+                */
+
+                'requested_by' =>
+                    $user->id,
+
+                /*
+                |--------------------------------------------------------------------------
+                | Exact India Request Time
+                |--------------------------------------------------------------------------
+                */
+
+                'requested_at' =>
+                    $requestedAt,
+                    'candidate_ownership_days' =>
+    $ownership['candidate_ownership_days'],
+
+'ownership_expires_at' =>
+    $ownership['ownership_expires_at']
+        ->format('Y-m-d H:i:s'),
+
+                /*
+                |--------------------------------------------------------------------------
+                | Review
+                |--------------------------------------------------------------------------
+                */
+
+                'reviewed_by' =>
+                    null,
+
+                'reviewed_at' =>
+                    null,
+
+                'remarks' =>
+                    null,
+
+                'rejection_reason' =>
+                    null,
+            ]);
+            // Create or update ATS application with Under Review status.
+
+app(CandidateApplicationService::class)
+    ->syncPendingCv($cvApproval);
+
+        AuditLogService::log(
+            module: 'cv_approvals',
+            entityType: 'cv_approval',
+            entityId: $cvApproval->id,
+            action: 'created',
+            actor: $user,
+            data: [
+                'cv_approval' => [
+                    'id' => $cvApproval->id,
+                    'status' => $cvApproval->status,
+                    'candidate_source' => $cvApproval->candidate_source,
+                    'candidate_id' => $cvApproval->candidate_id,
+                    'external_candidate_id' => $cvApproval->external_candidate_id,
+                    'job_source' => $cvApproval->job_source,
+                    'job_id' => $cvApproval->job_id,
+                    'external_job_id' => $cvApproval->external_job_id,
+                    'requested_by' => $cvApproval->requested_by,
+                    'requested_at' => $cvApproval->requested_at
+                        ? Carbon::parse($cvApproval->requested_at)
+                            ->format('Y-m-d H:i:s')
+                        : null,
+                ],
+            ],
+            organizationId: $organizationId
+        );
 
         /*
         |--------------------------------------------------------------------------
@@ -8025,18 +4836,18 @@ public function changeJobApprovalStatus(
 
         /*
         |--------------------------------------------------------------------------
-        | Job Approval Notification
+        | CV Approval Request Notification
         |--------------------------------------------------------------------------
         */
 
-        $jobApprovalNotificationUserIds =
+        $cvApprovalNotificationUserIds =
             AtsJobInternalRecruiterResponsibility::query()
                 ->where(
                     'job_basic_detail_id',
                     $job->id
                 )
                 ->where(
-                    'job_approval',
+                    'cv_approval',
                     true
                 )
                 ->pluck(
@@ -8048,12 +4859,11 @@ public function changeJobApprovalStatus(
                         (int) $userId
                 );
 
-        $superAdminUserIds =
+        $cvApprovalSuperAdminUserIds =
             User::query()
                 ->where(
                     'organization_id',
-                    $user->organization_id
-                    ?? 1
+                    $organizationId
                 )
                 ->role(
                     'super-admin'
@@ -8067,16 +4877,14 @@ public function changeJobApprovalStatus(
                         (int) $userId
                 );
 
-        $jobApprovalNotificationUserIds =
-            $jobApprovalNotificationUserIds
+        $cvApprovalNotificationUserIds =
+            $cvApprovalNotificationUserIds
                 ->merge(
-                    $superAdminUserIds
+                    $cvApprovalSuperAdminUserIds
                 )
-                ->push((int) $job->recruiter_id)
                 ->filter(
                     fn ($userId) =>
-                        (int) $userId > 0
-                        && (int) $userId
+                        (int) $userId
                         !==
                         (int) $user->id
                 )
@@ -8086,81 +4894,69 @@ public function changeJobApprovalStatus(
 
         if (
             ! empty(
-                $jobApprovalNotificationUserIds
+                $cvApprovalNotificationUserIds
             )
         ) {
             AtsNotificationService::sendToUsers(
                 userIds:
-                    $jobApprovalNotificationUserIds,
+                    $cvApprovalNotificationUserIds,
 
                 module:
                     'approvals',
 
                 process:
-                    'job_approval',
+                    'candidate_cv_approval',
 
                 type:
-                    'job_status_changed',
+                    'candidate_cv_approval_requested',
 
                 title:
-                    'Job Status Changed',
+                    'Candidate CV Approval Requested',
 
                 message:
-                    'Job "' .
+                    'Candidate CV approval has been requested for job "' .
                     $job->job_title .
-                    '" status has been changed to ' .
-                    $request->action .
-                    '.',
+                    '".',
 
                 entityType:
-                    'job',
+                    'cv_approval',
 
                 entityId:
-                    (int) $job->id,
+                    (int) $cvApproval->id,
 
                 data: [
+                    'cv_approval_id' =>
+                        (int) $cvApproval->id,
+
+                    'candidate_source' =>
+                        $cvApproval->candidate_source,
+
+                    'candidate_id' =>
+                        $cvApproval->candidate_id
+                            ? (int) $cvApproval->candidate_id
+                            : null,
+
+                    'external_candidate_id' =>
+                        $cvApproval->external_candidate_id
+                            ? (int) $cvApproval->external_candidate_id
+                            : null,
+
                     'job_id' =>
-                        (int) $job->id,
+                        (int) $cvApproval->job_id,
 
-                    'ats_job_id' =>
-                        (int) $job->id,
-
-                    'workassist_job_id' =>
-                        $mapping
-                            ? (int) $mapping->external_job_id
+                    'external_job_id' =>
+                        $cvApproval->external_job_id
+                            ? (int) $cvApproval->external_job_id
                             : null,
 
                     'job_source' =>
-                        $jobSource,
+                        $cvApproval->job_source,
 
                     'job_title' =>
                         $job->job_title,
 
-                    'action' =>
-                        $request->action,
-
-                    'status_id' =>
-                        (int) $job->status_id,
-
-                    'changed_by' => [
-                        'id' =>
-                            (int) $user->id,
-
-                        'name' =>
-                            trim(
-                                ($user->first_name ?? '') .
-                                ' ' .
-                                ($user->last_name ?? '')
-                            ),
-
-                        'email' =>
-                            $user->email,
-                    ],
-
-                    'remark' =>
-                        $request->action === 'Rejected'
-                            ? $request->remark
-                            : null,
+                    'requested_by' =>
+                        (int) $user->id,
                 ],
 
                 redirectData: [
@@ -8168,29 +4964,41 @@ public function changeJobApprovalStatus(
                         'approvals',
 
                     'screen' =>
-                        'job_approval',
+                        'candidate_cv_approval',
+
+                    'cv_approval_id' =>
+                        (int) $cvApproval->id,
+
+                    'candidate_source' =>
+                        $cvApproval->candidate_source,
+
+                    'candidate_id' =>
+                        $cvApproval->candidate_id
+                            ? (int) $cvApproval->candidate_id
+                            : null,
+
+                    'external_candidate_id' =>
+                        $cvApproval->external_candidate_id
+                            ? (int) $cvApproval->external_candidate_id
+                            : null,
 
                     'job_id' =>
-                        (int) $job->id,
+                        (int) $cvApproval->job_id,
 
-                    'ats_job_id' =>
-                        (int) $job->id,
-
-                    'workassist_job_id' =>
-                        $mapping
-                            ? (int) $mapping->external_job_id
+                    'external_job_id' =>
+                        $cvApproval->external_job_id
+                            ? (int) $cvApproval->external_job_id
                             : null,
 
                     'job_source' =>
-                        $jobSource,
+                        $cvApproval->job_source,
 
                     'tab' =>
-                        'job_approval',
+                        'cv_approval',
                 ],
 
                 organizationId:
-                    $user->organization_id
-                    ?? 1,
+                    $organizationId,
 
                 createdBy:
                     (int) $user->id
@@ -8199,13 +5007,20 @@ public function changeJobApprovalStatus(
 
         /*
         |--------------------------------------------------------------------------
-        | Load Fresh Status
+        | Fresh Data
         |--------------------------------------------------------------------------
         */
 
-        $job->load(
-            'status:id,name,short_code'
-        );
+        $cvApproval =
+            $cvApproval
+                ->fresh()
+                ->load([
+                    'candidate',
+
+                    'job',
+
+                    'requester:id,first_name,last_name,email',
+                ]);
 
         /*
         |--------------------------------------------------------------------------
@@ -8216,87 +5031,126 @@ public function changeJobApprovalStatus(
         return response()->json(
             data_res(
                 200,
-                'Job status changed to ' .
-                $request->action .
-                ' successfully.',
+                'Candidate CV sent for approval successfully.',
                 [
-                    'job_id' =>
-                        $job->id,
+                    'cv_approval_id' =>
+                        $cvApproval->id,
 
-                    'ats_job_id' =>
-                        $job->id,
+                    'status' =>
+                        $cvApproval->status,
 
-                    'workassist_job_id' =>
-                        $mapping
-                            ? $mapping
-                                ->external_job_id
-                            : null,
+                    /*
+                    |--------------------------------------------------------------------------
+                    | Candidate cannot be assigned until Approved
+                    |--------------------------------------------------------------------------
+                    */
 
-                    'job_source' =>
-                        $jobSource,
+                    'can_assign_to_pipeline' =>
+                        false,
 
-                    'action' =>
-                        $request->action,
+                    /*
+                    |--------------------------------------------------------------------------
+                    | Candidate
+                    |--------------------------------------------------------------------------
+                    */
 
-                    'previous_status_id' =>
-                        $job->getOriginal(
-                            'status_id'
-                        ),
+                    'candidate' => [
+                        'candidate_source' =>
+                            $cvApproval
+                                ->candidate_source,
 
-                    'status' => [
-                        'id' =>
-                            $job->status_id,
+                        'candidate_id' =>
+                            $cvApproval
+                                ->candidate_id,
 
-                        'name' =>
-                            $job->status
-                                ? $job
-                                    ->status
-                                    ->name
-                                : $request
-                                    ->action,
-
-                        'short_code' =>
-                            $job->status
-                                ? $job
-                                    ->status
-                                    ->short_code
-                                : null,
-                    ],
-
-                    'admin_status_id' =>
-                        $job
-                            ->admin_status_id,
-
-                    'is_published' =>
-                        $job
-                            ->is_published,
-
-                    'changed_by' => [
-                        'id' =>
-                            $user->id,
+                        'external_candidate_id' =>
+                            $cvApproval
+                                ->external_candidate_id,
 
                         'name' =>
-                            trim(
-                                ($user->first_name ?? '') .
-                                ' ' .
-                                ($user->last_name ?? '')
-                            ),
-
-                        'email' =>
-                            $user->email,
-
-                        'is_super_admin' =>
-                            $isSuperAdmin,
+                            $cvApproval
+                                ->candidate
+                                ?->full_name,
                     ],
 
                     /*
                     |--------------------------------------------------------------------------
-                    | Correct India Time
+                    | Job
                     |--------------------------------------------------------------------------
                     */
 
-                    'changed_at' =>
-                        $changedAt,
+                    'job' => [
+                        'job_id' =>
+                            $cvApproval
+                                ->job_id,
+
+                        'external_job_id' =>
+                            $cvApproval
+                                ->external_job_id,
+
+                        'job_source' =>
+                            $cvApproval
+                                ->job_source,
+
+                        'job_title' =>
+                            $cvApproval
+                                ->job
+                                ?->job_title,
+                    ],
+
+                    /*
+                    |--------------------------------------------------------------------------
+                    | Requested By
+                    |--------------------------------------------------------------------------
+                    */
+
+                    'requested_by' =>
+                        $cvApproval->requester
+                            ? [
+                                'id' =>
+                                    $cvApproval
+                                        ->requester
+                                        ->id,
+
+                                'name' =>
+                                    trim(
+                                        ($cvApproval
+                                            ->requester
+                                            ->first_name ?? '')
+                                        .
+                                        ' '
+                                        .
+                                        ($cvApproval
+                                            ->requester
+                                            ->last_name ?? '')
+                                    ),
+
+                                'email' =>
+                                    $cvApproval
+                                        ->requester
+                                        ->email,
+                            ]
+                            : null,
+
+                    /*
+                    |--------------------------------------------------------------------------
+                    | Requested At
+                    |--------------------------------------------------------------------------
+                    |
+                    | Do NOT return Carbon directly because Laravel JSON
+                    | serialization may convert it to UTC.
+                    |
+                    |--------------------------------------------------------------------------
+                    */
+
+                    'requested_at' =>
+                        $cvApproval->requested_at
+                            ? $cvApproval
+                                ->requested_at
+                                ->format(
+                                    'Y-m-d H:i:s'
+                                )
+                            : null,
                 ]
             ),
             200
@@ -8306,14 +5160,24 @@ public function changeJobApprovalStatus(
         DB::rollBack();
 
         Log::error(
-            'Job approval status change error: ' .
+            'Candidate CV approval request error: ' .
             $e->getMessage(),
             [
                 'job_id' =>
-                    $jobId,
+                    $request->job_id
+                    ?? null,
 
-                'action' =>
-                    $request->action
+                'candidate_source' =>
+                    $request->candidate_source
+                    ?? null,
+
+                'candidate_id' =>
+                    $request->candidate_id
+                    ?? null,
+
+                'external_candidate_id' =>
+                    $request
+                        ->external_candidate_id
                     ?? null,
 
                 'line' =>
@@ -8327,7 +5191,9 @@ public function changeJobApprovalStatus(
         return response()->json(
             data_res(
                 500,
-                'Oops! Something went wrong. Please try again later.',
+                Config::get(
+                    'api_messages.went_wrong'
+                ),
                 [
                     'error' =>
                         $e->getMessage(),
@@ -8337,1834 +5203,323 @@ public function changeJobApprovalStatus(
         );
     }
 }
-
-
-
-// public function changeJobApprovalStatus(
-//     Request $request,
-//     $jobId
-// ) {
-//     DB::beginTransaction();
-
-//     try {
-//         $user = $request->user();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Super Admin
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $isSuperAdmin =
-//             (int) $user->id === 1
-//             ||
-//             $user->hasRole('super-admin');
-
-//         $hasJobApprovalModulePermission =
-//             $user->can('approvals.job_approval');
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Exact Job Status Mapping
-//         |--------------------------------------------------------------------------
-//         |
-//         | These names are exactly same as ats_master_statuses.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $statusMap = [
-//             'Draft' => 24,
-//             'Under Review' => 25,
-//             'Active' => 26,
-//             'Rejected' => 28,
-//             'Inactive' => 29,
-//             'Expired' => 30,
-//             'Approved' => 31,
-//             'Repost' => 32,
-//         ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Validation
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $validator =
-//             Validator::make(
-//                 array_merge(
-//                     $request->all(),
-//                     [
-//                         'job_id' =>
-//                             $jobId,
-//                     ]
-//                 ),
-//                 [
-//                     'job_id' => [
-//                         'required',
-//                         'integer',
-//                         'exists:ats_job_basic_details,id',
-//                     ],
-
-//                     'action' => [
-//                         'required',
-//                         'string',
-//                         Rule::in(
-//                             array_keys(
-//                                 $statusMap
-//                             )
-//                         ),
-//                     ],
-
-//                     'remark' => [
-//                         Rule::requiredIf(
-//                             fn () =>
-//                                 $request->action ===
-//                                 'Rejected'
-//                         ),
-//                         'nullable',
-//                         'string',
-//                     ],
-//                 ]
-//             );
-
-//         if ($validator->fails()) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     201,
-//                     Config::get(
-//                         'api_messages.invalid'
-//                     ),
-//                     $validator->errors()
-//                 ),
-//                 201
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Target Status
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $targetStatusId =
-//             $statusMap[
-//                 $request->action
-//             ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Get ATS Job
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job =
-//             JobBasicDetail::query()
-//                 ->with([
-//                     'companyDetail',
-
-//                     'visibilityUsers:id',
-
-//                     'internalRecruiterResponsibilities',
-//                 ])
-//                 ->where(
-//                     'id',
-//                     $jobId
-//                 )
-//                 ->lockForUpdate()
-//                 ->first();
-
-//         if (! $job) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     404,
-//                     'Job not found.',
-//                     null
-//                 ),
-//                 404
-//             );
-//         }
-
-//         $auditOldStatusId =
-//             $job->status_id;
-
-//         $auditOldAdminStatusId =
-//             $job->admin_status_id;
-
-//         $auditOldIsPublished =
-//             $job->is_published;
-
-//         // The row is locked above, so competing reviewers cannot claim it simultaneously.
-//         if (! $isSuperAdmin) {
-//             if ((int) $job->recruiter_id === (int) $user->id) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'You cannot change approval status of a job created by you.', null), 403);
-//             }
-
-//             $hasJobApprovalPermission = $job->internalRecruiterResponsibilities->contains(
-//                 fn ($responsibility) => (int) $responsibility->user_id === (int) $user->id
-//                     && (bool) $responsibility->job_approval
-//             );
-
-//             if (! $hasJobApprovalPermission) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'You do not have job approval permission for this job.', null), 403);
-//             }
-
-//             $reviewerId = (int) $job->status_changed_by_id;
-//             $hasStarted = $reviewerId > 0 && $reviewerId !== (int) $job->recruiter_id;
-//             if ($hasStarted && $reviewerId !== (int) $user->id) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'Only the existing reviewer or Super Admin can change the approval status of this job.', null), 403);
-//             }
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Same Status Check
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             (int) $job->status_id
-//             ===
-//             (int) $targetStatusId
-//         ) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     200,
-//                     'Job is already in ' .
-//                     $request->action .
-//                     ' status.',
-//                     [
-//                         'job_id' =>
-//                             $job->id,
-
-//                         'current_status' => [
-//                             'id' =>
-//                                 $job->status_id,
-
-//                             'name' =>
-//                                 $request->action,
-//                         ],
-//                     ]
-//                 ),
-//                 200
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Resolve Job Source
-//         |--------------------------------------------------------------------------
-//         |
-//         | Mapping exists:
-//         | ats_posted_workassist_job
-//         |
-//         | Mapping absent:
-//         | ats_jobs_only
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $mapping =
-//             AtsJobMapping::query()
-//                 ->where(
-//                     'ats_job_id',
-//                     $job->id
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'sync_status',
-//                     'published'
-//                 )
-//                 ->whereNotNull(
-//                     'external_job_id'
-//                 )
-//                 ->first();
-
-//         $jobSource =
-//             $mapping
-//                 ? 'ats_posted_workassist_job'
-//                 : 'ats_jobs_only';
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Update ATS Job
-//         |--------------------------------------------------------------------------
-//         |
-//         | status_id + admin_status_id always remain synchronized.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job->status_id =
-//             $targetStatusId;
-
-//         $job->admin_status_id =
-//             (int) $targetStatusId === 26 ? 31 : (int) $targetStatusId;
-
-//         $job->status_changed_by_id =
-//             $user->id;
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Publish Flag
-//         |--------------------------------------------------------------------------
-//         |
-//         | Active means live/published.
-//         |
-//         | Other status changes do not blindly force any old custom logic.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             $request->action ===
-//             'Active'
-//         ) {
-//             $job->is_published = 2;
-//         }
-
-//         if (
-//             in_array(
-//                 $request->action,
-//                 [
-//                     'Draft',
-//                     'Under Review',
-//                     'Rejected',
-//                     'Inactive',
-//                     'Expired',
-//                 ],
-//                 true
-//             )
-//         ) {
-//             $job->is_published = 0;
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Status Change / Approval Time
-//         |--------------------------------------------------------------------------
-//         |
-//         | Exact India current time.
-//         |
-//         | Example:
-//         | Approve at 02:30 PM
-//         | => 2026-08-29 14:30:00
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $changedAt =
-//             Carbon::now(
-//                 'Asia/Kolkata'
-//             )->format(
-//                 'Y-m-d H:i:s'
-//             );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Keep Existing Job Update Flow
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($request->action === 'Active') {
-//             $job->approved_date = $changedAt;
-//             $job->rejected_date = null;
-//             $job->read_at_by_admin = $changedAt;
-//         }
-
-//         if ($request->action === 'Rejected') {
-//             $job->admin_status_id = 28;
-//             $job->approved_date = null;
-//             $job->rejected_date = $changedAt;
-//             $job->read_at_by_admin = $changedAt;
-//         }
-
-//         // Ensure approval/rejection dates are mutually exclusive for every target status.
-//         if ((int) $job->status_id === 28) {
-//             $job->approved_date = null;
-//             $job->rejected_date = $job->rejected_date ?: $changedAt;
-//         } else {
-//             $job->approved_date = $job->approved_date ?: $changedAt;
-//             $job->rejected_date = null;
-//         }
-
-//         $job->updated_at =
-//             $changedAt;
-
-//         $job->save();
-
-//         if ($request->action === 'Rejected') {
-//             \App\Models\JobChecklistRemark::updateOrCreate(
-//                 ['ats_job_id' => $job->id],
-//                 ['remark' => $request->remark]
-//             );
-//         }
-
-//         if ($request->action === 'Active') {
-//             \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-//         }
-
-//         // Non-rejected statuses must not retain rejection remarks.
-//         if ((int) $job->status_id !== 28 && $request->action !== 'Active') {
-//             \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS Posted Workassist Job
-//         |--------------------------------------------------------------------------
-//         |
-//         | Update Workassist after saving ATS inside the transaction.
-//         |
-//         | If Workassist fails:
-//         | ATS local changes will be rolled back.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($mapping) {
-//             $approverWorkassistMapping =
-//                 AtsUserRecruiterMapping::query()
-//                     ->where(
-//                         'organization_id',
-//                         $user->organization_id
-//                     )
-//                     ->where(
-//                         'ats_user_id',
-//                         $user->id
-//                     )
-//                     ->where(
-//                         'external_platform',
-//                         'workassist'
-//                     )
-//                     ->where(
-//                         'is_active',
-//                         true
-//                     )
-//                     ->whereNotNull(
-//                         'external_recruiter_id'
-//                     )
-//                     ->first();
-
-//             if (! $approverWorkassistMapping) {
-//                 DB::rollBack();
-
-//                 return response()->json(
-//                     data_res(
-//                         422,
-//                         'Workassist mapping not found for the approving user.',
-//                         null
-//                     ),
-//                     422
-//                 );
-//             }
-
-//             $workassistResponse =
-//                 Http::connectTimeout(5)
-//                     ->timeout(15)
-//                     ->withHeaders([
-//                         'authkey' =>
-//                             env(
-//                                 'WORKASSIST_ATS_AUTH_KEY',
-//                                 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
-//                             ),
-
-//                         'Accept' =>
-//                             'application/json',
-//                     ])
-//                     ->post(
-//                         rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job/approval-status-change',
-//                         [
-//                             'external_job_id' =>
-//                                 $mapping
-//                                     ->external_job_id,
-
-//                             /*
-//                              * Exact same status name.
-//                              */
-
-//                             'action' =>
-//                                 $request->action,
-
-//                             'status_changed_by_id' =>
-//                                 (int) $approverWorkassistMapping
-//                                     ->external_recruiter_id,
-
-//                             ...(
-//                                 $request->action ===
-//                                 'Rejected'
-//                                     ? [
-//                                         'remark' =>
-//                                             $request->remark,
-//                                     ]
-//                                     : []
-//                             ),
-//                         ]
-//                     );
-
-//             $workassistData =
-//                 $workassistResponse
-//                     ->json();
-
-//             if (
-//                 ! $workassistResponse
-//                     ->successful()
-//                 ||
-//                 (int)
-//                 (
-//                     $workassistData[
-//                         'status'
-//                     ]
-//                     ?? 0
-//                 )
-//                 !==
-//                 200
-//             ) {
-//                 DB::rollBack();
-
-//                 Log::error(
-//                     'Workassist job status change failed.',
-//                     [
-//                         'ats_job_id' =>
-//                             $job->id,
-
-//                         'external_job_id' =>
-//                             $mapping
-//                                 ->external_job_id,
-
-//                         'action' =>
-//                             $request->action,
-
-//                         'response' =>
-//                             $workassistData,
-//                     ]
-//                 );
-
-//                 return response()->json(
-//                     data_res(
-//                         422,
-//                         'Unable to update job status on Workassist.',
-//                         [
-//                             'job_id' =>
-//                                 $job->id,
-
-//                             'external_job_id' =>
-//                                 $mapping
-//                                     ->external_job_id,
-
-//                             'action' =>
-//                                 $request->action,
-
-//                             'workassist_response' =>
-//                                 $workassistData,
-//                         ]
-//                     ),
-//                     422
-//                 );
-//             }
-//         }
-
-
-
-//         $auditChangedFields = [];
-
-//         if (
-//             (int) $auditOldStatusId !==
-//             (int) $job->status_id
-//         ) {
-//             $auditChangedFields['status_id'] = [
-//                 'old' => $auditOldStatusId,
-//                 'new' => $job->status_id,
-//             ];
-//         }
-
-//         if (
-//             (int) $auditOldAdminStatusId !==
-//             (int) $job->admin_status_id
-//         ) {
-//             $auditChangedFields['admin_status_id'] = [
-//                 'old' => $auditOldAdminStatusId,
-//                 'new' => $job->admin_status_id,
-//             ];
-//         }
-
-//         if (
-//             (int) $auditOldIsPublished !==
-//             (int) $job->is_published
-//         ) {
-//             $auditChangedFields['is_published'] = [
-//                 'old' => $auditOldIsPublished,
-//                 'new' => $job->is_published,
-//             ];
-//         }
-
-//         if (! empty($auditChangedFields)) {
-//             AuditLogService::log(
-//                 module: 'job_approvals',
-//                 entityType: 'job_approval',
-//                 entityId: $job->id,
-//                 action: 'updated',
-//                 actor: $user,
-//                 data: [
-//                     'approval' => [
-//                         'job_id' => $job->id,
-//                         'job_source' => $jobSource,
-//                         'external_job_id' => $mapping
-//                             ? $mapping->external_job_id
-//                             : null,
-//                         'action' => $request->action,
-//                         'remark' => $request->action === 'Rejected'
-//                             ? $request->remark
-//                             : null,
-//                     ],
-//                     'changed_fields' => $auditChangedFields,
-//                 ],
-//                 organizationId: $user->organization_id ?? 1
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Commit
-//         |--------------------------------------------------------------------------
-//         */
-
-//         DB::commit();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Job Approval Notification
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $jobApprovalNotificationUserIds =
-//             AtsJobInternalRecruiterResponsibility::query()
-//                 ->where(
-//                     'job_basic_detail_id',
-//                     $job->id
-//                 )
-//                 ->where(
-//                     'job_approval',
-//                     true
-//                 )
-//                 ->pluck(
-//                     'user_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($userId) =>
-//                         (int) $userId
-//                 );
-
-//         $superAdminUserIds =
-//             User::query()
-//                 ->where(
-//                     'organization_id',
-//                     $user->organization_id
-//                     ?? 1
-//                 )
-//                 ->role(
-//                     'super-admin'
-//                 )
-//                 ->pluck(
-//                     'id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($userId) =>
-//                         (int) $userId
-//                 );
-
-//         $jobApprovalNotificationUserIds =
-//             $jobApprovalNotificationUserIds
-//                 ->merge(
-//                     $superAdminUserIds
-//                 )
-//                 ->push((int) $job->recruiter_id)
-//                 ->filter(
-//                     fn ($userId) =>
-//                         (int) $userId > 0
-//                         && (int) $userId
-//                         !==
-//                         (int) $user->id
-//                 )
-//                 ->unique()
-//                 ->values()
-//                 ->all();
-
-//         if (
-//             ! empty(
-//                 $jobApprovalNotificationUserIds
-//             )
-//         ) {
-//             AtsNotificationService::sendToUsers(
-//                 userIds:
-//                     $jobApprovalNotificationUserIds,
-
-//                 module:
-//                     'approvals',
-
-//                 process:
-//                     'job_approval',
-
-//                 type:
-//                     'job_status_changed',
-
-//                 title:
-//                     'Job Status Changed',
-
-//                 message:
-//                     'Job "' .
-//                     $job->job_title .
-//                     '" status has been changed to ' .
-//                     $request->action .
-//                     '.',
-
-//                 entityType:
-//                     'job',
-
-//                 entityId:
-//                     (int) $job->id,
-
-//                 data: [
-//                     'job_id' =>
-//                         (int) $job->id,
-
-//                     'ats_job_id' =>
-//                         (int) $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? (int) $mapping->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'job_title' =>
-//                         $job->job_title,
-
-//                     'action' =>
-//                         $request->action,
-
-//                     'status_id' =>
-//                         (int) $job->status_id,
-
-//                     'changed_by' => [
-//                         'id' =>
-//                             (int) $user->id,
-
-//                         'name' =>
-//                             trim(
-//                                 ($user->first_name ?? '') .
-//                                 ' ' .
-//                                 ($user->last_name ?? '')
-//                             ),
-
-//                         'email' =>
-//                             $user->email,
-//                     ],
-
-//                     'remark' =>
-//                         $request->action === 'Rejected'
-//                             ? $request->remark
-//                             : null,
-//                 ],
-
-//                 redirectData: [
-//                     'module' =>
-//                         'approvals',
-
-//                     'screen' =>
-//                         'job_approval',
-
-//                     'job_id' =>
-//                         (int) $job->id,
-
-//                     'ats_job_id' =>
-//                         (int) $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? (int) $mapping->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'tab' =>
-//                         'job_approval',
-//                 ],
-
-//                 organizationId:
-//                     $user->organization_id
-//                     ?? 1,
-
-//                 createdBy:
-//                     (int) $user->id
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Load Fresh Status
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job->load(
-//             'status:id,name,short_code'
-//         );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Response
-//         |--------------------------------------------------------------------------
-//         */
-
-//         return response()->json(
-//             data_res(
-//                 200,
-//                 'Job status changed to ' .
-//                 $request->action .
-//                 ' successfully.',
-//                 [
-//                     'job_id' =>
-//                         $job->id,
-
-//                     'ats_job_id' =>
-//                         $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? $mapping
-//                                 ->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'action' =>
-//                         $request->action,
-
-//                     'previous_status_id' =>
-//                         $job->getOriginal(
-//                             'status_id'
-//                         ),
-
-//                     'status' => [
-//                         'id' =>
-//                             $job->status_id,
-
-//                         'name' =>
-//                             $job->status
-//                                 ? $job
-//                                     ->status
-//                                     ->name
-//                                 : $request
-//                                     ->action,
-
-//                         'short_code' =>
-//                             $job->status
-//                                 ? $job
-//                                     ->status
-//                                     ->short_code
-//                                 : null,
-//                     ],
-
-//                     'admin_status_id' =>
-//                         $job
-//                             ->admin_status_id,
-
-//                     'is_published' =>
-//                         $job
-//                             ->is_published,
-
-//                     'changed_by' => [
-//                         'id' =>
-//                             $user->id,
-
-//                         'name' =>
-//                             trim(
-//                                 ($user->first_name ?? '') .
-//                                 ' ' .
-//                                 ($user->last_name ?? '')
-//                             ),
-
-//                         'email' =>
-//                             $user->email,
-
-//                         'is_super_admin' =>
-//                             $isSuperAdmin,
-//                     ],
-
-//                     /*
-//                     |--------------------------------------------------------------------------
-//                     | Correct India Time
-//                     |--------------------------------------------------------------------------
-//                     */
-
-//                     'changed_at' =>
-//                         $changedAt,
-//                 ]
-//             ),
-//             200
-//         );
-
-//     } catch (\Throwable $e) {
-//         DB::rollBack();
-
-//         Log::error(
-//             'Job approval status change error: ' .
-//             $e->getMessage(),
-//             [
-//                 'job_id' =>
-//                     $jobId,
-
-//                 'action' =>
-//                     $request->action
-//                     ?? null,
-
-//                 'line' =>
-//                     $e->getLine(),
-
-//                 'file' =>
-//                     $e->getFile(),
-//             ]
-//         );
-
-//         return response()->json(
-//             data_res(
-//                 500,
-//                 'Oops! Something went wrong. Please try again later.',
-//                 [
-//                     'error' =>
-//                         $e->getMessage(),
-//                 ]
-//             ),
-//             500
-//         );
-//     }
-// }
-
-
-
-
-// public function changeJobApprovalStatus(
-//     Request $request,
-//     $jobId
-// ) {
-//     DB::beginTransaction();
-
-//     try {
-//         $user = $request->user();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Super Admin
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $isSuperAdmin =
-//             (int) $user->id === 1
-//             ||
-//             $user->hasRole('super-admin');
-
-//         $hasJobApprovalModulePermission =
-//             $user->can('approvals.job_approval');
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Exact Job Status Mapping
-//         |--------------------------------------------------------------------------
-//         |
-//         | These names are exactly same as ats_master_statuses.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $statusMap = [
-//             'Draft' => 24,
-//             'Under Review' => 25,
-//             'Active' => 26,
-//             'Rejected' => 28,
-//             'Inactive' => 29,
-//             'Expired' => 30,
-//             'Approved' => 31,
-//             'Repost' => 32,
-//         ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Validation
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $validator =
-//             Validator::make(
-//                 array_merge(
-//                     $request->all(),
-//                     [
-//                         'job_id' =>
-//                             $jobId,
-//                     ]
-//                 ),
-//                 [
-//                     'job_id' => [
-//                         'required',
-//                         'integer',
-//                         'exists:ats_job_basic_details,id',
-//                     ],
-
-//                     'action' => [
-//                         'required',
-//                         'string',
-//                         Rule::in(
-//                             array_keys(
-//                                 $statusMap
-//                             )
-//                         ),
-//                     ],
-
-//                     'remark' => [
-//                         Rule::requiredIf(
-//                             fn () =>
-//                                 $request->action ===
-//                                 'Rejected'
-//                         ),
-//                         'nullable',
-//                         'string',
-//                     ],
-//                 ]
-//             );
-
-//         if ($validator->fails()) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     201,
-//                     Config::get(
-//                         'api_messages.invalid'
-//                     ),
-//                     $validator->errors()
-//                 ),
-//                 201
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Target Status
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $targetStatusId =
-//             $statusMap[
-//                 $request->action
-//             ];
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Get ATS Job
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job =
-//             JobBasicDetail::query()
-//                 ->with([
-//                     'companyDetail',
-
-//                     'visibilityUsers:id',
-
-//                     'internalRecruiterResponsibilities',
-//                 ])
-//                 ->where(
-//                     'id',
-//                     $jobId
-//                 )
-//                 ->lockForUpdate()
-//                 ->first();
-
-//         if (! $job) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     404,
-//                     'Job not found.',
-//                     null
-//                 ),
-//                 404
-//             );
-//         }
-
-//         $auditOldStatusId =
-//             $job->status_id;
-
-//         $auditOldAdminStatusId =
-//             $job->admin_status_id;
-
-//         $auditOldIsPublished =
-//             $job->is_published;
-
-//         // The row is locked above, so competing reviewers cannot claim it simultaneously.
-//         if (! $isSuperAdmin) {
-//             if ((int) $job->recruiter_id === (int) $user->id) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'You cannot change approval status of a job created by you.', null), 403);
-//             }
-
-//             $hasJobApprovalPermission = $job->internalRecruiterResponsibilities->contains(
-//                 fn ($responsibility) => (int) $responsibility->user_id === (int) $user->id
-//                     && (bool) $responsibility->job_approval
-//             );
-
-//             if (! $hasJobApprovalPermission) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'You do not have job approval permission for this job.', null), 403);
-//             }
-
-//             $reviewerId = (int) $job->status_changed_by_id;
-//             $hasStarted = $reviewerId > 0 && $reviewerId !== (int) $job->recruiter_id;
-//             if ($hasStarted && $reviewerId !== (int) $user->id) {
-//                 DB::rollBack();
-//                 return response()->json(data_res(403, 'Only the existing reviewer or Super Admin can change the approval status of this job.', null), 403);
-//             }
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Same Status Check
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             (int) $job->status_id
-//             ===
-//             (int) $targetStatusId
-//         ) {
-//             DB::rollBack();
-
-//             return response()->json(
-//                 data_res(
-//                     200,
-//                     'Job is already in ' .
-//                     $request->action .
-//                     ' status.',
-//                     [
-//                         'job_id' =>
-//                             $job->id,
-
-//                         'current_status' => [
-//                             'id' =>
-//                                 $job->status_id,
-
-//                             'name' =>
-//                                 $request->action,
-//                         ],
-//                     ]
-//                 ),
-//                 200
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Resolve Job Source
-//         |--------------------------------------------------------------------------
-//         |
-//         | Mapping exists:
-//         | ats_posted_workassist_job
-//         |
-//         | Mapping absent:
-//         | ats_jobs_only
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $mapping =
-//             AtsJobMapping::query()
-//                 ->where(
-//                     'ats_job_id',
-//                     $job->id
-//                 )
-//                 ->where(
-//                     'external_platform',
-//                     'workassist'
-//                 )
-//                 ->where(
-//                     'sync_status',
-//                     'published'
-//                 )
-//                 ->whereNotNull(
-//                     'external_job_id'
-//                 )
-//                 ->first();
-
-//         $jobSource =
-//             $mapping
-//                 ? 'ats_posted_workassist_job'
-//                 : 'ats_jobs_only';
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Update ATS Job
-//         |--------------------------------------------------------------------------
-//         |
-//         | status_id + admin_status_id always remain synchronized.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job->status_id =
-//             $targetStatusId;
-
-//         $job->admin_status_id =
-//             (int) $targetStatusId === 26 ? 31 : (int) $targetStatusId;
-
-//         $job->status_changed_by_id =
-//             $user->id;
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Publish Flag
-//         |--------------------------------------------------------------------------
-//         |
-//         | Active means live/published.
-//         |
-//         | Other status changes do not blindly force any old custom logic.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if (
-//             $request->action ===
-//             'Active'
-//         ) {
-//             $job->is_published = 2;
-//         }
-
-//         if (
-//             in_array(
-//                 $request->action,
-//                 [
-//                     'Draft',
-//                     'Under Review',
-//                     'Rejected',
-//                     'Inactive',
-//                     'Expired',
-//                 ],
-//                 true
-//             )
-//         ) {
-//             $job->is_published = 0;
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Status Change / Approval Time
-//         |--------------------------------------------------------------------------
-//         |
-//         | Exact India current time.
-//         |
-//         | Example:
-//         | Approve at 02:30 PM
-//         | => 2026-08-29 14:30:00
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $changedAt =
-//             Carbon::now(
-//                 'Asia/Kolkata'
-//             )->format(
-//                 'Y-m-d H:i:s'
-//             );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Keep Existing Job Update Flow
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($request->action === 'Active') {
-//             $job->approved_date = $changedAt;
-//             $job->rejected_date = null;
-//             $job->read_at_by_admin = $changedAt;
-//         }
-
-//         if ($request->action === 'Rejected') {
-//             $job->admin_status_id = 28;
-//             $job->approved_date = null;
-//             $job->rejected_date = $changedAt;
-//             $job->read_at_by_admin = $changedAt;
-//         }
-
-//         // Ensure approval/rejection dates are mutually exclusive for every target status.
-//         if ((int) $job->status_id === 28) {
-//             $job->approved_date = null;
-//             $job->rejected_date = $job->rejected_date ?: $changedAt;
-//         } else {
-//             $job->approved_date = $job->approved_date ?: $changedAt;
-//             $job->rejected_date = null;
-//         }
-
-//         $job->updated_at =
-//             $changedAt;
-
-//         $job->save();
-
-//         if ($request->action === 'Rejected') {
-//             \App\Models\JobChecklistRemark::updateOrCreate(
-//                 ['ats_job_id' => $job->id],
-//                 ['remark' => $request->remark]
-//             );
-//         }
-
-//         if ($request->action === 'Active') {
-//             \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-//         }
-
-//         // Non-rejected statuses must not retain rejection remarks.
-//         if ((int) $job->status_id !== 28 && $request->action !== 'Active') {
-//             \App\Models\JobChecklistRemark::where('ats_job_id', $job->id)->delete();
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | ATS Posted Workassist Job
-//         |--------------------------------------------------------------------------
-//         |
-//         | Update Workassist after saving ATS inside the transaction.
-//         |
-//         | If Workassist fails:
-//         | ATS local changes will be rolled back.
-//         |--------------------------------------------------------------------------
-//         */
-
-//         if ($mapping) {
-//             $approverWorkassistMapping =
-//                 AtsUserRecruiterMapping::query()
-//                     ->where(
-//                         'organization_id',
-//                         $user->organization_id
-//                     )
-//                     ->where(
-//                         'ats_user_id',
-//                         $user->id
-//                     )
-//                     ->where(
-//                         'external_platform',
-//                         'workassist'
-//                     )
-//                     ->where(
-//                         'is_active',
-//                         true
-//                     )
-//                     ->whereNotNull(
-//                         'external_recruiter_id'
-//                     )
-//                     ->first();
-
-//             if (! $approverWorkassistMapping) {
-//                 DB::rollBack();
-
-//                 return response()->json(
-//                     data_res(
-//                         422,
-//                         'Workassist mapping not found for the approving user.',
-//                         null
-//                     ),
-//                     422
-//                 );
-//             }
-
-//             $workassistResponse =
-//                 Http::connectTimeout(5)
-//                     ->timeout(15)
-//                     ->withHeaders([
-//                         'authkey' =>
-//                             env(
-//                                 'WORKASSIST_ATS_AUTH_KEY',
-//                                 'yPehu2u7yBe9eguuyAeAugeHaQynuRuyuvyp'
-//                             ),
-
-//                         'Accept' =>
-//                             'application/json',
-//                     ])
-//                     ->post(
-//                         rtrim(env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job/approval-status-change',
-//                         [
-//                             'external_job_id' =>
-//                                 $mapping
-//                                     ->external_job_id,
-
-//                             /*
-//                              * Exact same status name.
-//                              */
-
-//                             'action' =>
-//                                 $request->action,
-
-//                             'status_changed_by_id' =>
-//                                 (int) $approverWorkassistMapping
-//                                     ->external_recruiter_id,
-
-//                             ...(
-//                                 $request->action ===
-//                                 'Rejected'
-//                                     ? [
-//                                         'remark' =>
-//                                             $request->remark,
-//                                     ]
-//                                     : []
-//                             ),
-//                         ]
-//                     );
-
-//             $workassistData =
-//                 $workassistResponse
-//                     ->json();
-
-//             if (
-//                 ! $workassistResponse
-//                     ->successful()
-//                 ||
-//                 (int)
-//                 (
-//                     $workassistData[
-//                         'status'
-//                     ]
-//                     ?? 0
-//                 )
-//                 !==
-//                 200
-//             ) {
-//                 DB::rollBack();
-
-//                 Log::error(
-//                     'Workassist job status change failed.',
-//                     [
-//                         'ats_job_id' =>
-//                             $job->id,
-
-//                         'external_job_id' =>
-//                             $mapping
-//                                 ->external_job_id,
-
-//                         'action' =>
-//                             $request->action,
-
-//                         'response' =>
-//                             $workassistData,
-//                     ]
-//                 );
-
-//                 return response()->json(
-//                     data_res(
-//                         422,
-//                         'Unable to update job status on Workassist.',
-//                         [
-//                             'job_id' =>
-//                                 $job->id,
-
-//                             'external_job_id' =>
-//                                 $mapping
-//                                     ->external_job_id,
-
-//                             'action' =>
-//                                 $request->action,
-
-//                             'workassist_response' =>
-//                                 $workassistData,
-//                         ]
-//                     ),
-//                     422
-//                 );
-//             }
-//         }
-
-
-
-//         $auditChangedFields = [];
-
-//         if (
-//             (int) $auditOldStatusId !==
-//             (int) $job->status_id
-//         ) {
-//             $auditChangedFields['status_id'] = [
-//                 'old' => $auditOldStatusId,
-//                 'new' => $job->status_id,
-//             ];
-//         }
-
-//         if (
-//             (int) $auditOldAdminStatusId !==
-//             (int) $job->admin_status_id
-//         ) {
-//             $auditChangedFields['admin_status_id'] = [
-//                 'old' => $auditOldAdminStatusId,
-//                 'new' => $job->admin_status_id,
-//             ];
-//         }
-
-//         if (
-//             (int) $auditOldIsPublished !==
-//             (int) $job->is_published
-//         ) {
-//             $auditChangedFields['is_published'] = [
-//                 'old' => $auditOldIsPublished,
-//                 'new' => $job->is_published,
-//             ];
-//         }
-
-//         if (! empty($auditChangedFields)) {
-//             AuditLogService::log(
-//                 module: 'job_approvals',
-//                 entityType: 'job_approval',
-//                 entityId: $job->id,
-//                 action: 'updated',
-//                 actor: $user,
-//                 data: [
-//                     'approval' => [
-//                         'job_id' => $job->id,
-//                         'job_source' => $jobSource,
-//                         'external_job_id' => $mapping
-//                             ? $mapping->external_job_id
-//                             : null,
-//                         'action' => $request->action,
-//                         'remark' => $request->action === 'Rejected'
-//                             ? $request->remark
-//                             : null,
-//                     ],
-//                     'changed_fields' => $auditChangedFields,
-//                 ],
-//                 organizationId: $user->organization_id ?? 1
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Commit
-//         |--------------------------------------------------------------------------
-//         */
-
-//         DB::commit();
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Job Approval Notification
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $jobApprovalNotificationUserIds =
-//             AtsJobInternalRecruiterResponsibility::query()
-//                 ->where(
-//                     'job_basic_detail_id',
-//                     $job->id
-//                 )
-//                 ->where(
-//                     'job_approval',
-//                     true
-//                 )
-//                 ->pluck(
-//                     'user_id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($userId) =>
-//                         (int) $userId
-//                 );
-
-//         $superAdminUserIds =
-//             User::query()
-//                 ->where(
-//                     'organization_id',
-//                     $user->organization_id
-//                     ?? 1
-//                 )
-//                 ->role(
-//                     'super-admin'
-//                 )
-//                 ->pluck(
-//                     'id'
-//                 )
-//                 ->filter()
-//                 ->map(
-//                     fn ($userId) =>
-//                         (int) $userId
-//                 );
-
-//         $jobApprovalNotificationUserIds =
-//             $jobApprovalNotificationUserIds
-//                 ->merge(
-//                     $superAdminUserIds
-//                 )
-//                 ->filter(
-//                     fn ($userId) =>
-//                         (int) $userId
-//                         !==
-//                         (int) $user->id
-//                 )
-//                 ->unique()
-//                 ->values()
-//                 ->all();
-
-//         if (
-//             ! empty(
-//                 $jobApprovalNotificationUserIds
-//             )
-//         ) {
-//             AtsNotificationService::sendToUsers(
-//                 userIds:
-//                     $jobApprovalNotificationUserIds,
-
-//                 module:
-//                     'approvals',
-
-//                 process:
-//                     'job_approval',
-
-//                 type:
-//                     'job_status_changed',
-
-//                 title:
-//                     'Job Status Changed',
-
-//                 message:
-//                     'Job "' .
-//                     $job->job_title .
-//                     '" status has been changed to ' .
-//                     $request->action .
-//                     '.',
-
-//                 entityType:
-//                     'job',
-
-//                 entityId:
-//                     (int) $job->id,
-
-//                 data: [
-//                     'job_id' =>
-//                         (int) $job->id,
-
-//                     'ats_job_id' =>
-//                         (int) $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? (int) $mapping->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'job_title' =>
-//                         $job->job_title,
-
-//                     'action' =>
-//                         $request->action,
-
-//                     'status_id' =>
-//                         (int) $job->status_id,
-
-//                     'changed_by' => [
-//                         'id' =>
-//                             (int) $user->id,
-
-//                         'name' =>
-//                             trim(
-//                                 ($user->first_name ?? '') .
-//                                 ' ' .
-//                                 ($user->last_name ?? '')
-//                             ),
-
-//                         'email' =>
-//                             $user->email,
-//                     ],
-
-//                     'remark' =>
-//                         $request->action === 'Rejected'
-//                             ? $request->remark
-//                             : null,
-//                 ],
-
-//                 redirectData: [
-//                     'module' =>
-//                         'approvals',
-
-//                     'screen' =>
-//                         'job_approval',
-
-//                     'job_id' =>
-//                         (int) $job->id,
-
-//                     'ats_job_id' =>
-//                         (int) $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? (int) $mapping->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'tab' =>
-//                         'job_approval',
-//                 ],
-
-//                 organizationId:
-//                     $user->organization_id
-//                     ?? 1,
-
-//                 createdBy:
-//                     (int) $user->id
-//             );
-//         }
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Load Fresh Status
-//         |--------------------------------------------------------------------------
-//         */
-
-//         $job->load(
-//             'status:id,name,short_code'
-//         );
-
-//         /*
-//         |--------------------------------------------------------------------------
-//         | Response
-//         |--------------------------------------------------------------------------
-//         */
-
-//         return response()->json(
-//             data_res(
-//                 200,
-//                 'Job status changed to ' .
-//                 $request->action .
-//                 ' successfully.',
-//                 [
-//                     'job_id' =>
-//                         $job->id,
-
-//                     'ats_job_id' =>
-//                         $job->id,
-
-//                     'workassist_job_id' =>
-//                         $mapping
-//                             ? $mapping
-//                                 ->external_job_id
-//                             : null,
-
-//                     'job_source' =>
-//                         $jobSource,
-
-//                     'action' =>
-//                         $request->action,
-
-//                     'previous_status_id' =>
-//                         $job->getOriginal(
-//                             'status_id'
-//                         ),
-
-//                     'status' => [
-//                         'id' =>
-//                             $job->status_id,
-
-//                         'name' =>
-//                             $job->status
-//                                 ? $job
-//                                     ->status
-//                                     ->name
-//                                 : $request
-//                                     ->action,
-
-//                         'short_code' =>
-//                             $job->status
-//                                 ? $job
-//                                     ->status
-//                                     ->short_code
-//                                 : null,
-//                     ],
-
-//                     'admin_status_id' =>
-//                         $job
-//                             ->admin_status_id,
-
-//                     'is_published' =>
-//                         $job
-//                             ->is_published,
-
-//                     'changed_by' => [
-//                         'id' =>
-//                             $user->id,
-
-//                         'name' =>
-//                             trim(
-//                                 ($user->first_name ?? '') .
-//                                 ' ' .
-//                                 ($user->last_name ?? '')
-//                             ),
-
-//                         'email' =>
-//                             $user->email,
-
-//                         'is_super_admin' =>
-//                             $isSuperAdmin,
-//                     ],
-
-//                     /*
-//                     |--------------------------------------------------------------------------
-//                     | Correct India Time
-//                     |--------------------------------------------------------------------------
-//                     */
-
-//                     'changed_at' =>
-//                         $changedAt,
-//                 ]
-//             ),
-//             200
-//         );
-
-//     } catch (\Throwable $e) {
-//         DB::rollBack();
-
-//         Log::error(
-//             'Job approval status change error: ' .
-//             $e->getMessage(),
-//             [
-//                 'job_id' =>
-//                     $jobId,
-
-//                 'action' =>
-//                     $request->action
-//                     ?? null,
-
-//                 'line' =>
-//                     $e->getLine(),
-
-//                 'file' =>
-//                     $e->getFile(),
-//             ]
-//         );
-
-//         return response()->json(
-//             data_res(
-//                 500,
-//                 'Oops! Something went wrong. Please try again later.',
-//                 [
-//                     'error' =>
-//                         $e->getMessage(),
-//                 ]
-//             ),
-//             500
-//         );
-//     }
-// }
-
-
-
+public function destroy(
+    Request $request,
+    $approvalId
+) {
+    DB::beginTransaction();
+
+    try {
+        $user =
+            $request->user();
+
+        $organizationId =
+            $user->organization_id
+            ?? 1;
+
+        /*
+        |--------------------------------------------------------------------------
+        | Super Admin
+        |--------------------------------------------------------------------------
+        */
+
+        $isSuperAdmin =
+            (int) $user->id === 1
+            ||
+            $user->hasRole(
+                'super-admin'
+            );
+
+        /*
+        |--------------------------------------------------------------------------
+        | CV Approval
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval =
+            AtsCandidateCvApproval::query()
+                ->where(
+                    'id',
+                    $approvalId
+                )
+                ->where(
+                    'organization_id',
+                    $organizationId
+                )
+                ->lockForUpdate()
+                ->first();
+
+        if (! $cvApproval) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    404,
+                    'CV approval request not found.',
+                    [
+                        'cv_approval_id' =>
+                            $approvalId,
+                    ]
+                ),
+                404
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Job
+        |--------------------------------------------------------------------------
+        */
+
+        $job =
+            JobBasicDetail::query()
+                ->where(
+                    'id',
+                    $cvApproval->job_id
+                )
+                ->first();
+
+        if (! $job) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    404,
+                    'Job associated with this CV approval request was not found.',
+                    [
+                        'cv_approval_id' =>
+                            $cvApproval->id,
+
+                        'job_id' =>
+                            $cvApproval->job_id,
+                    ]
+                ),
+                404
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Permission
+        |--------------------------------------------------------------------------
+        |
+        | CV approval request can be removed only by:
+        |
+        | 1. Super Admin
+        | 2. Job Creator
+        |--------------------------------------------------------------------------
+        */
+
+        $isJobCreator =
+            (int) $job->recruiter_id ===
+            (int) $user->id;
+
+        if (
+            ! $isSuperAdmin
+            &&
+            ! $isJobCreator
+        ) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    403,
+                    'You are not authorized to remove this CV approval request. Only the job creator or Super Admin can perform this action.',
+                    [
+                        'cv_approval_id' =>
+                            $cvApproval->id,
+
+                        'job_id' =>
+                            $job->id,
+
+                        'job_title' =>
+                            $job->job_title,
+
+                        'is_job_creator' =>
+                            false,
+
+                        'is_super_admin' =>
+                            false,
+                    ]
+                ),
+                403
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Only Pending Request Can Be Removed
+        |--------------------------------------------------------------------------
+        |
+        | Approved / Rejected rows are approval history.
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            $cvApproval->status !==
+            'Pending'
+        ) {
+            DB::rollBack();
+
+            return response()->json(
+                data_res(
+                    422,
+                    'Only pending CV approval requests can be removed.',
+                    [
+                        'cv_approval_id' =>
+                            $cvApproval->id,
+
+                        'current_status' =>
+                            $cvApproval->status,
+
+                        'job_id' =>
+                            $cvApproval->job_id,
+
+                        'candidate_source' =>
+                            $cvApproval->candidate_source,
+
+                        'candidate_id' =>
+                            $cvApproval->candidate_id,
+
+                        'external_candidate_id' =>
+                            $cvApproval->external_candidate_id,
+                    ]
+                ),
+                422
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Keep Response Data Before Delete
+        |--------------------------------------------------------------------------
+        */
+
+        $deletedData = [
+            'cv_approval_id' =>
+                $cvApproval->id,
+
+            'status' =>
+                $cvApproval->status,
+
+            'job' => [
+                'job_id' =>
+                    $job->id,
+
+                'job_title' =>
+                    $job->job_title,
+
+                'job_source' =>
+                    $cvApproval->job_source,
+
+                'external_job_id' =>
+                    $cvApproval->external_job_id,
+            ],
+
+            'candidate' => [
+                'candidate_source' =>
+                    $cvApproval->candidate_source,
+
+                'candidate_id' =>
+                    $cvApproval->candidate_id,
+
+                'external_candidate_id' =>
+                    $cvApproval->external_candidate_id,
+            ],
+
+            'removed_by' => [
+                'id' =>
+                    $user->id,
+
+                'name' =>
+                    trim(
+                        ($user->first_name ?? '') .
+                        ' ' .
+                        ($user->last_name ?? '')
+                    ),
+
+                'email' =>
+                    $user->email,
+
+                'is_super_admin' =>
+                    $isSuperAdmin,
+
+                'is_job_creator' =>
+                    $isJobCreator,
+            ],
+        ];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Delete Pending CV Approval Request
+        |--------------------------------------------------------------------------
+        */
+
+      app(CandidateApplicationService::class)
+    ->removePendingCv($cvApproval);
+
+$cvApproval->delete();
+
+        AuditLogService::log(
+            module: 'cv_approvals',
+            entityType: 'cv_approval',
+            entityId: $deletedData['cv_approval_id'],
+            action: 'deleted',
+            actor: $user,
+            data: [
+                'cv_approval' => $deletedData,
+            ],
+            organizationId: $organizationId
+        );
+
+        DB::commit();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Response
+        |--------------------------------------------------------------------------
+        */
+
+        return response()->json(
+            data_res(
+                200,
+                'CV approval request removed successfully.',
+                $deletedData
+            ),
+            200
+        );
+
+    } catch (\Throwable $e) {
+        DB::rollBack();
+
+        Log::error(
+            'CV approval request remove error: ' .
+            $e->getMessage(),
+            [
+                'cv_approval_id' =>
+                    $approvalId,
+
+                'line' =>
+                    $e->getLine(),
+
+                'file' =>
+                    $e->getFile(),
+            ]
+        );
+
+        return response()->json(
+            data_res(
+                500,
+                Config::get(
+                    'api_messages.went_wrong'
+                ),
+                [
+                    'error' =>
+                        $e->getMessage(),
+                ]
+            ),
+            500
+        );
+    }
+}
 }

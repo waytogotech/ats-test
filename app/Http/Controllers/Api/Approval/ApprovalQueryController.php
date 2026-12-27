@@ -41,7 +41,9 @@ class ApprovalQueryController extends Controller
             'approval_type' => 'nullable|in:job,cv', 'approval_id' => 'nullable|integer|min:1',
             'job_id' => 'nullable|integer|min:1', 'status' => 'nullable|in:Open,In Progress,Closed',
             'search' => 'nullable|string|max:255', 'per_page' => 'nullable|integer|min:1|max:100',
-            'page' => 'nullable|integer|min:1',
+            'page' => 'nullable|integer|min:1','company_id' => 'nullable|integer|min:1',
+'location_id' => 'nullable|integer|min:1',
+'location' => 'nullable|string|max:255',
         ]);
     }
     private function myQueryPerson($person): ?array
@@ -210,6 +212,227 @@ private function myQueryWorkassistCandidates(
 
     return $candidates;
 }
+// START: Approval Query Dependent Master Helpers
+
+private function queryLocationIds(array $data): ?array
+{
+    if (! empty($data['location_id'])) {
+
+        return [
+            (int) $data['location_id'],
+        ];
+    }
+
+    if (empty($data['location'])) {
+        return null;
+    }
+
+    $locationQuery = \App\Models\Common\City::query();
+
+    // Preserve existing location text search logic.
+
+    $this->myQueryLocationFilter(
+        $locationQuery,
+        trim($data['location'])
+    );
+
+    return $locationQuery
+        ->pluck('id')
+        ->map(fn ($id) => (int) $id)
+        ->all();
+}
+
+
+private function queryDependentMasters(
+    $visibleQuery,
+    array $data,
+    ?array $locationIds
+): array {
+
+    /*
+    |--------------------------------------------------------------------------
+    | Jobs Having Visible Query Records
+    |--------------------------------------------------------------------------
+    */
+
+    $eligibleJobs = \App\Models\Job\JobBasicDetail::query()
+        ->whereIn(
+            'id',
+            (clone $visibleQuery)
+                ->reorder()
+                ->select('ats_approval_queries.job_id')
+                ->whereNotNull('ats_approval_queries.job_id')
+                ->distinct()
+        )
+        ->with([
+            'companyDetail:id,job_basic_detail_id,company_id',
+            'companyDetail.company:id,company_name',
+            'jobLocation:id,state_id,city_name',
+            'jobLocation.state:id,state_name',
+        ])
+        ->get([
+            'id',
+            'job_title',
+        ]);
+
+    /*
+    |--------------------------------------------------------------------------
+    | Company Master
+    |--------------------------------------------------------------------------
+    */
+
+    $companies = $eligibleJobs
+        ->map(function ($job) {
+
+            $company = $job->companyDetail?->company;
+
+            return [
+                'id' => $company?->id,
+                'name' => $company?->company_name,
+            ];
+        })
+        ->filter(
+            fn ($company) => ! empty($company['id'])
+        )
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Company-wise Eligible Jobs
+    |--------------------------------------------------------------------------
+    */
+
+    $locationMasterJobs = $eligibleJobs;
+
+    if (! empty($data['company_id'])) {
+
+        $companyId = (int) $data['company_id'];
+
+        $locationMasterJobs = $eligibleJobs
+            ->filter(function ($job) use ($companyId) {
+
+                return (int) data_get(
+                    $job,
+                    'companyDetail.company_id'
+                ) === $companyId;
+            })
+            ->values();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Location Master
+    |--------------------------------------------------------------------------
+    */
+
+    $locations = $locationMasterJobs
+        ->flatMap(fn ($job) => $job->jobLocation)
+        ->filter(
+            fn ($location) => ! empty($location->city_name)
+        )
+        ->map(function ($location) {
+
+            $stateName = $location->state?->state_name;
+
+            return [
+                'id' => (int) $location->id,
+
+                'name' => $stateName
+                    ? $location->city_name . '-' . $stateName
+                    : $location->city_name,
+            ];
+        })
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Company And Location-wise Job Master
+    |--------------------------------------------------------------------------
+    */
+
+    $jobTitleMasterJobs = $locationMasterJobs;
+
+    if ($locationIds !== null) {
+
+        $jobTitleMasterJobs = $locationMasterJobs
+            ->filter(function ($job) use ($locationIds) {
+
+                return $job->jobLocation->contains(
+                    fn ($location) => in_array(
+                        (int) $location->id,
+                        $locationIds,
+                        true
+                    )
+                );
+            })
+            ->values();
+    }
+
+    $jobs = $jobTitleMasterJobs
+        ->map(fn ($job) => [
+            'id' => (int) $job->id,
+            'name' => $job->job_title,
+        ])
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    return [
+        'companies' => $companies,
+        'locations' => $locations,
+        'jobs' => $jobs,
+    ];
+}
+
+
+private function applyQueryJobFilters(
+    $query,
+    array $data,
+    ?array $locationIds
+): void {
+
+    if (! empty($data['company_id'])) {
+
+        $companyId = (int) $data['company_id'];
+
+        $query->whereHas(
+            'job.companyDetail',
+            function ($company) use ($companyId) {
+
+                $company->where(
+                    'company_id',
+                    $companyId
+                );
+            }
+        );
+    }
+
+    if ($locationIds !== null) {
+
+        $query->whereHas(
+            'job.jobLocation',
+            function ($location) use ($locationIds) {
+
+                $location->whereKey($locationIds);
+            }
+        );
+    }
+}
+
+// END: Approval Query Dependent Master Helpers
 
     private function filtered(Request $request, array $data)
     {
@@ -221,6 +444,15 @@ private function myQueryWorkassistCandidates(
             $search = '%'.$data['search'].'%';
             $q->where(fn ($q) => $q->where('subject','like',$search)->orWhere('query_number','like',$search));
         }
+        // START: Company And Location Query Filters
+
+$this->applyQueryJobFilters(
+    $q,
+    $data,
+    $this->queryLocationIds($data)
+);
+
+// END: Company And Location Query Filters
         return $q;
     }
 
@@ -280,6 +512,8 @@ private function myQueryWorkassistCandidates(
         'job_id' => 'nullable|integer|min:1',
         'job_title' => 'nullable|string|max:255',
         'location' => 'nullable|string|max:255',
+        'company_id' => 'nullable|integer|min:1',
+'location_id' => 'nullable|integer|min:1',
 
         'candidate_id' => 'nullable|integer|min:1',
         'email' => 'nullable|string|max:255',
@@ -354,54 +588,7 @@ if ($selectedUserId !== null) {
         );
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Job ID
-    |--------------------------------------------------------------------------
-    */
-
-    if (! empty($data['job_id'])) {
-        $jobId = (int) $data['job_id'];
-
-        $query->where(function ($q) use ($jobId) {
-            $q->where('job_id', $jobId)
-                ->orWhere('external_job_id', $jobId);
-        });
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Job Title
-    |--------------------------------------------------------------------------
-    */
-
-    if (! empty($data['job_title'])) {
-        $query->whereHas('job', function ($q) use ($data) {
-            $q->where(
-                'job_title',
-                'like',
-                '%' . trim($data['job_title']) . '%'
-            );
-        });
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Job Location
-    |--------------------------------------------------------------------------
-    */
-
-    if (! empty($data['location'])) {
-        $location = trim($data['location']);
-
-        $query->whereHas(
-            'job.jobLocation',
-            function ($q) use ($location) {
-                $this->myQueryLocationFilter($q, $location);
-            }
-        );
-    }
-
+  
     /*
     |--------------------------------------------------------------------------
     | Candidate ID
@@ -465,6 +652,73 @@ if (! empty($data['to_date'])) {
     $remoteCandidates = collect();
 
     try {
+        // START: Permission-wise Query Dependent Masters
+
+$locationIds = $this->queryLocationIds($data);
+
+// Existing user visibility, approval type,
+// candidate ID and date filtered query.
+
+$dependentMasterQuery = clone $query;
+
+// Selected query status for master.
+// Existing summary calculation is not modified.
+
+if (
+    ! empty($data['status'])
+    && $data['status'] !== 'all'
+) {
+    $dependentMasterQuery->where(
+        'status',
+        $data['status']
+    );
+}
+
+$queryMasters = $this->queryDependentMasters(
+    $dependentMasterQuery,
+    $data,
+    $locationIds
+);
+
+// Apply company and location to actual query listing.
+
+$this->applyQueryJobFilters(
+    $query,
+    $data,
+    $locationIds
+);
+
+// Existing job ID filter.
+
+if (! empty($data['job_id'])) {
+
+    $jobId = (int) $data['job_id'];
+
+    $query->where(function ($q) use ($jobId) {
+
+        $q->where('job_id', $jobId)
+            ->orWhere('external_job_id', $jobId);
+    });
+}
+
+// Existing job title filter.
+
+if (! empty($data['job_title'])) {
+
+    $query->whereHas(
+        'job',
+        function ($q) use ($data) {
+
+            $q->where(
+                'job_title',
+                'like',
+                '%' . trim($data['job_title']) . '%'
+            );
+        }
+    );
+}
+
+// END: Permission-wise Query Dependent Masters
         if (
             $search !== ''
             || $email !== ''
@@ -951,8 +1205,15 @@ if (! empty($data['to_date'])) {
         |--------------------------------------------------------------------------
         */
 
-        $masterData = [
-            'approval_types' => [
+       $masterData = [
+
+    'companies' => $queryMasters['companies'],
+
+    'locations' => $queryMasters['locations'],
+
+    'jobs' => $queryMasters['jobs'],
+
+    'approval_types' => [
                 ['id' => 'all', 'name' => 'All Queries'],
                 ['id' => 'job', 'name' => 'Job Query'],
                 ['id' => 'cv', 'name' => 'CV Query'],

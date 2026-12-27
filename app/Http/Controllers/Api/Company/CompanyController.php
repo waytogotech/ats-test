@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Company;
 use App\Http\Controllers\Controller;
 use App\Models\Company\AtsCompany;
 use App\Models\Company\AtsCompanyHrComment;
+use App\Services\UserAvatarService;
 use App\Models\Company\AtsCompanyHrLocation;
 use App\Models\User;
 use Illuminate\Http\Request;
@@ -102,9 +103,33 @@ public function internalOwnersMaster(Request $request)
 {
     try {
         $search = trim((string) $request->get('search', ''));
-        $users = User::query()->select(['id','first_name','last_name'])->when($search !== '', function ($query) use ($search) {
-            $query->where(function ($q) use ($search) { $q->where('first_name','like','%'.$search.'%')->orWhere('last_name','like','%'.$search.'%')->orWhereRaw("CONCAT(first_name, ' ', last_name) LIKE ?", ['%'.$search.'%']); });
-        })->orderByRaw('CASE WHEN id = 1 THEN 0 ELSE 1 END')->orderBy('first_name')->orderBy('last_name')->get()->map(fn ($user) => ['id'=>$user->id,'name'=>trim(($user->first_name ?? '').' '.($user->last_name ?? '')),'is_default'=>(int)$user->id === 1])->values();
+       $users = User::query()
+    ->select(['id', 'first_name', 'last_name', 'avatar'])
+    ->when($search !== '', function ($query) use ($search) {
+        $query->where(function ($q) use ($search) {
+            $q->where('first_name', 'like', '%' . $search . '%')
+                ->orWhere('last_name', 'like', '%' . $search . '%')
+                ->orWhereRaw(
+                    "CONCAT(first_name, ' ', last_name) LIKE ?",
+                    ['%' . $search . '%']
+                );
+
+            if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
+                $q->orWhere('mobile_number', '=', $search);
+            }
+        });
+    })
+    ->orderByRaw('CASE WHEN id = 1 THEN 0 ELSE 1 END')
+    ->orderBy('first_name')
+    ->orderBy('last_name')
+    ->get()
+    ->map(fn ($user) => [
+        'id' => $user->id,
+        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
+        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+        'is_default' => (int) $user->id === 1,
+    ])
+    ->values();
         return response()->json(data_res(200, 'Internal owners fetched successfully.', $users), 200);
     } catch (\Throwable $e) {
         Log::error('Internal owners master error: '.$e->getMessage());
@@ -391,19 +416,19 @@ public function changeStatus(
 
             $query = AtsCompany::query()
         ->with([
-            'internalOwners:id,first_name,last_name,email,mobile_number,status',
+           'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
 
             'hrContacts.mobiles',
 
             'hrContacts.locations',
 
-            'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status',
+          'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
 
             'hrContacts.comments.commenter:id,first_name,last_name,email,avatar',
 
             'primaryHr.locations',
 
-            'primaryHr.internalRecruiters:id,first_name,last_name,email,mobile_number,status',
+            'primaryHr.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
         ])
         ->withCount('hrContacts');
 
@@ -457,7 +482,10 @@ public function changeStatus(
                                         ->where('first_name', 'like', "%{$search}%")
                                         ->orWhere('last_name', 'like', "%{$search}%")
                                         ->orWhere('email', 'like', "%{$search}%")
-                                        ->orWhere('mobile_number', 'like', "%{$search}%")
+                                       ->when(
+    preg_match('/^[0-9]{10}$/D', $search) === 1,
+    fn ($q) => $q->orWhere('mobile_number', '=', $search)
+)
                                         ->orWhereRaw(
                                             "CONCAT(first_name, ' ', last_name) LIKE ?",
                                             ["%{$search}%"]
@@ -483,17 +511,19 @@ public function changeStatus(
                                             'like',
                                             "%{$search}%"
                                         )
-                                        ->orWhereHas(
-                                            'mobiles',
-                                            function ($mobileQuery) use ($search) {
-                                                $mobileQuery
-                                                    ->where(
-                                                        'mobile_number',
-                                                        'like',
-                                                        "%{$search}%"
-                                                    );
-                                            }
-                                        )
+                                       ->when(
+    preg_match('/^[0-9]{10}$/D', $search) === 1,
+    fn ($q) => $q->orWhereHas(
+        'mobiles',
+        function ($mobileQuery) use ($search) {
+            $mobileQuery->where(
+                'mobile_number',
+                '=',
+                $search
+            );
+        }
+    )
+)
                                         ->orWhereHas(
                                             'locations',
                                             function ($locationQuery) use ($search) {
@@ -1064,6 +1094,27 @@ if ($request->has('task_edit_days')) {
 } elseif ($isNew) {
     $company->task_edit_days = 7;
 }
+// Validate task edit days against candidate ownership days
+$ownershipDays = (int) ($company->candidate_ownership_days ?? 7);
+$editDays = (int) ($company->task_edit_days ?? 7);
+
+if ($editDays < $ownershipDays) {
+    $validator->errors()->add(
+        'task_edit_days',
+        'Task edit days cannot be less than candidate ownership days.'
+    );
+
+    DB::rollBack();
+
+    return response()->json(
+        data_res(
+            422,
+            'Invalid data provided.',
+            $validator->errors()
+        ),
+        422
+    );
+}
 
             /*
             |--------------------------------------------------------------------------
@@ -1624,10 +1675,10 @@ if ($request->has('task_edit_days')) {
     ): ?array {
         $company =
             AtsCompany::with([
-                'internalOwners:id,first_name,last_name,email,mobile_number,status',
+               'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
                                 'hrContacts.mobiles',
                 'hrContacts.locations',
-                'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status',
+               'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
                 'hrContacts.comments.commenter:id,first_name,last_name,email,avatar',
                 'primaryHr.locations',
                 'creator:id,first_name,last_name,email,mobile_number',
@@ -2041,10 +2092,18 @@ if ($request->has('task_edit_days')) {
         ];
     }
 
-    private function formatInternalUser($user): array
-    {
-        return ['id'=>$user->id,'name'=>trim(($user->first_name ?? '').' '.($user->last_name ?? '')),'email'=>$user->email,'mobile_number'=>$user->mobile_number,'status'=>$user->status,'is_super_admin_default'=>(int)$user->id === 1];
-    }
+private function formatInternalUser($user): array
+{
+    return [
+        'id' => $user->id,
+        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
+        'email' => $user->email,
+        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+        'mobile_number' => $user->mobile_number,
+        'status' => $user->status,
+        'is_super_admin_default' => (int) $user->id === 1,
+    ];
+}
 
  private function formatHrForCompany(
     $hr
@@ -2138,6 +2197,7 @@ if ($request->has('task_edit_days')) {
 
                         'email' =>
                             $user->email,
+                            'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
 
                         'mobile_number' =>
                             $user->mobile_number,
@@ -2210,9 +2270,7 @@ if ($request->has('task_edit_days')) {
                         ($user->last_name ?? '')
                     ),
                     'email' => $user->email,
-                    'avatar_url' => $user->avatar
-                        ? asset('storage/' . $user->avatar)
-                        : null,
+                   'avatar_url' => app(UserAvatarService::class)->cachedAvatarUrl($user),
                 ]
                 : null,
             'commented_at' => [

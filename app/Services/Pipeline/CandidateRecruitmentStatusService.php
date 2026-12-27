@@ -3,7 +3,6 @@
 namespace App\Services\Pipeline;
 
 use App\Models\Approval\AtsEmailApproval;
-use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Interview\AtsInterview;
 use App\Models\Offer\AtsOffer;
@@ -15,6 +14,7 @@ use App\Services\CandidateApplicationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use App\Models\Approval\AtsEmailApprovalBatchItem;
 
 class CandidateRecruitmentStatusService
 {
@@ -115,7 +115,7 @@ class CandidateRecruitmentStatusService
 
         /*
         |--------------------------------------------------------------------------
-        | Email Approval Validation (Single + Bulk)
+        | Email Approval Validation
         |--------------------------------------------------------------------------
         */
 
@@ -126,7 +126,6 @@ class CandidateRecruitmentStatusService
             || $stage->slug === 'email_approval'
         ) {
 
-            // Existing single email approval.
             $approval = AtsEmailApproval::query()
                 ->where(
                     'organization_id',
@@ -138,7 +137,7 @@ class CandidateRecruitmentStatusService
                 )
                 ->where('pipeline_id', $mapping->pipeline_id)
                 ->where('pipeline_stage_id', $stage->id)
-                ->latest('id')
+                              ->latest('id')
                 ->first();
 
             // Bulk email approval fallback.
@@ -175,8 +174,7 @@ class CandidateRecruitmentStatusService
                 $errors[] = 'Email approval process is required.';
 
             } elseif (
-                ($validateCompletion
-                    || $stage->requires_email_approval_completion)
+                ($validateCompletion || $stage->requires_email_approval_completion)
                 && ! in_array(
                     $approval->status,
                     ['completed', 'skipped'],
@@ -220,8 +218,7 @@ class CandidateRecruitmentStatusService
                 $errors[] = 'A valid interview is required.';
 
             } elseif (
-                ($validateCompletion
-                    || $stage->requires_interview_completion)
+                ($validateCompletion || $stage->requires_interview_completion)
                 && (
                     $interview->status !== 'completed'
                     || ! in_array(
@@ -258,8 +255,7 @@ class CandidateRecruitmentStatusService
                 $errors[] = 'Offer creation is required.';
 
             } elseif (
-                ($validateCompletion
-                    || $stage->requires_offer_completion)
+                ($validateCompletion || $stage->requires_offer_completion)
                 && (
                     $offer->status !== 'completed'
                     || $offer->result !== 'accepted'

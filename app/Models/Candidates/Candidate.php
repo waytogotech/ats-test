@@ -47,7 +47,6 @@ class Candidate extends Model
     {
         return $this->hasOne(CandidateProfessionalDetail::class, 'candidate_id');
     }
-
     public function previousExperiences()
 {
     return $this->hasMany(
@@ -55,6 +54,7 @@ class Candidate extends Model
         'candidate_id'
     );
 }
+
     public function skills()
     {
         return $this->hasMany(CandidateSkill::class, 'candidate_id');

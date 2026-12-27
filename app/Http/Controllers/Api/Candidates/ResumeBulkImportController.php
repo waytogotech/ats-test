@@ -3002,245 +3002,7 @@ private function formatDuration(
         );
     }
 
-    // public function update(
-    //     Request $request,
-    //     int $batchId,
-    //     int $itemId
-    // ) {
-    //     $item = $this->ownedItem(
-    //         $request,
-    //         $batchId,
-    //         $itemId
-    //     );
-
-    //     if (! $item) {
-    //         return response()->json(
-    //             data_res(
-    //                 404,
-    //                 'Resume import item not found.',
-    //                 null
-    //             ),
-    //             404
-    //         );
-    //     }
-
-    //     if ($item->parse_status === 'saved') {
-    //         return response()->json(
-    //             data_res(
-    //                 422,
-    //                 'Saved resume import item cannot be edited.',
-    //                 null
-    //             ),
-    //             422
-    //         );
-    //     }
-
-    //     $validator = Validator::make(
-    //         $request->all(),
-    //         [
-    //             'candidate' => 'required|array',
-    //             'candidate.full_name' => 'required|string|max:150',
-    //             'candidate.email' => 'required|email:rfc|max:255',
-    //             'candidate.mobile_country_code' =>
-    //                 'nullable|string|max:10',
-    //             'candidate.mobile_number' => [
-    //                 'required',
-    //                 'digits:10',
-    //                 'regex:/^[6-9][0-9]{9}$/',
-    //             ],
-    //             'candidate.current_location' =>
-    //                 'nullable|string|max:255',
-    //             'candidate.notice_period' =>
-    //                 'nullable|string|max:100',
-    //             'candidate.gender' =>
-    //                 'nullable|string|max:50',
-    //             'candidate.date_of_birth' =>
-    //                 'nullable|date',
-    //             'candidate.linkedin_profile' =>
-    //                 'nullable|string|max:500',
-    //             'candidate.current_ctc' =>
-    //                 'nullable|numeric|min:0',
-    //             'candidate.current_ctc_currency' =>
-    //                 'nullable|string|max:20',
-    //             'candidate.current_ctc_unit' =>
-    //                 'nullable|string|max:20',
-    //             'candidate.source' =>
-    //                 'nullable|string|max:100',
-    //             'candidate.current_job_status' =>
-    //                 'nullable|string|max:100',
-    //             'candidate.relocation_preference' =>
-    //                 'nullable|string|max:100',
-    //             'candidate.notes' =>
-    //                 'nullable|string|max:5000',
-    //             'candidate.status' =>
-    //                 'nullable|in:draft,active,inactive',
-    //             'professional_details' =>
-    //                 'nullable|array',
-    //             'professional_details.current_job_title' =>
-    //                 'nullable|string|max:255',
-    //             'professional_details.current_company' =>
-    //                 'nullable|string|max:255',
-    //             'professional_details.total_experience' =>
-    //                 'nullable|numeric|min:0',
-    //             'professional_details.relevant_experience' =>
-    //                 'nullable|numeric|min:0',
-    //             'professional_details.highest_education' =>
-    //                 'nullable|string|max:255',
-    //             'professional_details.expected_ctc' =>
-    //                 'nullable|numeric|min:0',
-    //             'professional_details.expected_ctc_currency' =>
-    //                 'nullable|string|max:20',
-    //             'professional_details.expected_ctc_unit' =>
-    //                 'nullable|string|max:20',
-    //             'professional_details.preferred_location' =>
-    //                 'nullable|string|max:255',
-    //             'skills' => 'nullable|array',
-    //             'skills.*' => 'nullable|string|max:100',
-    //             'tags' => 'nullable|array',
-    //             'tags.*' => 'nullable|string|max:100',
-    //             'summary' => 'nullable|string',
-    //         ],
-    //         [
-    //             'candidate.full_name.required' =>
-    //                 'Full name is required before adding this candidate.',
-    //             'candidate.email.required' =>
-    //                 'Email is required before adding this candidate.',
-    //             'candidate.email.email' =>
-    //                 'Please enter a valid candidate email address.',
-    //             'candidate.mobile_country_code.required' =>
-    //                 'Mobile country code is required.',
-    //             'candidate.mobile_number.required' =>
-    //                 'Mobile number is required before adding this candidate.',
-    //             'candidate.mobile_number.digits' =>
-    //                 'Mobile number must contain exactly 10 digits.',
-    //             'candidate.mobile_number.regex' =>
-    //                 'Please enter a valid 10-digit Indian mobile number.',
-    //         ]
-    //     );
-
-    //     if ($validator->fails()) {
-    //         $currentParsedData = array_replace_recursive(
-    //             $item->parsed_data ?? [],
-    //             $request->all()
-    //         );
-
-    //         $item->update([
-    //             'parsed_data' => $currentParsedData,
-    //             'candidate_email' => strtolower(
-    //                 trim(
-    //                     (string) data_get(
-    //                         $currentParsedData,
-    //                         'candidate.email'
-    //                     )
-    //                 )
-    //             ),
-    //             'candidate_mobile' =>
-    //                 $this->normalizeMobileNumber(
-    //                     data_get(
-    //                         $currentParsedData,
-    //                         'candidate.mobile_number'
-    //                     )
-    //                 ),
-    //             'classification' => 'error',
-    //             'parse_status' => 'error',
-    //             'existing_candidate_id' => null,
-    //             'duplicate_item_id' => null,
-    //             'error_message' =>
-    //                 $this->validationErrorMessage(
-    //                     $validator->errors()->toArray()
-    //                 ),
-    //         ]);
-
-    //         $this->recountBatch($batchId);
-
-    //         return response()->json(
-    //             data_res(
-    //                 201,
-    //                 Config::get('api_messages.invalid'),
-    //                 [
-    //                     'validation_errors' =>
-    //                         $validator->errors(),
-    //                     'item' => $this->formatItem(
-    //                         $item->fresh(),
-    //                         true
-    //                     ),
-    //                 ]
-    //             ),
-    //             201
-    //         );
-    //     }
-
-    //     $parsedData = array_replace_recursive(
-    //         $item->parsed_data ?? [],
-    //         $validator->validated()
-    //     );
-
-    //     $email = strtolower(
-    //         trim(
-    //             (string) data_get(
-    //                 $parsedData,
-    //                 'candidate.email'
-    //             )
-    //         )
-    //     );
-
-    //     $mobile = $this->normalizeMobileNumber(
-    //         data_get(
-    //             $parsedData,
-    //             'candidate.mobile_number'
-    //         )
-    //     );
-
-    //     $item->update([
-    //         'parsed_data' => $parsedData,
-    //         'candidate_email' => $email,
-    //         'candidate_mobile' => $mobile,
-    //     ]);
-
-    //     $this->classifyItem($item->fresh());
-    //     $this->recountBatch($batchId);
-
-    //     $freshItem = $item->fresh();
-    //     $classification = $freshItem->classification;
-
-    //     $message = match ($classification) {
-    //         'new' =>
-    //             'Candidate details updated successfully. Resume is now ready to be added.',
-
-    //         'existing' =>
-    //             'Candidate details updated, but this candidate already exists in ATS.',
-
-    //         'duplicate' =>
-    //             'Candidate details updated, but the same email or mobile number was already imported.',
-
-    //         default =>
-    //             'Parsed candidate data updated successfully.',
-    //     };
-
-    //     return response()->json(
-    //         data_res(
-    //             200,
-    //             $message,
-    //             [
-    //                 'moved_to' => match ($classification) {
-    //                     'new' => 'to_be_added',
-    //                     'existing' => 'existing',
-    //                     'duplicate' => 'duplicate',
-    //                     default => 'error',
-    //                 },
-    //                 'item' => $this->formatItem(
-    //                     $freshItem,
-    //                     true
-    //                 ),
-    //                 'summary' => $this->summary(
-    //                     ResumeImportBatch::query()
-    //                         ->findOrFail($batchId)
-    //                 ),
-    //             ]
-    //         ),
-    //         200
-    //     );
-    // }
+   
     public function update(
     Request $request,
     int $batchId,
@@ -3377,11 +3139,9 @@ private function formatDuration(
             'professional_details.expected_ctc_currency' => 'nullable|string|max:20',
             'professional_details.expected_ctc_unit' => 'nullable|string|max:20',
             'professional_details.preferred_location' => 'nullable|string|max:255',
-            'professional_details.variable_pay' =>
-    'nullable|numeric|min:0',
+            'professional_details.variable_pay' => 'nullable|numeric|min:0',
 
-'professional_details.compensation_benefits' =>
-    'nullable|array',
+'professional_details.compensation_benefits' => 'nullable|array',
 
 'professional_details.compensation_benefits.*' => [
     'required',
@@ -3393,47 +3153,57 @@ private function formatDuration(
     )->where('type', 'compensation_benefits'),
 ],
 
-'professional_details.other_benefits' =>
-    'nullable|string',
+'professional_details.other_benefits' => 'nullable|string',
 
-'professional_details.performance_ratings' =>
-    'nullable|array|max:3',
+'professional_details.performance_ratings' => 'nullable|array',
 
-'professional_details.performance_ratings.*' =>
-    'required|array:year,rating',
+'professional_details.performance_ratings.*' => 'required|array:year,rating',
 
 'professional_details.performance_ratings.*.year' =>
     'required|integer|min:1900|max:' . now()->year . '|distinct',
 
 'professional_details.performance_ratings.*.rating' =>
-    'required|numeric|min:0|max:5',
+    'required|string|max:100',
 
-'professional_details.reason_for_job_change' =>
-    'nullable|string',
+'professional_details.reason_for_job_change' => 'nullable|string',
 
-'previous_experiences' =>
-    'sometimes|array',
+'previous_experiences' => 'sometimes|array',
 
 'previous_experiences.*' =>
     'required|array:id,company_name,job_title,experience,experience_year,experience_month',
 
-'previous_experiences.*.id' =>
-    'nullable|integer|min:1',
+'previous_experiences.*.id' => 'nullable|integer|min:1',
 
-'previous_experiences.*.company_name' =>
-    'required|string|max:255',
+'previous_experiences.*.company_name' => 'required|string|max:255',
 
-'previous_experiences.*.job_title' =>
-    'required|string|max:255',
+'previous_experiences.*.job_title' => 'required|string|max:255',
 
-'previous_experiences.*.experience' =>
-    'nullable|numeric|min:0|max:999.99',
+'previous_experiences.*.experience' => 'nullable|numeric|min:0|max:999.99',
 
-'previous_experiences.*.experience_year' =>
-    'nullable|integer|min:0|max:998',
+'previous_experiences.*.experience_year' => 'nullable|integer|min:0|max:998',
 
-'previous_experiences.*.experience_month' =>
-    'nullable|integer|min:0|max:11',
+'previous_experiences.*.experience_month' => [
+    'nullable',
+    'integer',
+    'min:0',
+    'max:12',
+
+    function ($attribute, $value, $fail) use ($requestData) {
+        $path = substr($attribute, 0, strrpos($attribute, '.'));
+
+        $year = data_get($requestData, $path . '.experience_year');
+        $decimal = data_get($requestData, $path . '.experience');
+
+        if (
+            $year === null
+            && is_numeric($decimal)
+            && floor((float) $decimal) === (float) $decimal
+            && round((float) $decimal + (int) $value / 12, 2) > 999.99
+        ) {
+            $fail('The previous experience exceeds the supported maximum.');
+        }
+    },
+],
             'skills' => 'nullable|array',
             'skills.*' => 'required|string|max:100|distinct:ignore_case',
             'tags' => 'nullable|array',
@@ -3521,17 +3291,20 @@ private function formatDuration(
     }
 
     $validatedData = $validator->validated();
-if (array_key_exists('previous_experiences', $validatedData)) {
+    if (array_key_exists('previous_experiences', $validatedData)) {
+
     foreach ($validatedData['previous_experiences'] as &$previous) {
 
         $experience = $previous['experience'] ?? null;
 
         if (isset($previous['experience_year'])) {
+
             $experience = round(
                 (int) $previous['experience_year']
                 + (int) ($previous['experience_month'] ?? 0) / 12,
                 2
             );
+
         } elseif (
             isset($previous['experience_month'])
             && (
@@ -3539,6 +3312,7 @@ if (array_key_exists('previous_experiences', $validatedData)) {
                 || floor((float) $experience) === (float) $experience
             )
         ) {
+
             $experience = round(
                 (float) $experience
                 + (int) $previous['experience_month'] / 12,
@@ -3547,6 +3321,7 @@ if (array_key_exists('previous_experiences', $validatedData)) {
         }
 
         if ($experience !== null) {
+
             $previous['experience'] = $experience;
 
             $months = (int) round(
@@ -3554,12 +3329,14 @@ if (array_key_exists('previous_experiences', $validatedData)) {
             );
 
             $previous['experience_year'] = intdiv($months, 12);
+
             $previous['experience_month'] = $months % 12;
         }
     }
 
     unset($previous);
 }
+
     // Convert split experience once, after validation and before merging old parsed data.
     foreach (['total_experience', 'relevant_experience'] as $field) {
         $prefix = 'professional_details.' . $field;
@@ -3671,8 +3448,8 @@ if (array_key_exists('skills', $validatedData)) {
             'current_location' => 'Current location',
             'notice_period' => 'Notice period',
             'gender' => 'Gender',
-            'date_of_birth' => 'Date of birth',
-            'current_ctc' => 'Current CTC',
+'date_of_birth' => 'Date of birth',
+'current_ctc' => 'Current CTC',
             'current_job_title' => 'Current job title',
             'current_company' => 'Current company',
             'total_experience' => 'Total experience',
@@ -4845,10 +4622,11 @@ if (array_key_exists('skills', $validatedData)) {
                 'total_experience' =>
                     $experience,
 
-                'highest_education' =>
-                    $professional['highest_education']
-                    ?? null,
-                    'variable_pay' =>
+              'highest_education' =>
+    $professional['highest_education']
+    ?? null,
+
+'variable_pay' =>
     $professional['variable_pay'] ?? null,
 
 'compensation_benefits' =>
@@ -4862,9 +4640,12 @@ if (array_key_exists('skills', $validatedData)) {
 
 'reason_for_job_change' =>
     $professional['reason_for_job_change'] ?? null,
-            ],
-            'previous_experiences' =>
+
+],
+
+'previous_experiences' =>
     $parsed['previous_experiences'] ?? [],
+        
 
             'skills' =>
                 $parsed['skills'] ?? [],

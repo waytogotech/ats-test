@@ -2435,12 +2435,17 @@ $pendingCvQuery = AtsCandidateCvApproval::query()
         ];
         if ($isSuperAdmin) {
             $masterUsers = \App\Models\User::query()->whereIn('id', clone $organizationUsers)
-                ->select('id', 'first_name', 'last_name')->with('departments:id,name')->get();
+                ->select('id', 'first_name', 'last_name', 'avatar')->with('departments:id,name')->get();
             $masterData['departments'] = $options($masterUsers->flatMap(fn ($u) => $u->departments)
                 ->map(fn ($d) => ['id' => (int) $d->id, 'name' => $d->name]));
-            $masterData['users'] = $options($masterUsers->filter(function ($u) use ($request) {
-                return !$request->filled('department_id') || $u->departments->contains('id', (int) $request->department_id);
-            })->map(fn ($u) => ['id' => (int) $u->id, 'name' => trim($u->first_name . ' ' . $u->last_name)]));
+          $masterData['users'] = $options($masterUsers->filter(function ($u) use ($request) {
+    return !$request->filled('department_id')
+        || $u->departments->contains('id', (int) $request->department_id);
+})->map(fn ($u) => [
+    'id' => (int) $u->id,
+    'name' => trim($u->first_name . ' ' . $u->last_name),
+    'profile_image' => app(\App\Services\UserAvatarService::class)->cachedAvatarUrl($u),
+]));
         }
 
         /*
@@ -2652,6 +2657,98 @@ if ($fromDate || $toDate) {
             $taskTabs[$key] = (int) $taskCounts->get($status, 0);
         }
         $taskTabs['other'] = $taskTabs['all'] - array_sum(array_diff_key($taskTabs, ['all' => true]));
+        // START: DASHBOARD TASK CV APPROVAL COUNTS
+
+$taskCvStatusQuery = (clone $taskQuery)
+    ->select('c.id')
+    ->selectSub(function ($query) {
+
+        $query->from('ats_candidate_cv_approvals as ca')
+            ->select('ca.status')
+            ->whereColumn(
+                'ca.organization_id',
+                't.organization_id'
+            )
+            ->whereColumn('ca.job_id', 't.job_id')
+            ->whereColumn('ca.job_source', 't.job_source')
+            ->whereColumn(
+                'ca.candidate_source',
+                'c.candidate_source'
+            )
+            ->where(function ($candidateQuery) {
+
+                $candidateQuery->where(function ($atsQuery) {
+
+                    $atsQuery
+                        ->where(
+                            'c.candidate_source',
+                            'ats_candidate'
+                        )
+                        ->whereColumn(
+                            'ca.candidate_id',
+                            'c.candidate_id'
+                        );
+
+                })->orWhere(function ($waQuery) {
+
+                    $waQuery
+                        ->where(
+                            'c.candidate_source',
+                            'workassist_candidate'
+                        )
+                        ->whereColumn(
+                            'ca.external_candidate_id',
+                            'c.external_candidate_id'
+                        );
+                });
+            })
+            ->orderByRaw(
+                'CASE WHEN ca.id = c.cv_approval_id
+                THEN 0 ELSE 1 END'
+            )
+            ->orderByDesc('ca.id')
+            ->limit(1);
+
+    }, 'cv_approval_status');
+
+$taskCvCounts = $db::query()
+    ->fromSub($taskCvStatusQuery, 'task_cv')
+    ->selectRaw("
+        COUNT(CASE
+            WHEN cv_approval_status = 'Approved'
+            THEN 1
+        END) AS cv_approved,
+
+        COUNT(CASE
+            WHEN cv_approval_status = 'Rejected'
+            THEN 1
+        END) AS cv_rejected,
+
+        COUNT(CASE
+            WHEN cv_approval_status = 'Pending'
+            THEN 1
+        END) AS cv_pending,
+
+        COUNT(CASE
+            WHEN cv_approval_status IS NULL
+            THEN 1
+        END) AS cv_not_requested
+    ")
+    ->first();
+
+$taskTabs['cv_approved'] =
+    (int) ($taskCvCounts->cv_approved ?? 0);
+
+$taskTabs['cv_rejected'] =
+    (int) ($taskCvCounts->cv_rejected ?? 0);
+
+$taskTabs['cv_pending'] =
+    (int) ($taskCvCounts->cv_pending ?? 0);
+
+$taskTabs['cv_not_requested'] =
+    (int) ($taskCvCounts->cv_not_requested ?? 0);
+
+// END: DASHBOARD TASK CV APPROVAL COUNTS
       // START: DASHBOARD TASK LISTING
 
 $taskTab = ($request->input('task_status') ?? 'all');
@@ -2693,6 +2790,54 @@ $taskPage = $taskList->select(
     ->orderByDesc('c.created_at')
     ->orderByDesc('c.id')
     ->paginate(10, ['*'], 'tasks_page');
+    // START: DASHBOARD TASK CV APPROVAL STATUS
+
+$taskCvApprovalStatuses = collect();
+
+foreach ($taskPage->items() as $taskRow) {
+
+    $candidateColumn =
+        $taskRow->candidate_source === 'workassist_candidate'
+            ? 'external_candidate_id'
+            : 'candidate_id';
+
+    $candidateId = $taskRow->{$candidateColumn};
+
+    if (! $candidateId) {
+        $taskCvApprovalStatuses->put($taskRow->id, null);
+        continue;
+    }
+
+    $cvApprovalQuery = $db::table('ats_candidate_cv_approvals')
+        ->where('organization_id', $organizationId)
+        ->where('job_id', $taskRow->job_id)
+        ->where('job_source', $taskRow->job_source)
+        ->where('candidate_source', $taskRow->candidate_source)
+        ->where($candidateColumn, $candidateId);
+
+    $cvApprovalStatus = null;
+
+    if ($taskRow->cv_approval_id) {
+
+        $cvApprovalStatus = (clone $cvApprovalQuery)
+            ->where('id', $taskRow->cv_approval_id)
+            ->value('status');
+    }
+
+    if ($cvApprovalStatus === null) {
+
+        $cvApprovalStatus = (clone $cvApprovalQuery)
+            ->orderByDesc('id')
+            ->value('status');
+    }
+
+    $taskCvApprovalStatuses->put(
+        $taskRow->id,
+        $cvApprovalStatus
+    );
+}
+
+// END: DASHBOARD TASK CV APPROVAL STATUS
 
 // END: DASHBOARD TASK LISTING
 
@@ -2761,15 +2906,31 @@ $taskPage = $taskList->select(
             'current_page' => $page->currentPage(), 'per_page' => $page->perPage(),
             'total' => $page->total(), 'last_page' => $page->lastPage(),
         ];
-        $todayTasks = [
-            'date' => $today->toDateString(), 'counts' => $taskTabs, 'selected_status' => $taskTab,
-            'data' => collect($taskPage->items())->map(fn ($row) => array_merge($details($row), [
-                'id' => (int) $row->id, 'task_id' => (int) $row->work_manage_task_id,
-                'user_id' => (int) $row->user_id, 'task_date' => $row->task_date,
-                'date_time' => $row->created_at, 'calling_status' => $row->calling_status,
-                'reminder_at' => $row->reminder_at, 'cv_approval_id' => $row->cv_approval_id,
-            ]))->values(), 'pagination' => $pagination($taskPage),
-        ];
+      $todayTasks = [
+    'date' => $today->toDateString(),
+    'counts' => $taskTabs,
+    'selected_status' => $taskTab,
+
+    'data' => collect($taskPage->items())
+        ->map(fn ($row) => array_merge($details($row), [
+
+            'id' => (int) $row->id,
+            'task_id' => (int) $row->work_manage_task_id,
+            'user_id' => (int) $row->user_id,
+            'task_date' => $row->task_date,
+
+            'date_time' => $row->created_at,
+            'calling_status' => $row->calling_status,
+            'reminder_at' => $row->reminder_at,
+            'cv_approval_id' => $row->cv_approval_id,
+
+            'cv_approval_status' =>
+                $taskCvApprovalStatuses->get($row->id),
+
+        ]))->values(),
+
+    'pagination' => $pagination($taskPage),
+];
         $upcomingInterviews = [
             'total_interviews' => (int) $interviewCounts->sum(),
             'today' => (int) $interviewCounts->get($today->toDateString(), 0),
@@ -2851,9 +3012,12 @@ $assignedCounts = [
         ];
 
         // Section 9 - Recruiter Performance: activity credited to its recorded actor.
-        $recruiterPage = $db::table('users')->whereIn('id', clone $dashboardUsers)
-            ->select('id', 'first_name', 'last_name')->orderBy('first_name')->orderBy('id')
-           ->paginate(10, ['*'], 'recruiters_page');
+       $recruiterPage = \App\Models\User::query()
+    ->whereIn('id', clone $dashboardUsers)
+    ->select('id', 'first_name', 'last_name', 'avatar')
+    ->orderBy('first_name')
+    ->orderBy('id')
+    ->paginate(10, ['*'], 'recruiters_page');
         $recruiterIds = collect($recruiterPage->items())->pluck('id');
         $byActor = static function ($query, string $column) use ($recruiterIds) {
             return $query->whereIn($column, $recruiterIds)->select($column)
@@ -2881,6 +3045,7 @@ $assignedCounts = [
             'data' => collect($recruiterPage->items())->map(fn ($recruiter) => [
                 'user_id' => (int) $recruiter->id,
                 'name' => trim($recruiter->first_name . ' ' . $recruiter->last_name),
+                'profile_image' => app(\App\Services\UserAvatarService::class)->cachedAvatarUrl($recruiter),
                 'total_jobs' => (int) $recruiterJobs->get($recruiter->id, 0),
                 'active_jobs' => (int) $recruiterActiveJobs->get($recruiter->id, 0),
                 'candidates_added' => (int) $recruiterCandidates->get($recruiter->id, 0),
@@ -2965,7 +3130,27 @@ $auditQuery = $db::table('ats_audit_logs')
             usort($activityEvents, fn ($a, $b) => strcmp($b['datetime'], $a['datetime']));
             $activityEvents = array_slice($activityEvents, 0, $activityLimit);
         }
-        $recentActivity = ['data' => $activityEvents, 'limit' => $activityLimit];
+        $activityUsers = \App\Models\User::query()
+    ->where('organization_id', $organizationId)
+    ->whereIn(
+        'id',
+        collect($activityEvents)->pluck('user_id')->unique()->values()
+    )
+    ->select('id', 'first_name', 'last_name', 'avatar')
+    ->get()
+    ->keyBy('id');
+
+$activityEvents = array_map(function ($event) use ($activityUsers) {
+    $actor = $activityUsers->get($event['user_id']);
+
+    $event['profile_image'] = $actor
+        ? app(\App\Services\UserAvatarService::class)->cachedAvatarUrl($actor)
+        : null;
+
+    return $event;
+}, $activityEvents);
+
+$recentActivity = ['data' => $activityEvents, 'limit' => $activityLimit];
 
         // Monthly Progress: selected date range or current calendar month; no targets.
         $progressFrom = $fromDate ?? $today->copy()->startOfMonth();

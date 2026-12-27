@@ -38,13 +38,235 @@ class CvApprovalController extends Controller
             'name' => $name ?: null,
             'email' => $person->email ?? null,
             'designation' => method_exists($person, 'getRoleNames') ? $person->getRoleNames()->values()->all() : [],
-            'profile_image' => $person->avatar_url ?? null,
+            'profile_image' => app(
+    \App\Services\UserAvatarService::class
+)->cachedAvatarUrl($person),
             'initials' => $initials,
         ];
     }
 
    
+// START: CV Approval Common Dependent Master Helpers
 
+public static function cvApprovalLocationIds(
+    Request $request
+): ?array {
+
+    if ($request->filled('location_id')) {
+        return [
+            (int) $request->location_id,
+        ];
+    }
+
+    if (! $request->filled('location')) {
+        return null;
+    }
+
+    $locationName = trim(
+        (string) $request->location
+    );
+
+    return \App\Models\Common\City::query()
+        ->where(function ($query) use ($locationName) {
+
+            $query->where('city_name', $locationName);
+
+            if (str_contains($locationName, '-')) {
+
+                [$cityName, $stateName] = array_map(
+                    'trim',
+                    explode('-', $locationName, 2)
+                );
+
+                $query->orWhere(
+                    function ($cityQuery) use (
+                        $cityName,
+                        $stateName
+                    ) {
+                        $cityQuery
+                            ->where('city_name', $cityName)
+                            ->whereHas(
+                                'state',
+                                function ($stateQuery) use (
+                                    $stateName
+                                ) {
+                                    $stateQuery->where(
+                                        'state_name',
+                                        $stateName
+                                    );
+                                }
+                            );
+                    }
+                );
+            }
+        })
+        ->pluck('id')
+        ->map(fn ($id) => (int) $id)
+        ->all();
+}
+
+
+public static function cvApprovalDependentMasters(
+    $approvalQuery,
+    Request $request,
+    ?array $locationIds
+): array {
+
+    // Only jobs having eligible CV approval records.
+
+    $eligibleJobs = JobBasicDetail::query()
+        ->whereIn(
+            'id',
+            (clone $approvalQuery)
+                ->select('ats_candidate_cv_approvals.job_id')
+                ->distinct()
+        )
+        ->with([
+            'companyDetail:id,job_basic_detail_id,company_id',
+            'companyDetail.company:id,company_name',
+            'jobLocation:id,state_id,city_name',
+            'jobLocation.state:id,state_name',
+        ])
+        ->get([
+            'id',
+            'job_title',
+        ]);
+
+    // Company master.
+
+    $companies = $eligibleJobs
+        ->map(function ($job) {
+
+            $company = $job->companyDetail?->company;
+
+            return [
+                'id' => $company?->id,
+                'name' => $company?->company_name,
+            ];
+        })
+        ->filter(fn ($company) => ! empty($company['id']))
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    // Company-wise eligible jobs.
+
+    $locationMasterJobs = $eligibleJobs;
+
+    if ($request->filled('company_id')) {
+
+        $companyId = (int) $request->company_id;
+
+        $locationMasterJobs = $eligibleJobs
+            ->filter(function ($job) use ($companyId) {
+
+                return (int) data_get(
+                    $job,
+                    'companyDetail.company_id'
+                ) === $companyId;
+            })
+            ->values();
+    }
+
+    // Location master.
+
+    $locations = $locationMasterJobs
+        ->flatMap(fn ($job) => $job->jobLocation)
+        ->filter(
+            fn ($location) => ! empty($location->city_name)
+        )
+        ->map(function ($location) {
+
+            $stateName = $location->state?->state_name;
+
+            return [
+                'id' => (int) $location->id,
+
+                'name' => $stateName
+                    ? $location->city_name . '-' . $stateName
+                    : $location->city_name,
+            ];
+        })
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    // Company and location-wise job master.
+
+    $jobTitleMasterJobs = $locationMasterJobs;
+
+    if ($locationIds !== null) {
+
+        $jobTitleMasterJobs = $locationMasterJobs
+            ->filter(function ($job) use ($locationIds) {
+
+                return $job->jobLocation->contains(
+                    fn ($location) => in_array(
+                        (int) $location->id,
+                        $locationIds,
+                        true
+                    )
+                );
+            })
+            ->values();
+    }
+
+    $jobs = $jobTitleMasterJobs
+        ->map(fn ($job) => [
+            'id' => (int) $job->id,
+            'name' => $job->job_title,
+        ])
+        ->unique('id')
+        ->sortBy(
+            'name',
+            SORT_NATURAL | SORT_FLAG_CASE
+        )
+        ->values();
+
+    return [
+        'companies' => $companies,
+        'locations' => $locations,
+        'jobs' => $jobs,
+    ];
+}
+
+
+public static function applyCvApprovalJobFilters(
+    $approvalQuery,
+    Request $request,
+    ?array $locationIds
+): void {
+
+    if ($request->filled('company_id')) {
+
+        $companyId = (int) $request->company_id;
+
+        $approvalQuery->whereHas(
+            'job.companyDetail',
+            function ($query) use ($companyId) {
+                $query->where('company_id', $companyId);
+            }
+        );
+    }
+
+    if ($locationIds !== null) {
+
+        $approvalQuery->whereHas(
+            'job.jobLocation',
+            function ($query) use ($locationIds) {
+                $query->whereKey($locationIds);
+            }
+        );
+    }
+}
+
+// END: CV Approval Common Dependent Master Helpers
  public function index(Request $request)
 {
     try {
@@ -82,6 +304,9 @@ class CvApprovalController extends Controller
             'status' => ['nullable', 'in:Pending,Approved,Rejected'],
             'requested_by' => ['nullable', 'integer'],
             'job_id' => ['nullable', 'integer'],
+            'company_id' => ['nullable', 'integer', 'min:1'],
+'location_id' => ['nullable', 'integer', 'min:1'],
+'location' => ['nullable', 'string', 'max:255'],
             'pipeline_id' => ['nullable', 'integer'],
             'internal_recruiter_id' => ['nullable', 'integer'],
             'candidate_source' => ['nullable', 'in:ats_candidate,workassist_candidate'],
@@ -711,17 +936,7 @@ if ($request->filled('query_status')) {
         |--------------------------------------------------------------------------
         */
 
-        if (
-            $request->filled(
-                'job_id'
-            )
-        ) {
-            $query->where(
-                'job_id',
-                (int)
-                $request->job_id
-            );
-        }
+      
 
         /*
         |--------------------------------------------------------------------------
@@ -883,35 +1098,95 @@ if ($request->filled('query_status')) {
         |--------------------------------------------------------------------------
         */
 
-        if (
-            $request->filled(
-                'from_date'
-            )
-        ) {
-            $query->whereDate(
-                'requested_at',
-                '>=',
-                $request->from_date
-            );
-        }
+       // CV Approval Status Wise Date Filter
+$approvalDateColumn = "
+    CASE
+        WHEN ats_candidate_cv_approvals.status
+            IN ('Approved', 'Rejected')
+        THEN ats_candidate_cv_approvals.reviewed_at
+        ELSE ats_candidate_cv_approvals.requested_at
+    END
+";
 
-        /*
-        |--------------------------------------------------------------------------
-        | To Date
-        |--------------------------------------------------------------------------
-        */
+if ($request->filled('from_date')) {
+    $query->whereDate(
+        DB::raw($approvalDateColumn),
+        '>=',
+        $request->from_date
+    );
+}
 
-        if (
-            $request->filled(
-                'to_date'
-            )
-        ) {
-            $query->whereDate(
-                'requested_at',
-                '<=',
-                $request->to_date
-            );
-        }
+if ($request->filled('to_date')) {
+    $query->whereDate(
+        DB::raw($approvalDateColumn),
+        '<=',
+        $request->to_date
+    );
+}
+
+// START: CV Approval Permission-wise Dependent Masters
+
+$locationIds = self::cvApprovalLocationIds($request);
+
+$request->attributes->set(
+    'internal_cv_approval_location_ids',
+    $locationIds
+);
+
+// Existing permission and recruiter filtered query.
+
+$dependentMasterQuery = clone $query;
+
+// Selected CV approval status applies to master only.
+// Existing summary query remains unchanged.
+
+if ($request->filled('status')) {
+
+    $dependentMasterQuery->where(
+        'status',
+        $request->status
+    );
+}
+
+$cvMasters = self::cvApprovalDependentMasters(
+    $dependentMasterQuery,
+    $request,
+    $locationIds
+);
+
+$masterData['companies'] = $cvMasters['companies'];
+
+$masterData['locations'] = $cvMasters['locations'];
+
+// Preserve existing job_search master functionality.
+
+$masterData['jobs'] = $masterJobs
+    ->whereIn(
+        'id',
+        $cvMasters['jobs']->pluck('id')->all()
+    )
+    ->values();
+
+// Apply selected company and location to actual listing.
+
+self::applyCvApprovalJobFilters(
+    $query,
+    $request,
+    $locationIds
+);
+
+// Existing job ID filter relocated here.
+
+if ($request->filled('job_id')) {
+
+    $query->where(
+        'job_id',
+        (int) $request->job_id
+    );
+}
+
+// END: CV Approval Permission-wise Dependent Masters
+      
 
         /*
         |--------------------------------------------------------------------------
@@ -966,11 +1241,16 @@ if ($request->filled('query_status')) {
                             'like',
                             '%' . $search . '%'
                         )
-                        ->orWhere(
-                            'mobile_number',
-                            'like',
-                            '%' . $search . '%'
-                        )
+                       ->when(
+    preg_match('/^[0-9]{10}$/D', $search) === 1,
+    function ($mobileQuery) use ($search) {
+        $mobileQuery->orWhere(
+            'mobile_number',
+            '=',
+            $search
+        );
+    }
+)
                         ->orWhere(
                             'current_location',
                             'like',
@@ -1195,17 +1475,7 @@ if ($request->filled('query_status')) {
             $query->paginate(
                 $perPage
             );
-            // Work Manage CV Approval Source - Current Page
-$workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
-    ->whereIn(
-        'cv_approval_id',
-        collect($paginated->items())->pluck('id')->all()
-    )
-    ->whereNotNull('cv_approval_id')
-    ->distinct()
-    ->pluck('cv_approval_id')
-    ->map(fn ($id) => (int) $id)
-    ->all();
+           
 
         /*
         |--------------------------------------------------------------------------
@@ -1475,7 +1745,6 @@ $workManageApprovalIds = DB::table('ats_work_manage_task_candidates')
     $responsibilityRows,
     $pipelineMappings,
     $workassistCandidatesById,
-    $workManageApprovalIds,
     $isTracking
 ) {
                         $job =
@@ -2169,9 +2438,9 @@ if (! $isTracking) {
         $approval->id,
 
     'approval_source' =>
-        in_array((int) $approval->id, $workManageApprovalIds, true)
-            ? 'Work Manage'
-            : 'Candidate List',
+    $approval->approval_source === 'work_manage'
+        ? 'Work Manage'
+        : 'Candidate List',
 
     'candidate' =>
         $candidateData,
@@ -2514,6 +2783,25 @@ public function master(Request $request)
         $isSuperAdmin =
             (int) $user->id === 1
             || $user->hasRole('super-admin');
+            $validator = Validator::make($request->all(), [
+    'company_id' => ['nullable', 'integer', 'min:1'],
+    'location_id' => ['nullable', 'integer', 'min:1'],
+    'location' => ['nullable', 'string', 'max:255'],
+    'requested_by' => ['nullable', 'integer'],
+    'status' => ['nullable', 'in:Pending,Approved,Rejected'],
+]);
+
+if ($validator->fails()) {
+
+    return response()->json(
+        data_res(
+            422,
+            $validator->errors()->first(),
+            $validator->errors()
+        ),
+        422
+    );
+}
 
         $allowedJobIds = [];
 
@@ -2557,6 +2845,35 @@ $allowedJobIds = array_values(
         if (! $isSuperAdmin) {
             $approvalQuery->whereIn('job_id', $allowedJobIds);
         }
+        // START: CV Approval Separate Dependent Master
+
+$locationIds = self::cvApprovalLocationIds($request);
+
+$dependentMasterQuery = clone $approvalQuery;
+
+if ($request->filled('requested_by')) {
+
+    $dependentMasterQuery->where(
+        'requested_by',
+        (int) $request->requested_by
+    );
+}
+
+if ($request->filled('status')) {
+
+    $dependentMasterQuery->where(
+        'status',
+        $request->status
+    );
+}
+
+$cvMasters = self::cvApprovalDependentMasters(
+    $dependentMasterQuery,
+    $request,
+    $locationIds
+);
+
+// END: CV Approval Separate Dependent Master
 
         $approvalJobIds = (clone $approvalQuery)
             ->pluck('job_id')
@@ -2600,7 +2917,10 @@ $allowedJobIds = array_values(
                 'companyDetail:id,job_basic_detail_id,company_id',
                 'companyDetail.company:id,company_code,company_name',
             ])
-            ->whereIn('id', $approvalJobIds->all())
+            ->whereIn(
+    'id',
+    $cvMasters['jobs']->pluck('id')->all()
+)
             ->get(['id', 'job_title', 'slug'])
             ->map(function ($job) use (
                 $approvalQuery,
@@ -2745,6 +3065,8 @@ $allowedJobIds = array_values(
     ],
 ],
                     'requested_by' => $requestedBy,
+                    'companies' => $cvMasters['companies'],
+'locations' => $cvMasters['locations'],
                     'jobs' => $jobs,
                     'pipelines' => $pipelines,
                     'internal_recruiters' => $internalRecruiters,
@@ -4113,7 +4435,7 @@ public function requestApproval(Request $request)
                 403
             );
         }
-        // CV approval requests are allowed only for active jobs.
+        // Active job validation before CV approval request.
 if ((int) $job->status_id !== 26) {
 
     DB::rollBack();
@@ -4125,7 +4447,7 @@ if ((int) $job->status_id !== 26) {
             [
                 'job_id' => $job->id,
                 'job_title' => $job->job_title,
-                'status_id' => $job->status_id,
+                'status_id' => (int) $job->status_id,
             ]
         ),
         422
@@ -4570,6 +4892,19 @@ try {
                 );
         }
 
+// Identify whether this is the first CV approval
+// or a fresh request after rejection.
+$previousApproval = (clone $existingQuery)
+    ->where('job_source', $request->job_source)
+    ->orderByDesc('id')
+    ->lockForUpdate()
+    ->first();
+
+$workManageCallingStatus =
+    $previousApproval
+    && $previousApproval->status === 'Rejected'
+        ? 'Send Again for Approval'
+        : 'Interested';
        $existingApproval =
     $existingQuery
         ->where('status', '!=', 'Rejected')
@@ -4699,10 +5034,18 @@ try {
         |--------------------------------------------------------------------------
         */
 
-        $cvApproval =
-            AtsCandidateCvApproval::create([
-                'organization_id' =>
-                    $organizationId,
+      $cvApproval =
+    AtsCandidateCvApproval::create([
+        'organization_id' =>
+            $organizationId,
+
+        'approval_source' =>
+            $request->attributes->get(
+                'internal_work_manage_cv_approval',
+                false
+            )
+                ? 'work_manage'
+                : 'candidate_list',
 
                 /*
                 |--------------------------------------------------------------------------
@@ -4801,6 +5144,16 @@ try {
 
 app(CandidateApplicationService::class)
     ->syncPendingCv($cvApproval);
+    // Synchronize existing Work Manage task candidate
+// only for direct CV approval requests.
+if (! $request->attributes->get('internal_work_manage_cv_approval', false)) {
+
+    $this->syncWorkManageCvApproval(
+        $cvApproval,
+        $user,
+        $workManageCallingStatus
+    );
+}
 
         AuditLogService::log(
             module: 'cv_approvals',
@@ -5205,29 +5558,110 @@ app(CandidateApplicationService::class)
         );
     }
 }
+private function syncWorkManageCvApproval(
+    AtsCandidateCvApproval $cvApproval,
+    User $user,
+    string $callingStatus
+): void {
+
+    $candidateColumn =
+        $cvApproval->candidate_source === 'workassist_candidate'
+            ? 'external_candidate_id'
+            : 'candidate_id';
+
+    $candidateId = $cvApproval->{$candidateColumn};
+
+    if (! $candidateId) {
+        return;
+    }
+
+    $entries = DB::table('ats_work_manage_task_candidates as wmc')
+        ->join(
+            'ats_work_manage_tasks as t',
+            't.id',
+            '=',
+            'wmc.work_manage_task_id'
+        )
+        ->where('t.organization_id', $cvApproval->organization_id)
+        ->where('t.user_id', $cvApproval->requested_by)
+        ->where('t.job_id', $cvApproval->job_id)
+        ->where('t.job_source', $cvApproval->job_source)
+        ->where('wmc.candidate_source', $cvApproval->candidate_source)
+        ->where('wmc.' . $candidateColumn, $candidateId)
+        ->select([
+            'wmc.*',
+            't.id as matched_task_id',
+        ])
+        ->lockForUpdate()
+        ->get();
+
+    foreach ($entries as $entry) {
+
+        $changes = [];
+
+        if ($entry->calling_status !== $callingStatus) {
+            $changes['calling_status'] = [
+                'old' => $entry->calling_status,
+                'new' => $callingStatus,
+            ];
+        }
+
+        if ((int) $entry->cv_approval_id !== (int) $cvApproval->id) {
+            $changes['cv_approval_id'] = [
+                'old' => $entry->cv_approval_id,
+                'new' => $cvApproval->id,
+            ];
+        }
+
+        if ($entry->reminder_at !== null) {
+            $changes['reminder_at'] = [
+                'old' => $entry->reminder_at,
+                'new' => null,
+            ];
+        }
+
+        if (empty($changes)) {
+            continue;
+        }
+
+        DB::table('ats_work_manage_task_candidates')
+            ->where('id', $entry->id)
+            ->update([
+                'calling_status' => $callingStatus,
+                'cv_approval_id' => $cvApproval->id,
+                'reminder_at' => null,
+                'updated_by' => $user->id,
+                'updated_at' => Carbon::now('Asia/Kolkata'),
+            ]);
+
+        $updatedEntry = DB::table('ats_work_manage_task_candidates')
+            ->where('id', $entry->id)
+            ->first();
+
+        AuditLogService::log(
+            module: 'work_management',
+            entityType: 'work_manage_task',
+            entityId: (int) $entry->matched_task_id,
+            action: 'updated',
+            actor: $user,
+            data: [
+                'task_id' => (int) $entry->matched_task_id,
+                'task_candidate_id' => (int) $entry->id,
+                'job_id' => (int) $cvApproval->job_id,
+                'job_source' => $cvApproval->job_source,
+                'candidate_source' => $cvApproval->candidate_source,
+                'candidate_id' => $cvApproval->candidate_id,
+                'external_candidate_id' => $cvApproval->external_candidate_id,
+                'changed_fields' => $changes,
+                'task_candidate' => (array) $updatedEntry,
+            ],
+            organizationId: (int) $cvApproval->organization_id
+        );
+    }
+}
 public function destroy(
     Request $request,
     $approvalId
-) {
-    // Public CV approval DELETE API keeps its existing job creator / Super Admin rules.
-    return $this->destroyPendingCvApproval($request, $approvalId);
-}
-
-/**
- * Internal Work Manage cancellation only. Do not register a route for this method.
- */
-public function destroyFromWorkManage(
-    Request $request,
-    $approvalId,
-    int $workManageEntryId
-) {
-    return $this->destroyPendingCvApproval($request, $approvalId, $workManageEntryId);
-}
-
-private function destroyPendingCvApproval(
-    Request $request,
-    $approvalId,
-    ?int $workManageEntryId = null
 ) {
     DB::beginTransaction();
 
@@ -5336,85 +5770,10 @@ private function destroyPendingCvApproval(
             (int) $job->recruiter_id ===
             (int) $user->id;
 
-        // Work Manage can cancel only the exact Pending approval created
-        // by its own task candidate. This internal context is never read from request input.
-        $workManageEntry = null;
-        $isWorkManageRequester = false;
-
-        if ($workManageEntryId !== null) {
-            $workManageEntry = \App\Models\WorkManage\WorkManageTaskCandidate::query()
-                ->whereKey($workManageEntryId)
-                ->where('organization_id', $organizationId)
-                ->where('cv_approval_id', $cvApproval->id)
-                ->lockForUpdate()
-                ->first();
-
-            $workManageTask = $workManageEntry
-                ? \App\Models\WorkManage\WorkManageTask::query()
-                    ->whereKey($workManageEntry->work_manage_task_id)
-                    ->where('organization_id', $organizationId)
-                    ->lockForUpdate()
-                    ->first()
-                : null;
-
-            $sameCandidate = $workManageEntry
-                && in_array($workManageEntry->candidate_source, ['ats_candidate', 'workassist_candidate'], true)
-                && $workManageEntry->candidate_source === $cvApproval->candidate_source
-                && (
-                    $workManageEntry->candidate_source === 'workassist_candidate'
-                        ? (int) $workManageEntry->external_candidate_id > 0
-                            && (int) $workManageEntry->external_candidate_id === (int) $cvApproval->external_candidate_id
-                        : (int) $workManageEntry->candidate_id > 0
-                            && (int) $workManageEntry->candidate_id === (int) $cvApproval->candidate_id
-                );
-
-            $sameTask = $workManageTask
-                && (int) $workManageTask->job_id === (int) $cvApproval->job_id
-                && $workManageTask->job_source === $cvApproval->job_source
-                && $sameCandidate;
-
-            $isWorkManageRequester = $sameTask
-                && (int) $workManageTask->user_id === (int) $user->id
-                && (int) $workManageEntry->created_by === (int) $user->id
-                && (int) $cvApproval->requested_by === (int) $user->id;
-
-            if (
-                ! $sameTask
-                || (! $isSuperAdmin && ! $isWorkManageRequester)
-            ) {
-                DB::rollBack();
-
-                return response()->json(
-                    data_res(403, 'You cannot remove this task candidate CV approval.', [
-                        'cv_approval_id' => $cvApproval->id,
-                    ]),
-                    403
-                );
-            }
-
-            if (\App\Models\WorkManage\WorkManageTaskCandidate::query()
-                ->where('cv_approval_id', $cvApproval->id)
-                ->where('id', '!=', $workManageEntry->id)
-                ->lockForUpdate()
-                ->first()
-            ) {
-                DB::rollBack();
-
-                return response()->json(
-                    data_res(403, 'CV approval is linked to another task candidate.', [
-                        'cv_approval_id' => $cvApproval->id,
-                    ]),
-                    403
-                );
-            }
-        }
-
         if (
             ! $isSuperAdmin
             &&
             ! $isJobCreator
-            &&
-            ! $isWorkManageRequester
         ) {
             DB::rollBack();
 
@@ -5552,63 +5911,10 @@ private function destroyPendingCvApproval(
         |--------------------------------------------------------------------------
         */
 
-        if ($workManageEntry) {
-            // Check that any linked application belongs to this exact request
-            // and has not entered a pipeline. Never remove a progressed application.
-            $applications = \App\Models\Job\AtsJobApplication::query()
-                ->where('cv_approval_id', $cvApproval->id)
-                ->lockForUpdate()
-                ->get();
+      app(CandidateApplicationService::class)
+    ->removePendingCv($cvApproval);
 
-            $referenceId = $cvApproval->candidate_source === 'workassist_candidate'
-                ? (int) $cvApproval->external_candidate_id
-                : (int) $cvApproval->candidate_id;
-
-            if ($applications->count() > 1) {
-                throw new \RuntimeException('Multiple applications are linked to this CV approval.');
-            }
-
-            foreach ($applications as $application) {
-                if (
-                    (int) $application->organization_id !== (int) $cvApproval->organization_id
-                    || (int) $application->job_id !== (int) $cvApproval->job_id
-                    || $application->job_source !== $cvApproval->job_source
-                    || $application->candidate_source !== $cvApproval->candidate_source
-                    || (int) $application->candidate_reference_id !== $referenceId
-                    || (int) $application->application_status_id !== CandidateApplicationService::UNDER_REVIEW
-                    || $application->candidate_pipeline_mapping_id !== null
-                ) {
-                    throw new \RuntimeException('Linked application is not eligible for pending CV removal.');
-                }
-            }
-
-            // Detach only after ownership, approval and application checks.
-            $workManageEntry->cv_approval_id = null;
-
-            if (! $workManageEntry->save()) {
-                throw new \RuntimeException('Unable to detach pending CV approval.');
-            }
-        }
-
-        // Existing application sync: delete the first pending application, or
-        // restore the previous Rejected application on cancellation of a resend.
-        app(CandidateApplicationService::class)->removePendingCv($cvApproval);
-
-        if ($workManageEntry && \App\Models\Job\AtsJobApplication::query()
-            ->where('cv_approval_id', $cvApproval->id)
-            ->exists()
-        ) {
-            throw new \RuntimeException('Pending CV application was not removed or restored.');
-        }
-
-        if ($workManageEntry) {
-            if (! $cvApproval->delete()) {
-                throw new \RuntimeException('Unable to remove pending CV approval.');
-            }
-        } else {
-            // Preserve existing direct CV approval deletion.
-            $cvApproval->delete();
-        }
+$cvApproval->delete();
 
         AuditLogService::log(
             module: 'cv_approvals',

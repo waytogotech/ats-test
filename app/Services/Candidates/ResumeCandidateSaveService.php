@@ -904,6 +904,7 @@ $candidateWasExisting =
                |--------------------------------------------------------------------------
 
                */
+
 foreach ([
     'variable_pay',
     'compensation_benefits',
@@ -918,8 +919,7 @@ foreach ([
 
     $value = $professional[$field];
 
-    // Preserve existing candidate data when
-    // the new resume has no value for this field.
+    // Preserve existing candidate data.
     if (
         $candidateWasExisting
         && (
@@ -933,7 +933,6 @@ foreach ([
 
     $professionalData[$field] = $value;
 }
-
 
                 if (
 
@@ -972,6 +971,7 @@ foreach ([
                |--------------------------------------------------------------------------
 
                */
+
 /*
 |--------------------------------------------------------------------------
 | Previous Experiences Create / Update
@@ -1016,7 +1016,6 @@ if (! empty($parsed['previous_experiences'])) {
         ]);
     }
 }
-
 
                 $skills = collect(
 
@@ -1819,34 +1818,42 @@ DB::afterCommit(function () use (
 
     }
 
-    private function candidateOwnershipAuditSnapshot(Candidate $candidate): array
-    {
-       $candidate = $candidate->fresh()->load([
-    'professionalDetail',
-    'previousExperiences',
-    'skills',
-    'tags',
-    'resumes',
-]);
-        return [
-            'candidate' => $candidate->getAttributes(),
-            'professional_details' => $candidate->professionalDetail?->getAttributes(),
-            'previous_experiences' =>
-    $candidate->previousExperiences
-        ->map(fn ($previous) => $previous->only([
-            'company_name',
-            'job_title',
-            'experience',
-        ]))
-        ->sortBy(fn ($previous) => json_encode($previous))
-        ->values()
-        ->all(),
-            'skills' => $candidate->skills->pluck('skill_name')->sort()->values()->all(),
-            'tags' => $candidate->tags->pluck('tag_name')->sort()->values()->all(),
-            'resume_ids' => $candidate->resumes->pluck('id')->sort()->values()->all(),
-            'resumes' => $candidate->resumes->sortBy('id')->map(fn ($resume) => $resume->getAttributes())->values()->all(),
-        ];
-    }
+   private function candidateOwnershipAuditSnapshot(Candidate $candidate): array
+{
+    $candidate = $candidate->fresh()->load([
+        'professionalDetail',
+        'previousExperiences',
+        'skills',
+        'tags',
+        'resumes',
+    ]);
+
+    return [
+        'candidate' => $candidate->getAttributes(),
+
+        'professional_details' =>
+            $candidate->professionalDetail?->getAttributes(),
+
+        'previous_experiences' =>
+            $candidate->previousExperiences
+                ->map(fn ($previous) => $previous->only([
+                    'company_name',
+                    'job_title',
+                    'experience',
+                ]))
+                ->sortBy(fn ($previous) => json_encode($previous))
+                ->values()
+                ->all(),
+
+        'skills' => $candidate->skills->pluck('skill_name')->sort()->values()->all(),
+
+        'tags' => $candidate->tags->pluck('tag_name')->sort()->values()->all(),
+
+        'resume_ids' => $candidate->resumes->pluck('id')->sort()->values()->all(),
+
+        'resumes' => $candidate->resumes->sortBy('id')->map(fn ($resume) => $resume->getAttributes())->values()->all(),
+    ];
+}
 
     private function normalizeMobileNumber(mixed $mobileNumber): string
 

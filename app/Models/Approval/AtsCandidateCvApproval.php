@@ -24,6 +24,7 @@ class AtsCandidateCvApproval extends Model
         'external_job_id',
 
         'status',
+        'approval_source',
 
         'requested_by',
         'requested_at',

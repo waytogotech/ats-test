@@ -41,15 +41,23 @@ class CandidateResumeParserController extends Controller
 
         $mimeType = $value->getMimeType();
 
-        $allowedMimeTypes = [
-            'pdf' => ['application/pdf'],
-            'doc' => ['application/msword'],
-            'docx' => [
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                'application/octet-stream',
-                'application/zip',
-            ],
-        ];
+      $allowedMimeTypes = [
+    'pdf' => [
+        'application/pdf',
+    ],
+    'doc' => [
+        'application/msword',
+        'application/vnd.ms-word',
+        'application/x-ole-storage',
+        'application/CDFV2',
+        'application/x-cdf',
+    ],
+    'docx' => [
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/octet-stream',
+        'application/zip',
+    ],
+];
 
         if (!in_array($mimeType, $allowedMimeTypes[$extension], true)) {
             $fail('The resume field must be a file of type: pdf, doc, docx.');

@@ -10,7 +10,6 @@ use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Support\Facades\Route;
 
 class AtsInterview extends Model
 {
@@ -58,9 +57,6 @@ class AtsInterview extends Model
         'interviewer_calendar_invite',
         'candidate_note',
 
-        'preparation_instructions',
-        'preparation_attachment',
-
         'status',
         'result',
 
@@ -93,8 +89,6 @@ class AtsInterview extends Model
         'interviewer_display',
         'meeting_link_display',
         'location_display',
-        'preparation_attachment_name',
-        'preparation_attachment_url',
     ];
 
     public function interviewers()
@@ -212,19 +206,5 @@ class AtsInterview extends Model
         return $this->location_added && ! empty($this->location)
             ? $this->location
             : 'Will update soon';
-    }
-
-    public function getPreparationAttachmentNameAttribute(): ?string
-    {
-        return $this->preparation_attachment
-            ? basename($this->preparation_attachment)
-            : null;
-    }
-
-    public function getPreparationAttachmentUrlAttribute(): ?string
-    {
-        return $this->preparation_attachment && Route::has('ats.interviews.preparation-attachment')
-            ? route('ats.interviews.preparation-attachment', ['id' => $this->id])
-            : null;
     }
 }

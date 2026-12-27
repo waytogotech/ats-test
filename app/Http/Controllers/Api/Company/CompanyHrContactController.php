@@ -8,6 +8,7 @@ use App\Models\Company\AtsCompanyHrComment;
 use App\Models\Company\AtsCompanyHrContact;
 use App\Models\Company\AtsCompanyHrLocation;
 use App\Models\Company\AtsCompanyHrMobile;
+use App\Services\UserAvatarService;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -34,7 +35,7 @@ public function hrMaster(
                 'company_name',
             ])
             ->with([
-                'internalOwners:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
+               'internalOwners:id,first_name,last_name,email,mobile_country_code,mobile_number,status,avatar',
             ])
             ->find($companyId);
 
@@ -72,15 +73,23 @@ public function hrMaster(
                 'is_primary',
             ])
             ->when(
-                $search !== '',
-                function ($query) use ($search) {
-                    $query->where(
-                        'full_name',
-                        'like',
-                        '%' . $search . '%'
-                    );
-                }
-            )
+    $search !== '',
+    function ($query) use ($search) {
+        $query->where(function ($q) use ($search) {
+            $q->where(
+                'full_name',
+                'like',
+                '%' . $search . '%'
+            );
+
+            if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
+                $q->orWhereHas('mobiles', function ($mobile) use ($search) {
+                    $mobile->where('mobile_number', '=', $search);
+                });
+            }
+        });
+    }
+)
             ->orderBy('full_name', 'asc')
             ->get()
             ->map(function ($hr) {
@@ -133,6 +142,7 @@ public function hrMaster(
                     ),
 
                     'email' => $user->email,
+                    'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
 
                     'mobile_number' => trim(
                         ($user->mobile_country_code ?? '') .
@@ -164,7 +174,7 @@ public function hrMaster(
                     $companyId
                 )
                 ->with([
-                    'internalRecruiters:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
+                    'internalRecruiters:id,first_name,last_name,email,mobile_country_code,mobile_number,status,avatar',
                 ])
                 ->first();
 
@@ -257,6 +267,7 @@ public function hrMaster(
 
                                             'email' =>
                                                 $user->email,
+                                                'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
 
                                             'mobile_number' => trim(
                                                 ($user->mobile_country_code ?? '') .
@@ -2413,9 +2424,9 @@ public function hrMaster(
     ): ?array {
        $hr =
     AtsCompanyHrContact::with([
-        'company.internalOwners:id,first_name,last_name,email,mobile_number,status',
+       'company.internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
 
-        'internalRecruiters:id,first_name,last_name,email,mobile_number,status',
+'internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
 
         'mobiles',
 
@@ -2472,7 +2483,17 @@ public function hrMaster(
                         'status' =>
                             $hr->company->status,
 
-                        'internal_owners' => $hr->company->internalOwners->map(fn ($user) => ['id'=>$user->id,'name'=>trim(($user->first_name ?? '').' '.($user->last_name ?? '')),'email'=>$user->email,'mobile_number'=>$user->mobile_number,'status'=>$user->status,'is_super_admin_default'=>(int)$user->id === 1])->values(),
+                       'internal_owners' => $hr->company->internalOwners
+    ->map(fn ($user) => [
+        'id' => $user->id,
+        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
+        'email' => $user->email,
+        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+        'mobile_number' => $user->mobile_number,
+        'status' => $user->status,
+        'is_super_admin_default' => (int) $user->id === 1,
+    ])
+    ->values(),
                     ]
                     : null,
 
@@ -2521,7 +2542,16 @@ public function hrMaster(
                     )
                     ->values(),
 
-            'internal_recruiters' => $hr->internalRecruiters->map(fn ($user) => ['id'=>$user->id,'name'=>trim(($user->first_name ?? '').' '.($user->last_name ?? '')),'email'=>$user->email,'mobile_number'=>$user->mobile_number,'status'=>$user->status])->values(),
+            'internal_recruiters' => $hr->internalRecruiters
+    ->map(fn ($user) => [
+        'id' => $user->id,
+        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
+        'email' => $user->email,
+        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+        'mobile_number' => $user->mobile_number,
+        'status' => $user->status,
+    ])
+    ->values(),
 
             'communication_preferences' => [
                 'hiring_updates' =>
@@ -2877,22 +2907,26 @@ public function comments(
             ]);
 
         if ($request->filled('search')) {
-            $search = trim((string) $request->search);
+    $search = trim((string) $request->search);
 
-            $query->where(function ($q) use ($search) {
-                $q->where('comment', 'like', "%{$search}%")
-                    ->orWhereHas('commenter', function ($userQuery) use ($search) {
-                        $userQuery
-                            ->where('first_name', 'like', "%{$search}%")
-                            ->orWhere('last_name', 'like', "%{$search}%")
-                            ->orWhere('email', 'like', "%{$search}%")
-                            ->orWhereRaw(
-                                "CONCAT(first_name, ' ', last_name) LIKE ?",
-                                ["%{$search}%"]
-                            );
-                    });
+    $query->where(function ($q) use ($search) {
+        $q->where('comment', 'like', "%{$search}%")
+            ->orWhereHas('commenter', function ($userQuery) use ($search) {
+                $userQuery
+                    ->where('first_name', 'like', "%{$search}%")
+                    ->orWhere('last_name', 'like', "%{$search}%")
+                    ->orWhere('email', 'like', "%{$search}%")
+                    ->orWhereRaw(
+                        "CONCAT(first_name, ' ', last_name) LIKE ?",
+                        ["%{$search}%"]
+                    );
+
+                if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
+                    $userQuery->orWhere('mobile_number', '=', $search);
+                }
             });
-        }
+    });
+}
 
         if ($request->filled('from_date')) {
             $query->whereDate('created_at', '>=', $request->from_date);
@@ -3005,9 +3039,7 @@ private function formatHrComment(
 
                 'email' => $user->email,
 
-                'avatar_url' => $user->avatar
-                    ? asset('storage/' . $user->avatar)
-                    : null,
+               'avatar_url' => app(UserAvatarService::class)->cachedAvatarUrl($user),
             ]
             : null,
 

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Audit;
 
 use App\Http\Controllers\Controller;
 use App\Models\Audit\AtsAuditLog;
+use App\Services\UserAvatarService;
 use App\Models\User;
 use App\Services\AuditLogService;
 use Illuminate\Http\Request;
@@ -13,9 +14,13 @@ use Illuminate\Support\Facades\Validator;
 class AuditLogController extends Controller
 {
 
-    private function formatChangedFields($changedFields): ?array
-    {
-        $decode = static function ($value) {
+private ?array $jobAuditStatusNames = null;
+  private function formatChangedFields(
+    $changedFields,
+    bool $isJobAudit = false
+): ?array
+{
+    $decode = static function ($value) {
             if (is_string($value)) {
                 $text = ltrim($value);
                 if (str_starts_with($text, '{') || str_starts_with($text, '[')) {
@@ -46,7 +51,16 @@ class AuditLogController extends Controller
                 ucwords(str_replace(['_', '-'], ' ', $field)));
         };
 
-        $display = function ($value, string $field = '') use (&$display, $decode, $isHidden, $label): string {
+      $display = function (
+    $value,
+    string $field = ''
+) use (
+    &$display,
+    $decode,
+    $isHidden,
+    $label,
+    $isJobAudit
+): string {
             $value = $decode($value);
             if ($value === null || $value === '') {
                 return 'Not provided';
@@ -54,6 +68,31 @@ class AuditLogController extends Controller
             if (is_bool($value)) {
                 return $value ? 'Yes' : 'No';
             }
+            // Display job status names instead of status IDs.
+if (
+    $isJobAudit
+    && in_array($field, [
+        'status_id',
+        'admin_status_id',
+    ], true)
+    && (
+        is_int($value)
+        || (is_string($value) && ctype_digit($value))
+    )
+) {
+
+    $this->jobAuditStatusNames ??=
+        \Illuminate\Support\Facades\DB::table(
+            'ats_master_statuses'
+        )
+        ->pluck('name', 'id')
+        ->all();
+
+    return (string) (
+        $this->jobAuditStatusNames[(int) $value]
+        ?? $value
+    );
+}
             if (is_array($value)) {
                 $parts = [];
                 $list = array_is_list($value);
@@ -436,7 +475,8 @@ class AuditLogController extends Controller
         |
         | Default = blank array.
         | Module selected = only that module's audited entities.
-        | entity_search = display_name only.
+       | entity_search = entity ID, name, email, exact mobile,
+| candidate ID, job ID, job title, company ID and company name.
         | No entity pagination.
         |
         |--------------------------------------------------------------------------
@@ -477,8 +517,14 @@ class AuditLogController extends Controller
                     ->orderByDesc(
                         'updated_at'
                     )
-                    ->get()
-                    ->map(
+                  ->get()
+->filter(function (AtsAuditLog $auditLog) use ($request) {
+    return $this->matchesEntitySearch(
+        $auditLog,
+        trim((string) $request->input('entity_search', ''))
+    );
+})
+->map(
                         function (
                             AtsAuditLog $auditLog
                         ) {
@@ -516,36 +562,7 @@ class AuditLogController extends Controller
                     )
                     ->values();
 
-            if (
-                $request->filled(
-                    'entity_search'
-                )
-            ) {
-                $entitySearch =
-                    trim(
-                        (string) $request
-                            ->entity_search
-                    );
-
-                $entities =
-                    $entities
-                        ->filter(
-                            function (
-                                array $entity
-                            ) use (
-                                $entitySearch
-                            ) {
-                                return stripos(
-                                    (string) (
-                                        $entity['display_name']
-                                        ?? ''
-                                    ),
-                                    $entitySearch
-                                ) !== false;
-                            }
-                        )
-                        ->values();
-            }
+           
         }
 
         /*
@@ -704,6 +721,9 @@ class AuditLogController extends Controller
                                 ]
                                 ?? $actorUser?->full_name
                                 ?? ('User #' . $atsUserId),
+                                'profile_image' => $actorUser
+    ? app(UserAvatarService::class)->cachedAvatarUrl($actorUser)
+    : null,
 
                             'role' =>
                                 $actorUser?->roles
@@ -1463,6 +1483,9 @@ class AuditLogController extends Controller
                 'name' =>
                     $activity['actor_name']
                     ?? $actorUser?->full_name,
+                    'profile_image' => $actorUser
+    ? app(UserAvatarService::class)->cachedAvatarUrl($actorUser)
+    : null,
 
                 'role' =>
                     $actorUser?->roles
@@ -1499,15 +1522,167 @@ class AuditLogController extends Controller
                     ?? 'success'
                 ),
 
-         'change_details' =>
+        'change_details' =>
     $this->formatChangedFields(
         data_get(
             $activity,
             'data.changed_fields'
-        )
+        ),
+        $auditRecord->module === 'jobs'
+            && $auditRecord->entity_type === 'job'
     ),
         ];
     }
+    private function matchesEntitySearch(
+    AtsAuditLog $auditLog,
+    string $search
+): bool {
+
+    if ($search === '') {
+        return true;
+    }
+
+    $isNumeric = ctype_digit($search);
+
+    $isMobile =
+        preg_match('/^[0-9]{10}$/D', $search) === 1;
+
+    // Exact entity ID search
+    if (
+        $isNumeric
+        && (int) $auditLog->entity_id === (int) $search
+    ) {
+        return true;
+    }
+
+    // Existing entity display name search
+    if (
+        mb_stripos(
+            $this->resolveEntityDisplayName($auditLog),
+            $search
+        ) !== false
+    ) {
+        return true;
+    }
+
+    $idFields = [
+        'candidate_id',
+        'external_candidate_id',
+        'ats_candidate_id',
+        'workassist_candidate_id',
+        'job_id',
+        'external_job_id',
+        'ats_job_id',
+        'workassist_job_id',
+        'company_id',
+        'user_id',
+        'ats_user_id',
+    ];
+
+    $textFields = [
+        'name',
+        'full_name',
+        'first_name',
+        'last_name',
+        'candidate_name',
+        'job_title',
+        'title',
+        'company_name',
+        'email',
+        'email_id',
+        'email_address',
+        'candidate_email',
+    ];
+
+    $mobileFields = [
+        'mobile',
+        'mobile_number',
+        'candidate_mobile',
+        'candidate_mobile_number',
+        'phone',
+        'phone_number',
+    ];
+
+    $matches = function (
+        $value,
+        string $field = ''
+    ) use (
+        &$matches,
+        $search,
+        $isNumeric,
+        $isMobile,
+        $idFields,
+        $textFields,
+        $mobileFields
+    ): bool {
+
+        $field = strtolower($field);
+
+        // Never search sensitive fields
+        if (
+            preg_match(
+                '/password|token|secret|auth_key|api_key|credential/',
+                $field
+            ) === 1
+        ) {
+            return false;
+        }
+
+        if (is_array($value)) {
+
+            foreach ($value as $key => $item) {
+
+                $childField =
+                    is_numeric($key)
+                    || in_array($key, ['old', 'new'], true)
+                        ? $field
+                        : (string) $key;
+
+                if ($matches($item, $childField)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (! is_scalar($value)) {
+            return false;
+        }
+
+        $value = trim((string) $value);
+
+        // Exact mobile number search
+        if (in_array($field, $mobileFields, true)) {
+            return $isMobile && $value === $search;
+        }
+
+        // Exact ID search
+        if (in_array($field, $idFields, true)) {
+            return $isNumeric
+                && ctype_digit($value)
+                && (int) $value === (int) $search;
+        }
+
+        // Name, email, job title and company name
+        if (in_array($field, $textFields, true)) {
+            return mb_stripos($value, $search) !== false;
+        }
+
+        return false;
+    };
+
+    foreach ($auditLog->activity_logs ?? [] as $activity) {
+
+        $data = $activity['data'] ?? [];
+
+        if ($matches($data)) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
     private function resolveEntityDisplayName(
         AtsAuditLog $auditLog

@@ -7,6 +7,7 @@ use App\Mail\AtsOfferLetterMail;
 use App\Models\Approval\AtsEmailApproval;
 use App\Models\Candidates\AtsCandidateActivity;
 use App\Models\Candidates\CandidatePipelineMapping;
+use App\Services\UserAvatarService;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Offer\AtsOffer;
@@ -248,11 +249,10 @@ class OfferController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $query =
-                AtsOffer::query()
-                    ->whereHas('pipelineMapping.pipeline', function ($q) use ($request) {
-                        $q->where('organization_id', $request->user()->organization_id);
-                    })
+        $query = $this->applyOfferVisibility(
+    AtsOffer::query(),
+    $request->user()
+)
                     ->with([
                         'pipelineMapping.candidate.professionalDetail',
                         'pipelineMapping.job.companyDetail.company',
@@ -261,7 +261,7 @@ class OfferController extends Controller
 
                         'offerLetterTemplate:id,name',
 
-                        'creator:id,first_name,last_name,email,mobile_number',
+                        'creator:id,first_name,last_name,email,mobile_number,avatar',
                     ]);
 
             /*
@@ -566,6 +566,8 @@ class OfferController extends Controller
                                     'mobile_number' => $offer
                                         ->creator
                                         ->mobile_number,
+                                        'profile_image' => app(UserAvatarService::class)
+    ->cachedAvatarUrl($offer->creator),
                                 ];
                             }
 
@@ -1023,6 +1025,12 @@ class OfferController extends Controller
                     $ownersMaster
                         ->filter(
                             function ($owner) use ($ownerSearchLower) {
+                                if (
+    preg_match('/^[0-9]{10}$/D', $ownerSearchLower)
+    && (string) ($owner['mobile_number'] ?? '') === $ownerSearchLower
+) {
+    return true;
+}
 
                                 $name =
                                     mb_strtolower(
@@ -1105,6 +1113,17 @@ class OfferController extends Controller
                     $resolvedOffers
                         ->filter(
                             function ($row) use ($searchLower) {
+                                $mobileNumber = trim(
+    (string) ($row['candidate']['mobile_number'] ?? '')
+);
+
+if (preg_match('/^[0-9]{10}$/D', $searchLower)) {
+    $mobileParts = preg_split('/\s+/', $mobileNumber);
+
+    if (end($mobileParts) === $searchLower) {
+        return true;
+    }
+}
 
                                 $searchableValues = [
                                     $row['job']['company_name'] ?? '',
@@ -1533,14 +1552,17 @@ class OfferController extends Controller
     public function createContext(Request $request, $mappingId)
     {
         try {
-            $mapping = CandidatePipelineMapping::with([
-                'candidate',
-                'candidate.professionalDetail',
-                'job',
-            ])
-                ->where('id', $mappingId)
-                ->where('status', 'active')
-                ->first();
+           $mapping = $this->applyOfferMappingVisibility(
+    CandidatePipelineMapping::with([
+        'candidate',
+        'candidate.professionalDetail',
+        'job',
+    ]),
+    $request->user()
+)
+    ->where('id', $mappingId)
+    ->where('status', 'active')
+    ->first();
 
             if (! $mapping) {
                 return response()->json(
@@ -2542,10 +2564,12 @@ class OfferController extends Controller
     */
     public function show(Request $request, $id)
     {
-        $offer = AtsOffer::query()
-            ->where('id', $id)
-            ->first();
-
+       $offer = $this->applyOfferVisibility(
+    AtsOffer::query(),
+    $request->user()
+)
+    ->where('id', $id)
+    ->first();
         if (! $offer) {
             return response()->json(
                 data_res(
@@ -3368,17 +3392,20 @@ class OfferController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $offer = AtsOffer::with([
-                'pipelineMapping.candidate.professionalDetail',
-                'pipelineMapping.job',
-                'compensationComponents',
-                'attachments',
-                'offerLetterTemplate',
+           $offer = $this->applyOfferVisibility(
+    AtsOffer::with([
+        'pipelineMapping.candidate.professionalDetail',
+        'pipelineMapping.job',
+        'compensationComponents',
+        'attachments',
+        'offerLetterTemplate',
 
-                'creator:id,first_name,last_name,email,mobile_number',
-            ])
-                ->where('id', $id)
-                ->first();
+        'creator:id,first_name,last_name,email,mobile_number,avatar',
+    ]),
+    $request->user()
+)
+    ->where('id', $id)
+    ->first();
 
             if (! $offer) {
                 return response()->json(
@@ -3619,6 +3646,8 @@ class OfferController extends Controller
 
                     'mobile_number' => $offer->creator
                         ->mobile_number,
+                        'profile_image' => app(UserAvatarService::class)
+    ->cachedAvatarUrl($offer->creator),
                 ];
             }
 
@@ -4767,7 +4796,79 @@ class OfferController extends Controller
 
         return null;
     }
+private function applyOfferMappingVisibility($query, ?User $user)
+{
+    if (! $user || ! $user->organization_id) {
+        return $query->whereRaw('1 = 0');
+    }
 
+    $organizationId = (int) $user->organization_id;
+    $userId = (int) $user->id;
+
+    $query->whereHas('pipeline', function ($pipelineQuery) use ($organizationId) {
+        $pipelineQuery->where('organization_id', $organizationId);
+    });
+
+    if (! $user->hasRole('super-admin')) {
+
+        $query->where(function ($visibilityQuery) use ($userId, $organizationId) {
+
+            // Own ATS jobs.
+            $visibilityQuery->where(function ($ownJobQuery) use ($userId) {
+
+                $ownJobQuery->whereIn('job_source', [
+                    'ats_jobs_only',
+                    'ats_posted_workassist_job',
+                ])->whereHas('job', function ($jobQuery) use ($userId) {
+                    $jobQuery->where('recruiter_id', $userId);
+                });
+
+            })
+
+            // CVs sourced by the logged-in user.
+            ->orWhereHas(
+                'atsApplication',
+                function ($applicationQuery) use ($userId, $organizationId) {
+
+                    $applicationQuery
+                        ->where('organization_id', $organizationId)
+                        ->where(function ($sourceQuery) use ($userId) {
+
+                            $sourceQuery->where('sourced_by', $userId)
+
+                                ->orWhere(function ($approvalQuery) use ($userId) {
+
+                                    $approvalQuery->whereNull('sourced_by')
+                                        ->whereHas('cvApproval', function ($cvQuery) use ($userId) {
+                                            $cvQuery->where('requested_by', $userId)
+                                                ->where('status', 'Approved');
+                                        });
+
+                                });
+
+                        });
+
+                }
+            );
+
+        });
+    }
+
+    return $query;
+}
+
+private function applyOfferVisibility($query, ?User $user)
+{
+    return $query->whereHas(
+        'pipelineMapping',
+        function ($mappingQuery) use ($user) {
+            $this->applyOfferMappingVisibility(
+                $mappingQuery,
+                $user
+            );
+        }
+    );
+}
     private function jobFlowNotificationUserIds(
         CandidatePipelineMapping $mapping,
         int $organizationId,

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreUserRequest;
 use App\Http\Requests\UpdateUserRequest;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
+use App\Services\UserAvatarService;
 use App\Models\User;
 use App\Models\Role;
 use Illuminate\Http\Request;
@@ -47,8 +48,17 @@ class UserController extends Controller
                         "CONCAT(first_name, ' ', last_name) LIKE ?",
                         ["%{$search}%"]
                     )
-                    ->orWhere('email', 'like', "%{$search}%")
-                    ->orWhere('mobile_number', 'like', "%{$search}%");
+                 ->orWhere('email', 'like', "%{$search}%")
+->when(
+    preg_match('/^[0-9]{10}$/D', trim((string) $search)) === 1,
+    function ($mobileQuery) use ($search) {
+        $mobileQuery->orWhere(
+            'mobile_number',
+            '=',
+            trim((string) $search)
+        );
+    }
+);
             });
         })
 
@@ -80,7 +90,14 @@ class UserController extends Controller
 
         ->latest()
         ->paginate($request->get('per_page', 50));
+$users->getCollection()->transform(function ($user) {
+    $user->setAttribute(
+        'profile_image',
+        app(UserAvatarService::class)->cachedAvatarUrl($user)
+    );
 
+    return $user;
+});
     return response()->json($users);
 }
     
@@ -342,6 +359,10 @@ public function show(Request $request, User $user)
             'organization',
             'workassistRecruiterMapping',
         ]);
+        $userData->setAttribute(
+    'profile_image',
+    app(UserAvatarService::class)->cachedAvatarUrl($userData)
+);
 
     $auditLog = null;
 

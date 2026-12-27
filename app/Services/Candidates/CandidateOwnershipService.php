@@ -7,171 +7,13 @@ use App\Models\Job\JobBasicDetail;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Models\User;
 use App\Models\WorkManage\WorkManageTaskCandidate;
 use LogicException;
 
 class CandidateOwnershipService
 {
-    // public function resolve(
-    //     int $organizationId,
-    //     int $jobId,
-    //     string $candidateSource,
-    //     int $candidateId,
-    //     int $userId
-    // ): array {
-
-    //     if (DB::transactionLevel() === 0) {
-    //         throw new LogicException(
-    //             'Ownership validation requires a transaction.'
-    //         );
-    //     }
-
-    //     if (! in_array($candidateSource, [
-    //         'ats_candidate',
-    //         'workassist_candidate'
-    //     ], true)) {
-    //         throw ValidationException::withMessages([
-    //             'candidate_source' => [
-    //                 'Invalid candidate source.'
-    //             ],
-    //         ]);
-    //     }
-
-    //     $field = $candidateSource === 'workassist_candidate'
-    //         ? 'external_candidate_id'
-    //         : 'candidate_id';
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Lock Particular Job
-    //     |--------------------------------------------------------------------------
-    //     */
-
-    //     $job = JobBasicDetail::query()
-    //         ->lockForUpdate()
-    //         ->findOrFail($jobId);
-
-    //     $job->loadMissing('companyDetail.company');
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Company Wise Ownership Days
-    //     |--------------------------------------------------------------------------
-    //     */
-
-    //     $days = min(65535, max(1, (int) (
-    //         $job->companyDetail?->company?->candidate_ownership_days ?? 7
-    //     )));
-
-    //     $now = Carbon::now('UTC');
-
-    //     $active = [];
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Check Only CV Approval Ownership
-    //     |--------------------------------------------------------------------------
-    //     |
-    //     | Candidate creator is not checked.
-    //     | Candidate profile ownership is not checked.
-    //     | Work Manage task ownership is not checked.
-    //     |
-    //     | Ownership applies to same candidate + same job only.
-    //     |
-    //     */
-
-    //     $approvals = AtsCandidateCvApproval::query()
-    //         ->where('organization_id', $organizationId)
-    //         ->where('job_id', $jobId)
-    //         ->where('candidate_source', $candidateSource)
-    //         ->where($field, $candidateId)
-    //         ->lockForUpdate()
-    //         ->get();
-
-    //     foreach ($approvals as $approval) {
-
-    //         $approvalDays = (int) (
-    //             $approval->candidate_ownership_days ?? $days
-    //         );
-
-    //         $expiry = $this->expiry(
-    //             $approval->ownership_expires_at,
-    //             $approval->created_at,
-    //             $approvalDays
-    //         );
-
-    //         if ($expiry && $now->lessThan($expiry)) {
-
-    //             $active[] = [
-    //                 (int) $approval->requested_by,
-    //                 $approvalDays,
-    //                 $expiry
-    //             ];
-    //         }
-    //     }
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Block Other Users During Active CV Approval Ownership
-    //     |--------------------------------------------------------------------------
-    //     */
-
-    //     foreach ($active as [$owner, $period, $expiry]) {
-
-    //         if ($owner !== $userId) {
-
-    //             throw ValidationException::withMessages([
-    //                 $field => [
-    //                     'Candidate is currently assigned to another user for this job. You can request after '
-    //                     . $expiry->copy()
-    //                         ->timezone('Asia/Kolkata')
-    //                         ->format('d-m-Y h:i A')
-    //                     . '.'
-    //                 ],
-    //             ]);
-    //         }
-    //     }
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Preserve Existing Active Ownership
-    //     |--------------------------------------------------------------------------
-    //     */
-
-    //     usort(
-    //         $active,
-    //         fn ($a, $b) =>
-    //             $a[2]->timestamp <=> $b[2]->timestamp
-    //     );
-
-    //     if ($active) {
-
-    //         return [
-    //             'candidate_ownership_days' =>
-    //                 $active[0][1],
-
-    //             'ownership_expires_at' =>
-    //                 $active[0][2]->copy()->utc(),
-    //         ];
-    //     }
-
-    //     /*
-    //     |--------------------------------------------------------------------------
-    //     | Calculate New CV Approval Ownership
-    //     |--------------------------------------------------------------------------
-    //     */
-
-    //     return [
-    //         'candidate_ownership_days' => $days,
-
-    //         'ownership_expires_at' => $now->copy()
-    //             ->timezone('Asia/Kolkata')
-    //             ->startOfDay()
-    //             ->addDays($days)
-    //             ->utc(),
-    //     ];
-    // }
-
+   
     public function resolve(
     int $organizationId,
     int $jobId,
@@ -354,10 +196,23 @@ $hasExpiredTaskOwnership = false;
     foreach ($active as [$owner, $period, $expiry]) {
 
         if ($owner !== $userId) {
+            $assignedUser = User::query()
+    ->where('organization_id', $organizationId)
+    ->find($owner);
+
+$assignedUserName = trim(
+    ($assignedUser?->first_name ?? '')
+    . ' '
+    . ($assignedUser?->last_name ?? '')
+);
+
+$assignedUserName = $assignedUserName ?: 'another user';
 
             throw ValidationException::withMessages([
                 $field => [
-                    'Candidate is currently assigned to another user for this job. You can request after '
+                    'Candidate is currently assigned to '
+. $assignedUserName
+. ' for this job. You can request after '
                     . $expiry->copy()
                         ->timezone('Asia/Kolkata')
                         ->format('d-m-Y h:i A')

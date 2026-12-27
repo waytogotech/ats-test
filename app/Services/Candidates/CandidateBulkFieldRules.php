@@ -11,34 +11,23 @@ use Illuminate\Validation\Validator as LaravelValidator;
  */
 class CandidateBulkFieldRules
 {
-   public static function flattened(array $parsed): array
-{
-    $candidate = (array) (
-        $parsed['candidate'] ?? []
-    );
+    public static function flattened(array $parsed): array
+    {
+        $candidate = (array) ($parsed['candidate'] ?? []);
+        $professional = (array) ($parsed['professional_details'] ?? []);
 
-    $professional = (array) (
-        $parsed['professional_details'] ?? []
-    );
-
-    return array_merge(
-        $candidate,
-        $professional,
-        [
+        return array_merge($candidate, $professional, [
             'skills' => $parsed['skills'] ?? [],
-            'tags' => $parsed['tags'] ?? [],
+           'tags' => $parsed['tags'] ?? [],
 
-            'previous_experiences' =>
-                array_key_exists('previous_experiences', $parsed)
-                    ? $parsed['previous_experiences']
-                    : [],
+'previous_experiences' =>
+    array_key_exists('previous_experiences', $parsed)
+        ? $parsed['previous_experiences']
+        : [],
 
-            'resume' => null,
-        ]
-    );
-}
-
-
+'resume' => null,
+        ]);
+    }
 
 public static function rules(?string $status = null): array
 {
@@ -60,7 +49,7 @@ public static function rules(?string $status = null): array
         'current_ctc_unit' => 'nullable|string|max:20',
 
         'gender' => 'required|string|max:50',
-        'date_of_birth' => 'required|date|before:today',
+      'date_of_birth' => 'required|date|before:today',
 
         'linkedin_profile' => 'nullable|string|max:500',
 
@@ -81,11 +70,9 @@ public static function rules(?string $status = null): array
         'expected_ctc_unit' => 'nullable|string|max:20',
 
         'preferred_location' => 'nullable|string|max:255',
-        'variable_pay' =>
-    'nullable|numeric|min:0',
+        'variable_pay' => 'nullable|numeric|min:0',
 
-'compensation_benefits' =>
-    'nullable|array',
+'compensation_benefits' => 'nullable|array',
 
 'compensation_benefits.*' => [
     'required',
@@ -97,14 +84,11 @@ public static function rules(?string $status = null): array
     )->where('type', 'compensation_benefits'),
 ],
 
-'other_benefits' =>
-    'nullable|string',
+'other_benefits' => 'nullable|string',
 
-'performance_ratings' =>
-    'nullable|array|max:3',
+'performance_ratings' => 'nullable|array|max:3',
 
-'performance_ratings.*' =>
-    'required|array:year,rating',
+'performance_ratings.*' => 'required|array:year,rating',
 
 'performance_ratings.*.year' =>
     'required|integer|min:1900|max:' . now()->year . '|distinct',
@@ -112,11 +96,9 @@ public static function rules(?string $status = null): array
 'performance_ratings.*.rating' =>
     'required|numeric|min:0|max:5',
 
-'reason_for_job_change' =>
-    'nullable|string',
+'reason_for_job_change' => 'nullable|string',
 
-'previous_experiences' =>
-    'sometimes|array',
+'previous_experiences' => 'sometimes|array',
 
 'previous_experiences.*' =>
     'required|array:id,company_name,job_title,experience,experience_year,experience_month',
