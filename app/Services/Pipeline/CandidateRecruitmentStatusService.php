@@ -3,6 +3,7 @@
 namespace App\Services\Pipeline;
 
 use App\Models\Approval\AtsEmailApproval;
+use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Interview\AtsInterview;
 use App\Models\Offer\AtsOffer;
@@ -14,7 +15,6 @@ use App\Services\CandidateApplicationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
-use App\Models\Approval\AtsEmailApprovalBatchItem;
 
 class CandidateRecruitmentStatusService
 {
@@ -73,6 +73,25 @@ class CandidateRecruitmentStatusService
         );
     }
 
+    public static function hasPendingCvApproval(
+        CandidatePipelineMapping $mapping
+    ): bool {
+
+        if (! in_array($mapping->job_source, [
+            'ats_jobs_only',
+            'ats_posted_workassist_job',
+        ], true)) {
+            return false;
+        }
+
+        return $mapping->atsApplication()
+            ->where(
+                'application_status_id',
+                CandidateApplicationService::UNDER_REVIEW
+            )
+            ->exists();
+    }
+
     public static function getNextActiveStage(
         CandidatePipelineMapping $mapping,
         PipelineStage $currentStage
@@ -101,6 +120,14 @@ class CandidateRecruitmentStatusService
     ): array {
 
         $errors = [];
+        if (self::hasPendingCvApproval($mapping)) {
+            return [
+                'is_allowed' => false,
+                'errors' => [
+                    'CV approval is pending. Candidate cannot move to another stage.',
+                ],
+            ];
+        }
 
         if (
             (int) $mapping->pipeline_id !==
@@ -137,7 +164,7 @@ class CandidateRecruitmentStatusService
                 )
                 ->where('pipeline_id', $mapping->pipeline_id)
                 ->where('pipeline_stage_id', $stage->id)
-                              ->latest('id')
+                ->latest('id')
                 ->first();
 
             // Bulk email approval fallback.
@@ -359,6 +386,9 @@ class CandidateRecruitmentStatusService
                 return $mapping;
             }
 
+            if (self::hasPendingCvApproval($mapping)) {
+                return $mapping;
+            }
             $currentStage = $mapping->pipelineStage;
 
             if (
@@ -548,7 +578,15 @@ class CandidateRecruitmentStatusService
             'action_required' => 'none',
             'message' => '',
         ];
+        if (self::hasPendingCvApproval($mapping)) {
 
+            $response['action_required'] = 'cv_approval_pending';
+
+            $response['message'] =
+                'CV approval is pending. Candidate cannot move to another stage.';
+
+            return $response;
+        }
         if ($completed) {
             $response['action_required'] = 'process_completed';
             $response['message'] = 'This recruitment process is already completed.';
@@ -642,7 +680,12 @@ class CandidateRecruitmentStatusService
                     'recruitment_status' => 'Invalid recruitment organization.',
                 ]);
             }
+            if (self::hasPendingCvApproval($lockedMapping)) {
 
+                throw ValidationException::withMessages([
+                    'recruitment_status' => 'CV approval is pending. Recruitment status cannot be changed.',
+                ]);
+            }
             $oldStatus =
                 $lockedMapping->recruitment_status
                 ?? 'in_progress';

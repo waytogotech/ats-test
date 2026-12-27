@@ -8237,6 +8237,23 @@ public function job_status_change(Request $request)
         if (! $job) {
             return response()->json(data_res(404, 'Job not found', null), 404);
         }
+        // Prevent self-approval through the job status change API.
+if (
+    (int) $job->recruiter_id === (int) $loginUser->id
+    && in_array((int) $request->status_id, [26, 28, 31, 32], true)
+) {
+    return response()->json(
+        data_res(
+            403,
+            'You cannot approve, reject, activate or repost a job created by you.',
+            [
+                'job_id' => $job->id,
+                'status_id' => (int) $job->status_id,
+            ]
+        ),
+        403
+    );
+}
 
         if (in_array((int) $request->status_id, [26, 28, 31], true)
             && app(\App\Services\Approvals\ApprovalQueryService::class)->hasActiveQueries(
