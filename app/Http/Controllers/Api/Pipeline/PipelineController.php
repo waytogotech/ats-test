@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\Pipeline;
 use App\Http\Controllers\Controller;
 use App\Models\Approval\AtsCandidateCvApproval;
 use App\Models\Approval\AtsEmailApproval;
-use App\Services\UserAvatarService;
 use App\Models\AtsCommon\AtsJobMapping;
 use App\Models\AtsCommon\AtsUserRecruiterMapping;
 use App\Models\Candidates\AtsCandidateActivity;
@@ -24,6 +23,7 @@ use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
 use App\Services\Pipeline\CandidateRecruitmentStatusService;
+use App\Services\UserAvatarService;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -48,7 +48,7 @@ class PipelineController extends Controller
                 'stages',
                 'company:id,company_name',
                 'company:id,company_name',
-               'creator:id,first_name,last_name,email,mobile_number,status,avatar',
+                'creator:id,first_name,last_name,email,mobile_number,status,avatar',
             ])
                 ->withCount([
                     'jobPipelineMappings as jobs_count' => function ($q) {
@@ -327,13 +327,13 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-          $atsJobs = JobBasicDetail::query()
-    ->with([
-        'companyDetail.company',
-    ])
-    ->whereIn('id', $atsJobIds)
-    ->get()
-    ->keyBy('id');
+            $atsJobs = JobBasicDetail::query()
+                ->with([
+                    'companyDetail.company',
+                ])
+                ->whereIn('id', $atsJobIds)
+                ->get()
+                ->keyBy('id');
 
             /*
             |--------------------------------------------------------------------------
@@ -720,57 +720,57 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-          $candidateMatchesSearch = function (
-    array $candidate
-) use ($search): bool {
+            $candidateMatchesSearch = function (
+                array $candidate
+            ) use ($search): bool {
 
-    if ($search === '') {
-        return true;
-    }
+                if ($search === '') {
+                    return true;
+                }
 
-    $searchValue = mb_strtolower($search);
+                $searchValue = mb_strtolower($search);
 
-    $candidateName = mb_strtolower(
-        (string) ($candidate['name'] ?? '')
-    );
+                $candidateName = mb_strtolower(
+                    (string) ($candidate['name'] ?? '')
+                );
 
-    $candidateEmail = mb_strtolower(
-        (string) ($candidate['email'] ?? '')
-    );
+                $candidateEmail = mb_strtolower(
+                    (string) ($candidate['email'] ?? '')
+                );
 
-    $candidateMobile = trim(
-        (string) ($candidate['mobile_number'] ?? '')
-    );
+                $candidateMobile = trim(
+                    (string) ($candidate['mobile_number'] ?? '')
+                );
 
-    $candidateIds = [
-        $candidate['candidate_id'] ?? null,
-        $candidate['external_candidate_id'] ?? null,
-    ];
+                $candidateIds = [
+                    $candidate['candidate_id'] ?? null,
+                    $candidate['external_candidate_id'] ?? null,
+                ];
 
-    $candidateIdMatches = false;
+                $candidateIdMatches = false;
 
-    if (ctype_digit($search)) {
-        foreach ($candidateIds as $candidateId) {
-            if (
-                $candidateId !== null
-                && (int) $candidateId === (int) $search
-            ) {
-                $candidateIdMatches = true;
-                break;
-            }
-        }
-    }
+                if (ctype_digit($search)) {
+                    foreach ($candidateIds as $candidateId) {
+                        if (
+                            $candidateId !== null
+                            && (int) $candidateId === (int) $search
+                        ) {
+                            $candidateIdMatches = true;
+                            break;
+                        }
+                    }
+                }
 
-    $mobileMatches =
-        preg_match('/^[0-9]{10}$/D', $search) === 1
-        && $candidateMobile === $search;
+                $mobileMatches =
+                    preg_match('/^[0-9]{10}$/D', $search) === 1
+                    && $candidateMobile === $search;
 
-    return
-        str_contains($candidateName, $searchValue)
-        || str_contains($candidateEmail, $searchValue)
-        || $mobileMatches
-        || $candidateIdMatches;
-};
+                return
+                    str_contains($candidateName, $searchValue)
+                    || str_contains($candidateEmail, $searchValue)
+                    || $mobileMatches
+                    || $candidateIdMatches;
+            };
 
             /*
             |--------------------------------------------------------------------------
@@ -926,66 +926,66 @@ class PipelineController extends Controller
                             |--------------------------------------------------------------------------
                             */
 
-                          if ($search === '') {
+                            if ($search === '') {
 
-    $jobMatchesSearch = true;
+                                $jobMatchesSearch = true;
 
-} else {
+                            } else {
 
-    $searchValue = mb_strtolower($search);
+                                $searchValue = mb_strtolower($search);
 
-    $jobTitleValue = mb_strtolower(
-        (string) $jobTitle
-    );
+                                $jobTitleValue = mb_strtolower(
+                                    (string) $jobTitle
+                                );
 
-    if ($mapping->job_source === 'workassist_job') {
+                                if ($mapping->job_source === 'workassist_job') {
 
-        $companyId = data_get($job, 'company_id')
-            ?? data_get($job, 'company_details.id');
+                                    $companyId = data_get($job, 'company_id')
+                                        ?? data_get($job, 'company_details.id');
 
-        $companyName = data_get($job, 'company_name')
-            ?? data_get($job, 'company_details.name')
-            ?? '';
+                                    $companyName = data_get($job, 'company_name')
+                                        ?? data_get($job, 'company_details.name')
+                                        ?? '';
 
-    } else {
+                                } else {
 
-        $companyId = $job?->companyDetail?->company_id ?? 0;
+                                    $companyId = $job?->companyDetail?->company_id ?? 0;
 
-        $companyName = (int) $companyId === 0
-            ? 'Way to go'
-            : ($job?->companyDetail?->company?->company_name ?? '');
-    }
+                                    $companyName = (int) $companyId === 0
+                                        ? 'Way to go'
+                                        : ($job?->companyDetail?->company?->company_name ?? '');
+                                }
 
-    $searchableIds = [
-        $mapping->job_id,
-        $mapping->external_job_id,
-        $companyId,
-    ];
+                                $searchableIds = [
+                                    $mapping->job_id,
+                                    $mapping->external_job_id,
+                                    $companyId,
+                                ];
 
-    $idMatches = false;
+                                $idMatches = false;
 
-    if (ctype_digit($search)) {
+                                if (ctype_digit($search)) {
 
-        foreach ($searchableIds as $id) {
+                                    foreach ($searchableIds as $id) {
 
-            if (
-                $id !== null
-                && (int) $id === (int) $search
-            ) {
-                $idMatches = true;
-                break;
-            }
-        }
-    }
+                                        if (
+                                            $id !== null
+                                            && (int) $id === (int) $search
+                                        ) {
+                                            $idMatches = true;
+                                            break;
+                                        }
+                                    }
+                                }
 
-    $jobMatchesSearch =
-        $idMatches
-        || str_contains($jobTitleValue, $searchValue)
-        || str_contains(
-            mb_strtolower((string) $companyName),
-            $searchValue
-        );
-}
+                                $jobMatchesSearch =
+                                    $idMatches
+                                    || str_contains($jobTitleValue, $searchValue)
+                                    || str_contains(
+                                        mb_strtolower((string) $companyName),
+                                        $searchValue
+                                    );
+                            }
 
                             /*
                             |--------------------------------------------------------------------------
@@ -1422,7 +1422,7 @@ class PipelineController extends Controller
 
                 return $stage;
             })
-                        ->filter(function ($stage) {
+            ->filter(function ($stage) {
                 return ($stage['status'] ?? 'active') === 'active';
             })
             ->values();
@@ -1481,7 +1481,7 @@ class PipelineController extends Controller
                 'At least one active interview-enabled stage is required.'
             );
         }
-                if (
+        if (
             $interviewStages->isNotEmpty()
             && $interviewStages->min('_position') <= 3
         ) {
@@ -1605,7 +1605,7 @@ class PipelineController extends Controller
             $isRejected =
                 (bool) ($stage['is_rejection_stage'] ?? false);
 
-                       $stageSlug = Str::slug(
+            $stageSlug = Str::slug(
                 $stage['name'] ?? '',
                 '_'
             );
@@ -2279,7 +2279,8 @@ class PipelineController extends Controller
                 return response()->json(
                     data_res(
                         422,
-                        Config::get('api_messages.invalid'),
+                        $validator->errors()->first()
+                            ?: Config::get('api_messages.invalid'),
                         $validator->errors()
                     ),
                     422
@@ -2355,7 +2356,7 @@ class PipelineController extends Controller
                 $stageStatus =
                     $stageData['status'] ?? 'active';
 
-                              $stageSlug = Str::slug(
+                $stageSlug = Str::slug(
                     $stageData['name'],
                     '_'
                 );
@@ -3028,7 +3029,7 @@ class PipelineController extends Controller
                         $stageData['status']
                         ?? 'active';
 
-                                        $isRequired =
+                    $isRequired =
                         (bool) ($stageData['is_required'] ?? false)
                         || in_array($slug, [
                             'sourcing',
@@ -3949,10 +3950,10 @@ class PipelineController extends Controller
 
             if ($isSuperAdmin) {
 
-               $masterUsers = User::query()
-    ->where('organization_id', $organizationId)
-    ->where('status', 'active')
-    ->get(['id', 'first_name', 'last_name'])
+                $masterUsers = User::query()
+                    ->where('organization_id', $organizationId)
+                    ->where('status', 'active')
+                    ->get(['id', 'first_name', 'last_name'])
                     ->map(fn ($item) => [
                         'id' => (int) $item->id,
                         'name' => trim(
@@ -4226,136 +4227,135 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-           // START: Permission-wise Eligible Board Master Jobs
+            // START: Permission-wise Eligible Board Master Jobs
 
-$masterVisibleMappings = $activeBoardMappings
-    ->whereIn('pipeline_id', $pipelineIdsForBoard)
-    ->values();
+            $masterVisibleMappings = $activeBoardMappings
+                ->whereIn('pipeline_id', $pipelineIdsForBoard)
+                ->values();
 
-if ($hasSelectedUser) {
+            if ($hasSelectedUser) {
 
-    $approvedSourcingMappingIdsForMaster =
-        $approvedSourcingMappings
-            ->pluck('id')
-            ->all();
+                $approvedSourcingMappingIdsForMaster =
+                    $approvedSourcingMappings
+                        ->pluck('id')
+                        ->all();
 
-    $masterVisibleMappings = $masterVisibleMappings
-        ->filter(function ($mapping) use (
-            $selectedUserOwnJobIds,
-            $approvedSourcingMappingIdsForMaster
-        ) {
+                $masterVisibleMappings = $masterVisibleMappings
+                    ->filter(function ($mapping) use (
+                        $selectedUserOwnJobIds,
+                        $approvedSourcingMappingIdsForMaster
+                    ) {
 
-            return in_array(
-                (int) $mapping->job_id,
-                $selectedUserOwnJobIds
-            )
-            || in_array(
-                (int) $mapping->id,
-                $approvedSourcingMappingIdsForMaster
-            );
-        })
-        ->values();
-}
+                        return in_array(
+                            (int) $mapping->job_id,
+                            $selectedUserOwnJobIds
+                        )
+                        || in_array(
+                            (int) $mapping->id,
+                            $approvedSourcingMappingIdsForMaster
+                        );
+                    })
+                    ->values();
+            }
 
-$masterMappingQuery = CandidatePipelineMapping::query()
-    ->whereIn(
-        'id',
-        $masterVisibleMappings->pluck('id')->all()
-    )
-    ->where('status', 'active');
+            $masterMappingQuery = CandidatePipelineMapping::query()
+                ->whereIn(
+                    'id',
+                    $masterVisibleMappings->pluck('id')->all()
+                )
+                ->where('status', 'active');
 
-if ($request->filled('pipeline_stage_id')) {
+            if ($request->filled('pipeline_stage_id')) {
 
-    $masterMappingQuery->where(
-        'pipeline_stage_id',
-        $request->pipeline_stage_id
-    );
-}
+                $masterMappingQuery->where(
+                    'pipeline_stage_id',
+                    $request->pipeline_stage_id
+                );
+            }
 
-if (
-    $request->filled('candidate_source')
-    && $request->candidate_source !== 'all'
-) {
+            if (
+                $request->filled('candidate_source')
+                && $request->candidate_source !== 'all'
+            ) {
 
-    $masterMappingQuery->where(
-        'candidate_source',
-        $request->candidate_source
-    );
-}
+                $masterMappingQuery->where(
+                    'candidate_source',
+                    $request->candidate_source
+                );
+            }
 
-$masterMappingQuery->where(function ($query) use (
-    $organizationId,
-    $request
-) {
-
-    $query->where(function ($ats) use (
-        $organizationId,
-        $request
-    ) {
-
-        $ats->where(
-            'candidate_source',
-            'ats_candidate'
-        )->whereHas(
-            'candidate',
-            function ($candidate) use (
+            $masterMappingQuery->where(function ($query) use (
                 $organizationId,
                 $request
             ) {
 
-                $candidate->where(
-                    'organization_id',
-                    $organizationId
-                );
+                $query->where(function ($ats) use (
+                    $organizationId,
+                    $request
+                ) {
 
-                if ($request->filled('status')) {
+                    $ats->where(
+                        'candidate_source',
+                        'ats_candidate'
+                    )->whereHas(
+                        'candidate',
+                        function ($candidate) use (
+                            $organizationId,
+                            $request
+                        ) {
 
-                    $candidate->where(
-                        'status',
-                        $request->status
+                            $candidate->where(
+                                'organization_id',
+                                $organizationId
+                            );
+
+                            if ($request->filled('status')) {
+
+                                $candidate->where(
+                                    'status',
+                                    $request->status
+                                );
+                            }
+                        }
                     );
-                }
+
+                })->orWhere(
+                    'candidate_source',
+                    'workassist_candidate'
+                );
+            });
+
+            if ($request->filled('from_date')) {
+
+                $masterMappingQuery->whereDate(
+                    'created_at',
+                    '>=',
+                    $request->from_date
+                );
             }
-        );
 
-    })->orWhere(
-        'candidate_source',
-        'workassist_candidate'
-    );
-});
+            if ($request->filled('to_date')) {
 
-if ($request->filled('from_date')) {
+                $masterMappingQuery->whereDate(
+                    'created_at',
+                    '<=',
+                    $request->to_date
+                );
+            }
 
-    $masterMappingQuery->whereDate(
-        'created_at',
-        '>=',
-        $request->from_date
-    );
-}
+            $masterEligibleJobIds = $masterMappingQuery
+                ->distinct()
+                ->pluck('job_id')
+                ->all();
 
-if ($request->filled('to_date')) {
+            $eligibleJobOptions = $scopedJobOptions
+                ->whereIn('id', $masterEligibleJobIds)
+                ->filter(fn ($job) => ! empty($job['locations'])
+                    && trim((string) $job['job_title']) !== ''
+                )
+                ->values();
 
-    $masterMappingQuery->whereDate(
-        'created_at',
-        '<=',
-        $request->to_date
-    );
-}
-
-$masterEligibleJobIds = $masterMappingQuery
-    ->distinct()
-    ->pluck('job_id')
-    ->all();
-
-$eligibleJobOptions = $scopedJobOptions
-    ->whereIn('id', $masterEligibleJobIds)
-    ->filter(fn ($job) =>
-        ! empty($job['locations'])
-        && trim((string) $job['job_title']) !== ''
-    )
-    ->values();
-
-// END: Permission-wise Eligible Board Master Jobs
+            // END: Permission-wise Eligible Board Master Jobs
             /*
             |--------------------------------------------------------------------------
             | Company Master
@@ -4574,31 +4574,31 @@ $eligibleJobOptions = $scopedJobOptions
 
             if ($request->filled('company_id')) {
 
-               $companyId = (int) $request->company_id;
+                $companyId = (int) $request->company_id;
 
-$companyMappedPipelineIds = $scopedJobOptions
-    ->where('company_id', $companyId)
-    ->pluck('effective_pipeline_id')
-    ->map(fn ($id) => (int) $id)
-    ->unique()
-    ->values()
-    ->all();
+                $companyMappedPipelineIds = $scopedJobOptions
+                    ->where('company_id', $companyId)
+                    ->pluck('effective_pipeline_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all();
 
-$companyPipelines = $pipelinesForBoard
-    ->filter(function ($pipeline) use (
-        $companyId,
-        $companyMappedPipelineIds
-    ) {
+                $companyPipelines = $pipelinesForBoard
+                    ->filter(function ($pipeline) use (
+                        $companyId,
+                        $companyMappedPipelineIds
+                    ) {
 
-        return (int) $pipeline->company_id === $companyId
+                        return (int) $pipeline->company_id === $companyId
 
-            || in_array(
-                (int) $pipeline->id,
-                $companyMappedPipelineIds,
-                true
-            );
-    })
-    ->values();
+                            || in_array(
+                                (int) $pipeline->id,
+                                $companyMappedPipelineIds,
+                                true
+                            );
+                    })
+                    ->values();
 
                 if ($companyPipelines->isNotEmpty()) {
 
@@ -4766,8 +4766,8 @@ $companyPipelines = $pipelinesForBoard
 
                                 'mobile_number' => $recruiter->mobile_number,
 
-                              'profile_image' => app(UserAvatarService::class)
-    ->cachedAvatarUrl($recruiter),
+                                'profile_image' => app(UserAvatarService::class)
+                                    ->cachedAvatarUrl($recruiter),
 
                                 'company_name' => null,
 
@@ -5157,22 +5157,21 @@ $companyPipelines = $pipelinesForBoard
                         |--------------------------------------------------------------------------
                         */
                         // Exact 10-digit candidate mobile search
-if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
+                        if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
 
-    $candidateMobile = $mapping->candidate_source === 'ats_candidate'
-        ? $candidate?->mobile_number
-        : data_get($waCandidate, 'mobile_number');
+                            $candidateMobile = $mapping->candidate_source === 'ats_candidate'
+                                ? $candidate?->mobile_number
+                                : data_get($waCandidate, 'mobile_number');
 
-    if (trim((string) $candidateMobile) === $search) {
-        return true;
-    }
-}
+                            if (trim((string) $candidateMobile) === $search) {
+                                return true;
+                            }
+                        }
                         $searchableFields = [
 
                             // ATS candidate
                             $candidate?->full_name,
                             $candidate?->email,
-                           
 
                             // ATS candidate professional details
                             $candidate?->professionalDetail?->current_job_title,
@@ -5190,11 +5189,10 @@ if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
                             data_get($jobOption, 'job_title'),
                             data_get($waJob, 'job_title'),
 
-                           
                             // Company name
-data_get($jobOption, 'company_name'),
-$actualCompany?->company_name,
-data_get($waJob, 'company_name'),
+                            data_get($jobOption, 'company_name'),
+                            $actualCompany?->company_name,
+                            data_get($waJob, 'company_name'),
                             // Job location
                             data_get($jobOption, 'job_location'),
                             data_get($jobOption, 'location'),
@@ -6416,90 +6414,90 @@ data_get($waJob, 'company_name'),
                 'pipeline:id,name,status,created_by,created_at',
             ])->where('status', 'active');
             // Only active ATS jobs are eligible for the pipeline job list.
-$mappingQuery->where(function ($query) {
+            $mappingQuery->where(function ($query) {
 
-    $query->where('job_source', 'workassist_job')
-        ->orWhere(function ($atsQuery) {
+                $query->where('job_source', 'workassist_job')
+                    ->orWhere(function ($atsQuery) {
 
-            $atsQuery->whereIn('job_source', [
-                'ats_jobs_only',
-                'ats_posted_workassist_job',
-            ])
-            ->whereIn(
-                'job_id',
-                JobBasicDetail::query()
+                        $atsQuery->whereIn('job_source', [
+                            'ats_jobs_only',
+                            'ats_posted_workassist_job',
+                        ])
+                            ->whereIn(
+                                'job_id',
+                                JobBasicDetail::query()
+                                    ->select('id')
+                                    ->where('status_id', 26)
+                            );
+                    });
+            });
+
+            // START: Effective User Pipeline Job Permissions
+
+            $effectiveUserId = (
+                $isSuperAdmin
+                && $request->filled('user_id')
+            )
+                ? (int) $request->user_id
+                : (int) $user->id;
+
+            $restrictToEffectiveUser =
+                ! $isSuperAdmin
+                || $request->filled('user_id');
+
+            if ($restrictToEffectiveUser) {
+
+                $accessibleAtsJobIds = JobBasicDetail::query()
                     ->select('id')
-                    ->where('status_id', 26)
-            );
-        });
-});
+                    ->where(function ($query) use (
+                        $effectiveUserId
+                    ) {
 
-           // START: Effective User Pipeline Job Permissions
+                        $query->where(
+                            'recruiter_id',
+                            $effectiveUserId
+                        )->orWhereHas(
+                            'internalRecruiterResponsibilities',
+                            function ($responsibility) use (
+                                $effectiveUserId
+                            ) {
 
-$effectiveUserId = (
-    $isSuperAdmin
-    && $request->filled('user_id')
-)
-    ? (int) $request->user_id
-    : (int) $user->id;
+                                $responsibility
+                                    ->where('user_id', $effectiveUserId)
+                                    ->where('sourcing', 1);
+                            }
+                        );
+                    });
 
-$restrictToEffectiveUser =
-    ! $isSuperAdmin
-    || $request->filled('user_id');
-
-if ($restrictToEffectiveUser) {
-
-    $accessibleAtsJobIds = JobBasicDetail::query()
-        ->select('id')
-        ->where(function ($query) use (
-            $effectiveUserId
-        ) {
-
-            $query->where(
-                'recruiter_id',
-                $effectiveUserId
-            )->orWhereHas(
-                'internalRecruiterResponsibilities',
-                function ($responsibility) use (
-                    $effectiveUserId
+                $mappingQuery->where(function ($query) use (
+                    $effectiveUserId,
+                    $accessibleAtsJobIds
                 ) {
 
-                    $responsibility
-                        ->where('user_id', $effectiveUserId)
-                        ->where('sourcing', 1);
-                }
-            );
-        });
+                    $query->where(function ($atsQuery) use (
+                        $accessibleAtsJobIds
+                    ) {
 
-    $mappingQuery->where(function ($query) use (
-        $effectiveUserId,
-        $accessibleAtsJobIds
-    ) {
+                        $atsQuery->whereIn('job_source', [
+                            'ats_jobs_only',
+                            'ats_posted_workassist_job',
+                        ])->whereIn(
+                            'job_id',
+                            $accessibleAtsJobIds
+                        );
 
-        $query->where(function ($atsQuery) use (
-            $accessibleAtsJobIds
-        ) {
+                    })->orWhere(function ($workassistQuery) use (
+                        $effectiveUserId
+                    ) {
 
-            $atsQuery->whereIn('job_source', [
-                'ats_jobs_only',
-                'ats_posted_workassist_job',
-            ])->whereIn(
-                'job_id',
-                $accessibleAtsJobIds
-            );
+                        $workassistQuery
+                            ->where('job_source', 'workassist_job')
+                            ->where('created_by', $effectiveUserId);
+                    });
+                });
+            }
 
-        })->orWhere(function ($workassistQuery) use (
-            $effectiveUserId
-        ) {
-
-            $workassistQuery
-                ->where('job_source', 'workassist_job')
-                ->where('created_by', $effectiveUserId);
-        });
-    });
-}
-
-// END: Effective User Pipeline Job Permissions
+            // END: Effective User Pipeline Job Permissions
 
             if ($request->filled('pipeline_id')) {
                 $mappingQuery->where('pipeline_id', $request->pipeline_id);
@@ -6517,19 +6515,19 @@ if ($restrictToEffectiveUser) {
                 });
             }
 
-          // Preserve existing additional mapping creator filter
-// for normal users selecting another mapping creator.
+            // Preserve existing additional mapping creator filter
+            // for normal users selecting another mapping creator.
 
-if (
-    ! $isSuperAdmin
-    && $request->filled('user_id')
-    && (int) $request->user_id !== (int) $user->id
-) {
-    $mappingQuery->where(
-        'created_by',
-        (int) $request->user_id
-    );
-}
+            if (
+                ! $isSuperAdmin
+                && $request->filled('user_id')
+                && (int) $request->user_id !== (int) $user->id
+            ) {
+                $mappingQuery->where(
+                    'created_by',
+                    (int) $request->user_id
+                );
+            }
 
             if ($request->filled('job_source') && $request->job_source !== 'all') {
                 $mappingQuery->where('job_source', $request->job_source);
@@ -6815,50 +6813,50 @@ str_contains(
                     ->values();
             }
 
-         // START: Permission-wise Company Master
+            // START: Permission-wise Company Master
 
-$masterCompanies = $jobs
-    ->map(function ($job) use ($atsJobsById) {
+            $masterCompanies = $jobs
+                ->map(function ($job) use ($atsJobsById) {
 
-        $localJob = $atsJobsById->get(
-            $job['job_id'] ?? null
-        );
+                    $localJob = $atsJobsById->get(
+                        $job['job_id'] ?? null
+                    );
 
-        $companyId =
-            $localJob?->companyDetail?->company_id
-            ?? $localJob?->company_id;
+                    $companyId =
+                        $localJob?->companyDetail?->company_id
+                        ?? $localJob?->company_id;
 
-        $companyName = trim(
-            (string) ($job['company_name'] ?? '')
-        );
+                    $companyName = trim(
+                        (string) ($job['company_name'] ?? '')
+                    );
 
-        return [
-            'id' => $companyName,
+                    return [
+                        'id' => $companyName,
 
-            'company_id' => $companyId !== null
-                ? (int) $companyId
-                : null,
+                        'company_id' => $companyId !== null
+                            ? (int) $companyId
+                            : null,
 
-            'name' => $companyName,
-        ];
-    })
-    ->filter(fn ($company) => $company['name'] !== '')
-    ->unique(function ($company) {
+                        'name' => $companyName,
+                    ];
+                })
+                ->filter(fn ($company) => $company['name'] !== '')
+                ->unique(function ($company) {
 
-        return $company['company_id'] !== null
+                    return $company['company_id'] !== null
 
-            ? 'ats:' . $company['company_id']
+                        ? 'ats:'.$company['company_id']
 
-            : 'external:' . mb_strtolower($company['name']);
-    })
-    ->sortBy(
-        'name',
-        SORT_NATURAL | SORT_FLAG_CASE
-    )
-    ->values()
-    ->toArray();
+                        : 'external:'.mb_strtolower($company['name']);
+                })
+                ->sortBy(
+                    'name',
+                    SORT_NATURAL | SORT_FLAG_CASE
+                )
+                ->values()
+                ->toArray();
 
-// END: Permission-wise Company Master
+            // END: Permission-wise Company Master
 
             if ($request->filled('company_search')) {
                 $companySearch = mb_strtolower(trim($request->company_search));
@@ -6898,33 +6896,33 @@ $masterCompanies = $jobs
 
             // START: Company-wise Location Master
 
-$masterLocations = $jobs
-    ->flatMap(function ($job) {
+            $masterLocations = $jobs
+                ->flatMap(function ($job) {
 
-        return collect(
-            explode(
-                ',',
-                (string) ($job['job_location'] ?? '')
-            )
-        )->map(
-            fn ($location) => trim($location)
-        );
-    })
-    ->filter()
-    ->unique(
-        fn ($location) => mb_strtolower($location)
-    )
-    ->sort(SORT_NATURAL | SORT_FLAG_CASE)
-    ->values()
-    ->map(fn ($location) => [
-        'id' => $location,
-        'name' => $location,
-        'value' => $location,
-    ])
-    ->values()
-    ->toArray();
+                    return collect(
+                        explode(
+                            ',',
+                            (string) ($job['job_location'] ?? '')
+                        )
+                    )->map(
+                        fn ($location) => trim($location)
+                    );
+                })
+                ->filter()
+                ->unique(
+                    fn ($location) => mb_strtolower($location)
+                )
+                ->sort(SORT_NATURAL | SORT_FLAG_CASE)
+                ->values()
+                ->map(fn ($location) => [
+                    'id' => $location,
+                    'name' => $location,
+                    'value' => $location,
+                ])
+                ->values()
+                ->toArray();
 
-// END: Company-wise Location Master
+            // END: Company-wise Location Master
             if ($request->filled('location')) {
 
                 $location = mb_strtolower(
@@ -6949,42 +6947,42 @@ $masterLocations = $jobs
 
                 })->values();
             }
-// START: Company And Location-wise Job Title Master
+            // START: Company And Location-wise Job Title Master
 
-$masterJobs = $jobs
-    ->filter(
-        fn ($job) => ! empty($job['job_title'])
-    )
-    ->map(fn ($job) => [
+            $masterJobs = $jobs
+                ->filter(
+                    fn ($job) => ! empty($job['job_title'])
+                )
+                ->map(fn ($job) => [
 
-        'id' => $job['id'],
+                    'id' => $job['id'],
 
-        'name' => $job['job_title'],
+                    'name' => $job['job_title'],
 
-        'job_title' => $job['job_title'],
+                    'job_title' => $job['job_title'],
 
-        'job_id' => $job['job_id'],
+                    'job_id' => $job['job_id'],
 
-        'external_job_id' => $job['external_job_id'],
+                    'external_job_id' => $job['external_job_id'],
 
-        'job_source' => $job['job_source'],
+                    'job_source' => $job['job_source'],
 
-        'pipeline_id' => $job['pipeline_id'],
-    ])
-    ->unique(function ($job) {
+                    'pipeline_id' => $job['pipeline_id'],
+                ])
+                ->unique(function ($job) {
 
-        return $job['job_source']
-            . '-'
-            . $job['id'];
-    })
-    ->sortBy(
-        'job_title',
-        SORT_NATURAL | SORT_FLAG_CASE
-    )
-    ->values()
-    ->toArray();
+                    return $job['job_source']
+                        .'-'
+                        .$job['id'];
+                })
+                ->sortBy(
+                    'job_title',
+                    SORT_NATURAL | SORT_FLAG_CASE
+                )
+                ->values()
+                ->toArray();
 
-// END: Company And Location-wise Job Title Master
+            // END: Company And Location-wise Job Title Master
             if ($request->filled('job_id')) {
 
                 $jobId = (int) $request->job_id;
@@ -7039,12 +7037,12 @@ $masterJobs = $jobs
             |--------------------------------------------------------------------------
             */
 
-          $masterUsers = User::query()
-    ->where(
-        'organization_id',
-        $user->organization_id ?? 1
-    )
-    ->where('status', 'active')
+            $masterUsers = User::query()
+                ->where(
+                    'organization_id',
+                    $user->organization_id ?? 1
+                )
+                ->where('status', 'active')
                 ->select(
                     'id',
                     'first_name',
@@ -7102,8 +7100,8 @@ $masterJobs = $jobs
                             ],
 
                             'pipelines' => $masterPipelines,
-                            'companies' => $masterCompanies,'locations' => $masterLocations,
-'jobs' => $masterJobs,
+                            'companies' => $masterCompanies, 'locations' => $masterLocations,
+                            'jobs' => $masterJobs,
                         ],
 
                         'jobs' => $paginatedJobs,
