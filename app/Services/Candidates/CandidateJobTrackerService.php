@@ -1,0 +1,1574 @@
+<?php
+
+namespace App\Services\Candidates;
+
+use App\Models\Candidates\AtsCandidateJobTracker;
+use App\Models\Candidates\Candidate;
+use App\Models\Candidates\CandidateProfessionalDetail;
+use App\Models\Candidates\CandidateSkill;
+use App\Models\Job\JobBasicDetail;
+use App\Models\User;
+use App\Services\Approval\BulkEmailApprovalTrackerService;
+use App\Services\AuditLogService;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+
+class CandidateJobTrackerService
+{
+    /*
+    |--------------------------------------------------------------------------
+    | Preview Candidate Tracker
+    |--------------------------------------------------------------------------
+    */
+
+    public function preview(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity
+    ): array {
+        $state = $this->prepare(
+            $job,
+            $actor,
+            $identity
+        );
+
+        return $state['response'];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Save Or Update Manual Tracker Values
+    |--------------------------------------------------------------------------
+    */
+
+    public function save(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity,
+        array $manualValues = [],
+        array $trackerValues = []
+    ): array {
+        return $this->persist(
+            $job,
+            $actor,
+            $identity,
+            $manualValues,
+            false,
+            $trackerValues
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate Before Sending CV Approval
+    |--------------------------------------------------------------------------
+    */
+
+    public function validateForApproval(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity
+    ): array {
+        return $this->persist(
+            $job,
+            $actor,
+            $identity,
+            [],
+            true
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Persist Candidate Job Tracker
+    |--------------------------------------------------------------------------
+    */
+
+    private function persist(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity,
+        array $manualValues,
+        bool $requireComplete,
+        array $trackerValues = []
+    ): array {
+        return DB::transaction(function () use (
+            $job,
+            $actor,
+            $identity,
+            $manualValues,
+            $requireComplete,
+            $trackerValues
+        ) {
+
+            // Serialize tracker writes for the same job.
+            $lockedJob = JobBasicDetail::query()
+                ->whereKey($job->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            /*
+             |--------------------------------------------------------------------------
+             | Update Candidate System Tracker Fields
+             |--------------------------------------------------------------------------
+             */
+
+            if (! empty($trackerValues)) {
+
+                $normalizedIdentity = $this->normalizeIdentity(
+                    $lockedJob,
+                    $actor,
+                    $identity
+                );
+
+                $lockedJob->load('companyDetail.company');
+
+                $company = $lockedJob->companyDetail?->company;
+
+                if (! $company) {
+                    throw ValidationException::withMessages([
+                        'company_id' => [
+                            'Company details are not configured for this job.',
+                        ],
+                    ]);
+                }
+
+                $this->updateCandidateProfile(
+                    $normalizedIdentity,
+                    $actor,
+                    $company->tracker_fields ?? [],
+                    $trackerValues
+                );
+            }
+
+            $state = $this->prepare(
+                $lockedJob,
+                $actor,
+                $identity,
+                $manualValues,
+                true
+            );
+
+            $response = $state['response'];
+
+            if (
+                $requireComplete
+                && ! $response['can_submit']
+            ) {
+                $this->throwMissingFields($response);
+            }
+
+            $record = $state['record']
+                ?? new AtsCandidateJobTracker;
+
+            $record->fill(array_merge(
+                $state['identity'],
+                [
+                    'company_id' => $response['company_id'],
+
+                    'tracker_values' => $response['tracker_values'],
+
+                    'manual_values' => $response['manual_values'] ?: null,
+
+                    'updated_by' => $actor->id,
+                ]
+            ));
+
+            if (! $record->exists) {
+                $record->created_by = $actor->id;
+            }
+
+            $record->save();
+
+            $response['tracker_id'] = $record->id;
+
+            return $response;
+
+        }, 3);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Prepare Candidate Tracker
+    |--------------------------------------------------------------------------
+    */
+
+    private function prepare(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity,
+        array $incomingManualValues = [],
+        bool $lock = false
+    ): array {
+        $identity = $this->normalizeIdentity(
+            $job,
+            $actor,
+            $identity
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Resolve Company Configuration
+        |--------------------------------------------------------------------------
+        */
+
+        $job->load('companyDetail.company');
+
+        $company = $job->companyDetail?->company;
+
+        if (! $company) {
+            throw ValidationException::withMessages([
+                'company_id' => [
+                    'Company details are not configured for this job.',
+                ],
+            ]);
+        }
+
+        $trackerFields = array_values(
+            $company->tracker_fields ?? []
+        );
+
+        $manualFields = array_values(
+            $company->manual_tracker_fields ?? []
+        );
+
+        if (empty($trackerFields)) {
+            throw ValidationException::withMessages([
+                'tracker_fields' => [
+                    'Tracker fields are not configured for '
+                    .$company->company_name
+                    .'. Please update the company tracker configuration.',
+                ],
+            ]);
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Database Tracker Master
+        |--------------------------------------------------------------------------
+        */
+
+        $fieldMaster = collect(
+            app(
+                BulkEmailApprovalTrackerService::class
+            )->fieldMaster()
+        )
+            ->where('source', 'database')
+            ->keyBy('key');
+
+        foreach ($trackerFields as $field) {
+
+            if (
+                ! is_string($field)
+                || ! $fieldMaster->has($field)
+            ) {
+                throw ValidationException::withMessages([
+                    'tracker_fields' => [
+                        'Invalid system tracker field in company configuration.',
+                    ],
+                ]);
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Candidate Job Tracker
+        |--------------------------------------------------------------------------
+        */
+
+        $query = AtsCandidateJobTracker::query()
+            ->where(
+                'organization_id',
+                $identity['organization_id']
+            )
+            ->where(
+                'job_id',
+                $identity['job_id']
+            )
+            ->where(
+                'candidate_key',
+                $identity['candidate_key']
+            );
+
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+
+        $record = $query->first();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Fetch Latest Candidate Profile Values
+        |--------------------------------------------------------------------------
+        */
+
+        $profileValues = $this->resolveCandidateValues(
+            $identity,
+            $job
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Manual Values
+        |--------------------------------------------------------------------------
+        */
+
+        $savedManualValues = [];
+
+        if (
+            $record
+            && (int) $record->company_id === (int) $company->id
+        ) {
+            $savedManualValues = array_intersect_key(
+                $record->manual_values ?? [],
+                array_flip($manualFields)
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Validate Incoming Manual Values
+        |--------------------------------------------------------------------------
+        */
+
+        $validatedManualValues =
+            $this->validateManualValues(
+                $incomingManualValues,
+                $manualFields
+            );
+
+        $manualValues = array_replace(
+            $savedManualValues,
+            $validatedManualValues
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Build Tracker Response
+        |--------------------------------------------------------------------------
+        */
+
+        $trackerValues = [];
+
+        $systemFieldsResponse = [];
+
+        $manualFieldsResponse = [];
+
+        $missingSystemFields = [];
+
+        $missingManualFields = [];
+
+        /*
+        |--------------------------------------------------------------------------
+        | System Tracker Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $canEditProfile =
+            $identity['candidate_source'] === 'ats_candidate'
+            && (
+                (int) ($profileValues['_profile_created_by'] ?? 0)
+                    === (int) $actor->id
+                || (int) $actor->id === 1
+                || $actor->hasRole('super-admin')
+            );
+
+        foreach ($trackerFields as $key) {
+
+            $value = $profileValues[$key] ?? null;
+
+            $label = $fieldMaster->get($key)['label'];
+
+            $isFilled = $this->hasValue($value);
+
+            $trackerValues[$key] = $value;
+
+            $field = [
+                'key' => $key,
+                'label' => $label,
+                'source' => 'database',
+                'value' => $value,
+                'is_required' => true,
+                'is_filled' => $isFilled,
+                'is_editable' => $canEditProfile
+                    && $key !== 'job_title',
+            ];
+
+            $systemFieldsResponse[] = $field;
+
+            if (! $isFilled) {
+                $missingSystemFields[] = $field;
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Manual Tracker Fields
+        |--------------------------------------------------------------------------
+        */
+
+        foreach ($manualFields as $name) {
+
+            $value = $manualValues[$name] ?? null;
+
+            $isFilled = $this->hasValue($value);
+
+            $field = [
+                'key' => $name,
+                'label' => $name,
+                'source' => 'manual',
+                'value' => $value,
+                'is_required' => true,
+                'is_filled' => $isFilled,
+                'is_editable' => true,
+            ];
+
+            $manualFieldsResponse[] = $field;
+
+            if (! $isFilled) {
+                $missingManualFields[] = $field;
+            }
+        }
+
+        $missingFields = array_merge(
+            $missingSystemFields,
+            $missingManualFields
+        );
+
+        $canSubmit = empty($missingFields);
+
+        $response = [
+
+            'tracker_id' => $record?->id,
+
+            'company_id' => (int) $company->id,
+
+            'company_name' => $company->company_name,
+
+            'job_id' => $identity['job_id'],
+
+            'job_title' => $job->job_title,
+
+            'job_source' => $identity['job_source'],
+
+            'external_job_id' => $identity['external_job_id'],
+
+            'candidate_id' => $identity['candidate_id'],
+
+            'external_candidate_id' => $identity['external_candidate_id'],
+
+            'candidate_source' => $identity['candidate_source'],
+
+            'candidate_name' => $profileValues['full_name'] ?? null,
+
+            'tracker_fields' => $systemFieldsResponse,
+
+            'manual_tracker_fields' => $manualFieldsResponse,
+
+            'tracker_values' => $trackerValues,
+
+            'manual_values' => $manualValues,
+
+            'missing_system_fields' => $missingSystemFields,
+
+            'missing_manual_fields' => $missingManualFields,
+
+            'missing_fields' => $missingFields,
+
+            'total_system_fields' => count($trackerFields),
+            'total_manual_fields' => count($manualFields),
+            'total_fields' => count($trackerFields)
+                + count($manualFields),
+            'filled_system_fields_count' => count($trackerFields)
+                - count($missingSystemFields),
+            'filled_manual_fields_count' => count($manualFields)
+                - count($missingManualFields),
+            'filled_fields_count' => count($trackerFields)
+                + count($manualFields)
+                - count($missingFields),
+
+            'missing_fields_count' => count($missingFields),
+
+            'system_missing_fields_count' => count($missingSystemFields),
+
+            'manual_missing_fields_count' => count($missingManualFields),
+
+            'can_submit' => $canSubmit,
+
+            'message' => $canSubmit
+                ? 'All required tracker fields are complete.'
+                : 'Please complete all required tracker fields before sending the CV for approval.',
+        ];
+
+        return [
+            'record' => $record,
+            'identity' => $identity,
+            'response' => $response,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Normalize Job And Candidate Identity
+    |--------------------------------------------------------------------------
+    |
+    | Job source and external job ID must come from the existing
+    | verified controller context, not directly from untrusted input.
+    |
+    */
+
+    private function normalizeIdentity(
+        JobBasicDetail $job,
+        User $actor,
+        array $identity
+    ): array {
+        $jobSource = $identity['job_source'] ?? null;
+
+        $candidateSource =
+            $identity['candidate_source'] ?? null;
+
+        $candidateId = isset($identity['candidate_id'])
+            ? (int) $identity['candidate_id']
+            : null;
+
+        $externalCandidateId =
+            isset($identity['external_candidate_id'])
+                ? (int) $identity['external_candidate_id']
+                : null;
+
+        $externalJobId = isset($identity['external_job_id'])
+            ? (int) $identity['external_job_id']
+            : null;
+
+        if (! in_array($jobSource, [
+            'ats_jobs_only',
+            'ats_posted_workassist_job',
+        ], true)) {
+            throw ValidationException::withMessages([
+                'job_source' => ['Invalid job source.'],
+            ]);
+        }
+
+        if (
+            $jobSource === 'ats_posted_workassist_job'
+            && $externalJobId < 1
+        ) {
+            throw ValidationException::withMessages([
+                'external_job_id' => [
+                    'Valid external job ID is required.',
+                ],
+            ]);
+        }
+
+        if ($jobSource === 'ats_jobs_only') {
+            $externalJobId = null;
+        }
+
+        if (! in_array($candidateSource, [
+            'ats_candidate',
+            'workassist_candidate',
+        ], true)) {
+            throw ValidationException::withMessages([
+                'candidate_source' => [
+                    'Invalid candidate source.',
+                ],
+            ]);
+        }
+
+        if ($candidateSource === 'ats_candidate') {
+
+            if (
+                $candidateId < 1
+                || $externalCandidateId !== null
+            ) {
+                throw ValidationException::withMessages([
+                    'candidate_id' => [
+                        'Valid ATS candidate ID is required and external candidate ID must be null.',
+                    ],
+                ]);
+            }
+
+            $candidateKey = 'ats:'.$candidateId;
+
+        } else {
+
+            if (
+                $externalCandidateId < 1
+                || $candidateId !== null
+            ) {
+                throw ValidationException::withMessages([
+                    'external_candidate_id' => [
+                        'Valid Workassist candidate ID is required and ATS candidate ID must be null.',
+                    ],
+                ]);
+            }
+
+            $candidateKey = 'wa:'.$externalCandidateId;
+        }
+
+        return [
+            'organization_id' => (int) ($actor->organization_id ?? 1),
+
+            'job_source' => $jobSource,
+
+            'job_id' => (int) $job->id,
+
+            'external_job_id' => $externalJobId,
+
+            'candidate_source' => $candidateSource,
+
+            'candidate_id' => $candidateId,
+
+            'external_candidate_id' => $externalCandidateId,
+
+            'candidate_key' => $candidateKey,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Update Candidate Profile From Tracker
+    |--------------------------------------------------------------------------
+    */
+
+    private function updateCandidateProfile(
+        array $identity,
+        User $actor,
+        array $selectedFields,
+        array $values
+    ): void {
+
+        if (
+            $identity['candidate_source']
+            !== 'ats_candidate'
+        ) {
+            throw ValidationException::withMessages([
+                'tracker_values' => [
+                    'Workassist system fields must be updated on the Workassist candidate profile.',
+                ],
+            ]);
+        }
+
+        $candidate = Candidate::query()
+            ->where(
+                'organization_id',
+                $identity['organization_id']
+            )
+            ->whereKey($identity['candidate_id'])
+            ->lockForUpdate()
+            ->first();
+
+        if (! $candidate) {
+            throw ValidationException::withMessages([
+                'candidate_id' => [
+                    'ATS candidate not found.',
+                ],
+            ]);
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Preserve Existing Profile Edit Permission
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            (int) $candidate->created_by !== (int) $actor->id
+            && (int) $actor->id !== 1
+            && ! $actor->hasRole('super-admin')
+        ) {
+            throw ValidationException::withMessages([
+                'tracker_values' => [
+                    'You are not authorized to edit this candidate profile.',
+                ],
+            ]);
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Candidate Basic Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $candidateRules = [
+
+            'full_name' => "required|string|max:150|regex:/^[\p{L}\p{M} .'\-]+$/u",
+
+            'email' => [
+                'required',
+                'email:rfc,dns',
+                'max:255',
+                'regex:/@[^@\s]+\.[a-z]{2,63}$/iD',
+
+                Rule::unique('ats_candidates', 'email')
+                    ->where(
+                        'organization_id',
+                        $identity['organization_id']
+                    )
+                    ->ignore($candidate->id),
+            ],
+
+            'mobile_number' => [
+                'required',
+                'string',
+                'digits:10',
+
+                Rule::unique('ats_candidates', 'mobile_number')
+                    ->where(
+                        'organization_id',
+                        $identity['organization_id']
+                    )
+                    ->ignore($candidate->id),
+            ],
+
+            'gender' => 'required|string|max:50',
+
+            'date_of_birth' => 'nullable|date|before:today',
+
+            'current_location' => 'required|string|max:255',
+
+            'notice_period' => 'required|string|max:100',
+
+            'current_ctc' => 'required|numeric|min:0',
+        ];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Professional Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $professionalRules = [
+
+            'current_company' => 'required|string|max:255',
+
+            'current_job_title' => 'required|string|max:255',
+
+            'total_experience' => 'required|numeric|min:0',
+
+            'relevant_experience' => 'nullable|numeric|min:0',
+
+            'expected_ctc' => 'nullable|numeric|min:0',
+
+            'variable_pay' => 'nullable|numeric|min:0',
+
+            'preferred_location' => 'nullable|string|max:255',
+
+            'highest_education' => 'nullable|string|max:255',
+
+            'reason_for_job_change' => 'nullable|string',
+
+            'last_3_years_rating' => 'nullable|array',
+        ];
+
+        $fieldRules = array_merge(
+            $candidateRules,
+            $professionalRules,
+            [
+                'skills' => 'required|array|min:5',
+            ]
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Allow Only Company Configured Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $rules = [];
+
+        foreach ($values as $key => $value) {
+
+            if (
+                ! in_array($key, $selectedFields, true)
+                || ! array_key_exists($key, $fieldRules)
+            ) {
+                throw ValidationException::withMessages([
+                    'tracker_values.'.$key => [
+                        $key.' is not an editable tracker field for this company.',
+                    ],
+                ]);
+            }
+
+            $rules['tracker_values.'.$key] =
+                $fieldRules[$key];
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Skills Validation
+        |--------------------------------------------------------------------------
+        */
+
+        if (array_key_exists('skills', $values)) {
+
+            $rules['tracker_values.skills.*'] =
+                'required|string|max:100|distinct:ignore_case';
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Performance Ratings Validation
+        |--------------------------------------------------------------------------
+        */
+
+        if (
+            array_key_exists(
+                'last_3_years_rating',
+                $values
+            )
+        ) {
+
+            $rules['tracker_values.last_3_years_rating.*'] =
+                'required|array:year,rating';
+
+            $rules['tracker_values.last_3_years_rating.*.year'] =
+                'required|integer|min:1900|max:'
+                .now()->year
+                .'|distinct';
+
+            $rules['tracker_values.last_3_years_rating.*.rating'] =
+                'required|string|max:100';
+        }
+
+        $validated = Validator::make(
+            [
+                'tracker_values' => $values,
+            ],
+            $rules,
+            [
+                'tracker_values.email.unique' => 'This email already exists for this organization.',
+
+                'tracker_values.mobile_number.unique' => 'This mobile number already exists for this organization.',
+            ]
+        )->validate()['tracker_values'] ?? [];
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Values For Audit
+        |--------------------------------------------------------------------------
+        */
+
+        $before = $this->profileAuditSnapshot(
+            $candidate
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Update Only Provided Basic Fields
+        |--------------------------------------------------------------------------
+        */
+
+        $candidateValues = array_intersect_key(
+            $validated,
+            $candidateRules
+        );
+
+        try {
+
+            if (! empty($candidateValues)) {
+                $candidate->update($candidateValues);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Update Only Provided Professional Fields
+            |--------------------------------------------------------------------------
+            */
+
+            $professionalValues = array_intersect_key(
+                $validated,
+                $professionalRules
+            );
+
+            if (
+                array_key_exists(
+                    'last_3_years_rating',
+                    $professionalValues
+                )
+            ) {
+
+                $professionalValues['performance_ratings'] =
+                    $professionalValues['last_3_years_rating'];
+
+                unset(
+                    $professionalValues['last_3_years_rating']
+                );
+            }
+
+            if (! empty($professionalValues)) {
+
+                CandidateProfessionalDetail::updateOrCreate(
+                    [
+                        'candidate_id' => $candidate->id,
+                    ],
+                    $professionalValues
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Update Skills Only If Provided
+            |--------------------------------------------------------------------------
+            */
+
+            if (array_key_exists('skills', $validated)) {
+
+                CandidateSkill::query()
+                    ->where(
+                        'candidate_id',
+                        $candidate->id
+                    )
+                    ->delete();
+
+                foreach ($validated['skills'] as $skill) {
+
+                    CandidateSkill::create([
+                        'candidate_id' => $candidate->id,
+                        'skill_name' => $skill,
+                    ]);
+                }
+            }
+
+        } catch (QueryException $e) {
+
+            if (str_contains(
+                $e->getMessage(),
+                'ats_candidates_org_email_unique'
+            )) {
+                throw ValidationException::withMessages([
+                    'tracker_values.email' => [
+                        'This email already exists for this organization.',
+                    ],
+                ]);
+            }
+
+            if (str_contains(
+                $e->getMessage(),
+                'ats_candidates_org_mobile_unique'
+            )) {
+                throw ValidationException::withMessages([
+                    'tracker_values.mobile_number' => [
+                        'This mobile number already exists for this organization.',
+                    ],
+                ]);
+            }
+
+            throw $e;
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Candidate Profile Audit Log
+        |--------------------------------------------------------------------------
+        */
+
+        $after = $this->profileAuditSnapshot(
+            $candidate
+        );
+
+        $changes = [];
+
+        foreach ($after as $section => $value) {
+
+            if ($before[$section] !== $value) {
+
+                $changes[$section] = [
+                    'old' => $before[$section],
+                    'new' => $value,
+                ];
+            }
+        }
+
+        if (! empty($changes)) {
+
+            AuditLogService::log(
+                'candidates',
+                'candidate',
+                (int) $candidate->id,
+                'updated',
+                $actor,
+                [
+                    'created_by' => $candidate->created_by,
+                    'source' => 'manual_edit',
+                    'job_id' => $identity['job_id'],
+                    'changed_fields' => $changes,
+                ],
+                (int) $candidate->organization_id
+            );
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Candidate Profile Audit Snapshot
+    |--------------------------------------------------------------------------
+    */
+
+    private function profileAuditSnapshot(
+        Candidate $candidate
+    ): array {
+
+        $candidate = $candidate->fresh()->load([
+            'professionalDetail',
+            'skills',
+        ]);
+
+        return [
+            'candidate' => $candidate->getAttributes(),
+
+            'professional_details' => $candidate->professionalDetail?->getAttributes(),
+
+            'skills' => $candidate->skills
+                ->pluck('skill_name')
+                ->sort()
+                ->values()
+                ->all(),
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve Candidate Values
+    |--------------------------------------------------------------------------
+    */
+
+    private function resolveCandidateValues(
+        array $identity,
+        JobBasicDetail $job
+    ): array {
+
+        if (
+            $identity['candidate_source']
+            === 'workassist_candidate'
+        ) {
+            return $this->resolveWorkassistValues(
+                (int) $identity['external_candidate_id'],
+                $job
+            );
+        }
+
+        $candidate = Candidate::query()
+            ->with([
+                'professionalDetail',
+                'skills',
+            ])
+            ->where(
+                'organization_id',
+                $identity['organization_id']
+            )
+            ->find($identity['candidate_id']);
+
+        if (! $candidate) {
+            throw ValidationException::withMessages([
+                'candidate_id' => [
+                    'ATS candidate not found.',
+                ],
+            ]);
+        }
+
+        $professional = $candidate->professionalDetail;
+
+        return [
+            // Internal permission metadata; not a selected tracker field.
+            '_profile_created_by' => (int) $candidate->created_by,
+
+            'full_name' => $candidate->full_name,
+
+            'current_company' => $professional?->current_company,
+
+            'current_job_title' => $professional?->current_job_title,
+
+            'job_title' => $job->job_title,
+
+            'gender' => $candidate->gender,
+
+            'mobile_number' => $candidate->mobile_number,
+
+            'email' => $candidate->email,
+
+            'date_of_birth' => $candidate->date_of_birth instanceof \DateTimeInterface
+                    ? $candidate->date_of_birth->format('Y-m-d')
+                    : $candidate->date_of_birth,
+
+            'current_ctc' => $candidate->current_ctc,
+
+            'variable_pay' => $professional?->variable_pay,
+
+            'expected_ctc' => $professional?->expected_ctc,
+
+            'current_location' => $candidate->current_location,
+
+            'preferred_location' => $professional?->preferred_location,
+
+            'total_experience' => $professional?->total_experience,
+
+            'relevant_experience' => $professional?->relevant_experience,
+
+            'highest_education' => $professional?->highest_education,
+
+            'notice_period' => $candidate->notice_period,
+
+            'skills' => $candidate->skills
+                ->pluck('skill_name')
+                ->filter(fn ($value) => $this->hasValue($value)
+                )
+                ->values()
+                ->all(),
+
+            'last_3_years_rating' => $this->normalizeRatings(
+                $professional?->performance_ratings
+            ),
+
+            'reason_for_job_change' => $professional?->reason_for_job_change,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve Workassist Candidate Values
+    |--------------------------------------------------------------------------
+    */
+
+    private function resolveWorkassistValues(
+        int $candidateId,
+        JobBasicDetail $job
+    ): array {
+        $candidate = $this->fetchWorkassistCandidate(
+            $candidateId
+        );
+
+        $personal = data_get(
+            $candidate,
+            'personal_details'
+        ) ?? data_get(
+            $candidate,
+            'personalDetails',
+            []
+        );
+
+        $professional = data_get(
+            $candidate,
+            'professional_details'
+        ) ?? data_get(
+            $candidate,
+            'professionalDetails',
+            []
+        );
+
+        $employment = collect(
+            data_get($candidate, 'employment', [])
+        );
+
+        $currentEmployment = $employment
+            ->firstWhere('is_currently_working', 1)
+            ?? [];
+
+        $preferredJob = collect(
+            data_get($candidate, 'preferred_jobs')
+            ?? data_get($candidate, 'preferredJobs', [])
+        )->first() ?? [];
+
+        $fullName = trim(implode(' ', array_filter([
+            data_get($candidate, 'first_name'),
+            data_get($candidate, 'middle_name'),
+            data_get($candidate, 'last_name'),
+        ])));
+
+        return [
+
+            'full_name' => $fullName !== ''
+                ? $fullName
+                : (
+                    data_get($candidate, 'full_name')
+                    ?? data_get($candidate, 'name')
+                ),
+
+            'current_company' => $this->entityValue(
+                data_get($currentEmployment, 'company')
+                ?? data_get($candidate, 'current_company')
+                ?? data_get($professional, 'current_company')
+            ),
+
+            'current_job_title' => $this->entityValue(
+                data_get($currentEmployment, 'job_role')
+                ?? data_get($currentEmployment, 'jobRole')
+                ?? data_get($candidate, 'current_job_title')
+                ?? data_get($professional, 'current_job_title')
+            ),
+
+            'job_title' => $job->job_title,
+
+            'gender' => $this->entityValue(
+                data_get($personal, 'gender')
+                ?? data_get($candidate, 'gender')
+            ),
+
+            'mobile_number' => data_get($candidate, 'mobile_number'),
+
+            'email' => data_get($candidate, 'email'),
+
+            'date_of_birth' => data_get($personal, 'date_of_birth')
+                ?? data_get($candidate, 'date_of_birth'),
+
+            'current_ctc' => data_get($professional, 'current_ctc')
+                ?? data_get($candidate, 'current_ctc_raw')
+                ?? data_get($candidate, 'current_ctc'),
+
+            'variable_pay' => data_get($professional, 'variable_pay')
+                ?? data_get($candidate, 'variable_pay'),
+
+            'expected_ctc' => data_get($preferredJob, 'expected_ctc')
+                ?? data_get($professional, 'expected_ctc')
+                ?? data_get($candidate, 'expected_ctc'),
+
+            'current_location' => $this->entityValue(
+                data_get($personal, 'city')
+                ?? data_get($personal, 'current_location')
+                ?? data_get($candidate, 'location')
+            ),
+
+            'preferred_location' => $this->entityValue(
+                data_get($professional, 'preferred_location')
+                ?? data_get($preferredJob, 'preferred_location')
+                ?? data_get($candidate, 'preferred_location')
+            ),
+
+            'total_experience' => data_get($professional, 'total_experience')
+                ?? data_get($candidate, 'total_experience')
+                ?? data_get($candidate, 'experience'),
+
+            'relevant_experience' => data_get($professional, 'relevant_experience')
+                ?? data_get($candidate, 'relevant_experience'),
+
+            'highest_education' => $this->entityValue(
+                data_get($professional, 'highest_education')
+                ?? data_get($candidate, 'highest_education')
+            ),
+
+            'notice_period' => $this->entityValue(
+                data_get($professional, 'joining_availability')
+                ?? data_get($candidate, 'notice_period')
+            ),
+
+            'skills' => collect(
+                data_get($professional, 'skills')
+                ?? data_get($candidate, 'skills', [])
+            )
+                ->map(fn ($skill) => $this->entityValue($skill)
+                )
+                ->filter(fn ($value) => $this->hasValue($value)
+                )
+                ->unique()
+                ->values()
+                ->all(),
+
+            'last_3_years_rating' => $this->normalizeRatings(
+                data_get($professional, 'performance_ratings')
+                ?? data_get($candidate, 'performance_ratings')
+            ),
+
+            'reason_for_job_change' => data_get($professional, 'reason_for_job_change')
+                ?? data_get($candidate, 'reason_for_job_change'),
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Fetch Latest Workassist Candidate Details
+    |--------------------------------------------------------------------------
+    */
+
+    private function fetchWorkassistCandidate(
+        int $candidateId
+    ): array {
+        $url = rtrim(
+            (string) env('WORKASSIST_API_URL'),
+            '/'
+        ).'/api/v1/ats/job-seekers-details';
+
+        $authKey = env('WORKASSIST_ATS_AUTH_KEY');
+
+        if (
+            ! filter_var($url, FILTER_VALIDATE_URL)
+            || blank($authKey)
+        ) {
+            throw ValidationException::withMessages([
+                'external_candidate_id' => [
+                    'Workassist candidate API configuration is missing.',
+                ],
+            ]);
+        }
+
+        try {
+            $response = Http::connectTimeout(5)
+                ->timeout(15)
+                ->withHeaders([
+                    'authkey' => $authKey,
+                    'Accept' => 'application/json',
+                ])
+                ->post($url, [
+                    'job_seeker_ids' => [$candidateId],
+                ]);
+
+        } catch (\Exception $e) {
+
+            throw ValidationException::withMessages([
+                'external_candidate_id' => [
+                    'Unable to retrieve Workassist candidate details. Please try again.',
+                ],
+            ]);
+        }
+
+        if (
+            ! $response->successful()
+            || (int) data_get(
+                $response->json(),
+                'status'
+            ) !== 200
+        ) {
+            throw ValidationException::withMessages([
+                'external_candidate_id' => [
+                    'Unable to verify the latest Workassist candidate details.',
+                ],
+            ]);
+        }
+
+        $items = data_get(
+            $response->json(),
+            'data',
+            []
+        );
+
+        if (isset($items['job_seekers'])) {
+
+            $items = data_get(
+                $items,
+                'job_seekers.data',
+                data_get($items, 'job_seekers', [])
+            );
+        }
+
+        if (
+            isset($items['data'])
+            && is_array($items['data'])
+        ) {
+            $items = $items['data'];
+        }
+
+        if (is_array($items)) {
+
+            foreach ($items as $candidate) {
+
+                if (
+                    is_array($candidate)
+                    && (int) data_get(
+                        $candidate,
+                        'id'
+                    ) === $candidateId
+                ) {
+                    return $candidate;
+                }
+            }
+        }
+
+        throw ValidationException::withMessages([
+            'external_candidate_id' => [
+                'Workassist candidate not found.',
+            ],
+        ]);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate Manual Values
+    |--------------------------------------------------------------------------
+    */
+
+    private function validateManualValues(
+        array $values,
+        array $allowedFields
+    ): array {
+        $validated = [];
+
+        $errors = [];
+
+        foreach ($values as $key => $value) {
+
+            if (! in_array($key, $allowedFields, true)) {
+
+                $errors['manual_values.'.$key] = [
+                    $key.' is not configured as a manual tracker field for this company.',
+                ];
+
+                continue;
+            }
+
+            if (
+                $value !== null
+                && (
+                    ! is_string($value)
+                    || mb_strlen($value) > 5000
+                )
+            ) {
+                $errors['manual_values.'.$key] = [
+                    $key.' must be a valid text value with a maximum of 5000 characters.',
+                ];
+
+                continue;
+            }
+
+            $validated[$key] = is_string($value)
+                ? trim($value)
+                : null;
+        }
+
+        if (! empty($errors)) {
+            throw ValidationException::withMessages(
+                $errors
+            );
+        }
+
+        return $validated;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Proper Missing Fields Message
+    |--------------------------------------------------------------------------
+    */
+
+    private function throwMissingFields(
+        array $response
+    ): void {
+        $labels = collect(
+            $response['missing_fields']
+        )->pluck('label')->implode(', ');
+
+        $candidateName =
+            $response['candidate_name'] ?? 'Candidate';
+
+        $errors = [
+            'tracker_fields' => [
+                $candidateName
+                .': Please complete the required tracker fields before sending for CV approval. Missing fields: '
+                .$labels.'.',
+            ],
+        ];
+
+        foreach (
+            $response['missing_system_fields'] as $field
+        ) {
+            $errors['tracker_values.'.$field['key']] = [
+                $field['label']
+                .' is required. Please update the candidate profile.',
+            ];
+        }
+
+        foreach (
+            $response['missing_manual_fields'] as $field
+        ) {
+            $errors['manual_values.'.$field['key']] = [
+                $field['label']
+                .' is required. Please complete the manual tracker field.',
+            ];
+        }
+
+        throw ValidationException::withMessages(
+            $errors
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Normalize Performance Ratings
+    |--------------------------------------------------------------------------
+    */
+
+    private function normalizeRatings($ratings): array
+    {
+        if (is_string($ratings)) {
+            $ratings = json_decode($ratings, true);
+        }
+
+        if (! is_array($ratings)) {
+            return [];
+        }
+
+        return collect($ratings)
+            ->filter(function ($rating) {
+
+                return is_array($rating)
+                    && $this->hasValue($rating['year'] ?? null)
+                    && $this->hasValue($rating['rating'] ?? null);
+            })
+            ->values()
+            ->all();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve Workassist Entity Value
+    |--------------------------------------------------------------------------
+    */
+
+    private function entityValue($value)
+    {
+        if (is_array($value)) {
+
+            return $value['name']
+                ?? $value['city_name']
+                ?? $value['title']
+                ?? $value['company_name']
+                ?? $value['skill_name']
+                ?? null;
+        }
+
+        return $value;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Check Whether Value Is Complete
+    |--------------------------------------------------------------------------
+    */
+
+    private function hasValue($value): bool
+    {
+        if ($value === null) {
+            return false;
+        }
+
+        if (is_string($value)) {
+
+            return ! in_array(
+                strtolower(trim($value)),
+                [
+                    '',
+                    'not updated',
+                    'null',
+                ],
+                true
+            );
+        }
+
+        if (is_array($value)) {
+
+            foreach ($value as $item) {
+
+                if ($this->hasValue($item)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Numeric zero is a valid value.
+        return is_numeric($value);
+    }
+}

@@ -5,17 +5,19 @@ namespace App\Http\Controllers\Api\Company;
 use App\Http\Controllers\Controller;
 use App\Models\Company\AtsCompany;
 use App\Models\Company\AtsCompanyHrComment;
-use App\Services\UserAvatarService;
 use App\Models\Company\AtsCompanyHrLocation;
 use App\Models\User;
+use App\Services\Approval\BulkEmailApprovalTrackerService;
+use App\Services\AtsNotificationService;
+use App\Services\AuditLogService;
+use App\Services\UserAvatarService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
-use App\Services\AuditLogService;
-use App\Services\AtsNotificationService;
 
 class CompanyController extends Controller
 {
@@ -38,399 +40,389 @@ class CompanyController extends Controller
     | industry_search
     |
     */
-    
-    
 
     public function companyMaster(Request $request)
-{
-    try {
-        $search = trim(
-            (string) $request->get('search', '')
-        );
+    {
+        try {
+            $search = trim(
+                (string) $request->get('search', '')
+            );
 
-        $companies = AtsCompany::query()
-            ->select([
-                'id',
-                'company_name',
-            ])
-            ->when(
-                $search !== '',
-                function ($query) use ($search) {
-                    $query->where(
-                        'company_name',
-                        'like',
-                        '%' . $search . '%'
-                    );
-                }
+            $companies = AtsCompany::query()
+                ->select([
+                    'id',
+                    'company_name',
+                ])
+                ->when(
+                    $search !== '',
+                    function ($query) use ($search) {
+                        $query->where(
+                            'company_name',
+                            'like',
+                            '%'.$search.'%'
+                        );
+                    }
+                )
+                ->orderBy('company_name', 'asc')
+                ->get()
+                ->map(function ($company) {
+                    return [
+                        'id' => $company->id,
+                        'name' => $company->company_name,
+                    ];
+                })
+                ->values();
+
+            $trackerFields = collect(
+                app(BulkEmailApprovalTrackerService::class)
+                    ->fieldMaster()
             )
-            ->orderBy('company_name', 'asc')
-            ->get()
-            ->map(function ($company) {
-                return [
-                    'id' => $company->id,
-                    'name' => $company->company_name,
-                ];
-            })
-            ->values();
+                ->where('source', 'database')
+                ->map(function ($field) {
 
-        return response()->json(
-            data_res(
+                    return [
+                        'key' => $field['key'],
+                        'label' => $field['label'],
+                        'source' => $field['source'],
+                        'group' => $field['group'] ?? 'Other',
+                    ];
+                })
+                ->values();
+
+            $response = data_res(
                 200,
                 'Companies fetched successfully.',
                 $companies
-            ),
-            200
-        );
+            );
 
-    } catch (\Throwable $e) {
-        Log::error(
-            'Company master error: ' . $e->getMessage()
-        );
+            $response['tracker_fields'] = $trackerFields;
 
-        return response()->json(
-            data_res(
-                500,
-                'Oops! Something went wrong. Please try again later.',
-                [
-                    'error' => $e->getMessage(),
-                ]
-            ),
-            500
-        );
-    }
-}
-public function internalOwnersMaster(Request $request)
-{
-    try {
-        $search = trim((string) $request->get('search', ''));
-       $users = User::query()
-    ->select(['id', 'first_name', 'last_name', 'avatar'])
-    ->when($search !== '', function ($query) use ($search) {
-        $query->where(function ($q) use ($search) {
-            $q->where('first_name', 'like', '%' . $search . '%')
-                ->orWhere('last_name', 'like', '%' . $search . '%')
-                ->orWhereRaw(
-                    "CONCAT(first_name, ' ', last_name) LIKE ?",
-                    ['%' . $search . '%']
-                );
+            return response()->json(
+                $response,
+                200
+            );
 
-            if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
-                $q->orWhere('mobile_number', '=', $search);
-            }
-        });
-    })
-    ->orderByRaw('CASE WHEN id = 1 THEN 0 ELSE 1 END')
-    ->orderBy('first_name')
-    ->orderBy('last_name')
-    ->get()
-    ->map(fn ($user) => [
-        'id' => $user->id,
-        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
-        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
-        'is_default' => (int) $user->id === 1,
-    ])
-    ->values();
-        return response()->json(data_res(200, 'Internal owners fetched successfully.', $users), 200);
-    } catch (\Throwable $e) {
-        Log::error('Internal owners master error: '.$e->getMessage());
-        return response()->json(data_res(500, 'Oops! Something went wrong. Please try again later.', ['error'=>$e->getMessage()]), 500);
-    }
-}
-
-public function changeStatus(
-    Request $request,
-    $companyId
-) {
-    $validator = Validator::make(
-        $request->all(),
-        [
-            'status' => [
-                'required',
-                Rule::in([
-                    'active',
-                    'inactive',
-                    'on_hold',
-                ]),
-            ],
-        ]
-    );
-
- if ($validator->fails()) {
-    return response()->json(
-        data_res(
-            422,
-            $validator->errors()->first(),
-            $validator->errors()
-        ),
-        422
-    );
-}
-
-    DB::beginTransaction();
-
-    try {
-        $company = AtsCompany::query()
-            ->where(
-                'id',
-                $companyId
-            )
-            ->lockForUpdate()
-            ->first();
-
-        if (! $company) {
-            DB::rollBack();
+        } catch (\Throwable $e) {
+            Log::error(
+                'Company master error: '.$e->getMessage()
+            );
 
             return response()->json(
                 data_res(
-                    404,
-                    'Company not found.',
-                    null
+                    500,
+                    'Oops! Something went wrong. Please try again later.',
+                    [
+                        'error' => $e->getMessage(),
+                    ]
                 ),
-                404
+                500
+            );
+        }
+    }
+
+    public function internalOwnersMaster(Request $request)
+    {
+        try {
+            $search = trim((string) $request->get('search', ''));
+            $users = User::query()
+                ->select(['id', 'first_name', 'last_name', 'avatar'])
+                ->when($search !== '', function ($query) use ($search) {
+                    $query->where(function ($q) use ($search) {
+                        $q->where('first_name', 'like', '%'.$search.'%')
+                            ->orWhere('last_name', 'like', '%'.$search.'%')
+                            ->orWhereRaw(
+                                "CONCAT(first_name, ' ', last_name) LIKE ?",
+                                ['%'.$search.'%']
+                            );
+
+                        if (preg_match('/^[0-9]{10}$/D', $search) === 1) {
+                            $q->orWhere('mobile_number', '=', $search);
+                        }
+                    });
+                })
+                ->orderByRaw('CASE WHEN id = 1 THEN 0 ELSE 1 END')
+                ->orderBy('first_name')
+                ->orderBy('last_name')
+                ->get()
+                ->map(fn ($user) => [
+                    'id' => $user->id,
+                    'name' => trim(($user->first_name ?? '').' '.($user->last_name ?? '')),
+                    'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+                    'is_default' => (int) $user->id === 1,
+                ])
+                ->values();
+
+            return response()->json(data_res(200, 'Internal owners fetched successfully.', $users), 200);
+        } catch (\Throwable $e) {
+            Log::error('Internal owners master error: '.$e->getMessage());
+
+            return response()->json(data_res(500, 'Oops! Something went wrong. Please try again later.', ['error' => $e->getMessage()]), 500);
+        }
+    }
+
+    public function changeStatus(
+        Request $request,
+        $companyId
+    ) {
+        $validator = Validator::make(
+            $request->all(),
+            [
+                'status' => [
+                    'required',
+                    Rule::in([
+                        'active',
+                        'inactive',
+                        'on_hold',
+                    ]),
+                ],
+            ]
+        );
+
+        if ($validator->fails()) {
+            return response()->json(
+                data_res(
+                    422,
+                    $validator->errors()->first(),
+                    $validator->errors()
+                ),
+                422
             );
         }
 
-        $auditOldStatus = $company->status;
+        DB::beginTransaction();
 
-      if ($company->status === $request->status) {
-    DB::rollBack();
+        try {
+            $company = AtsCompany::query()
+                ->where(
+                    'id',
+                    $companyId
+                )
+                ->lockForUpdate()
+                ->first();
 
-    return response()->json(
-        data_res(
-            422,
-            'Company is already ' .
-            str_replace(
-                '_',
-                ' ',
-                $request->status
-            ) .
-            '.',
-            null
-        ),
-        422
-    );
-}
+            if (! $company) {
+                DB::rollBack();
 
-        $company->status =
-            $request->status;
+                return response()->json(
+                    data_res(
+                        404,
+                        'Company not found.',
+                        null
+                    ),
+                    404
+                );
+            }
 
-        $company->updated_by =
-            $request->user()?->id
-            ?? auth()->id();
+            $auditOldStatus = $company->status;
 
-        $company->save();
+            if ($company->status === $request->status) {
+                DB::rollBack();
 
-        AuditLogService::log(
-            module: 'companies',
-            entityType: 'company',
-            entityId: $company->id,
-            action: 'status_updated',
-            actor: $request->user(),
-            data: [
-                'company' => [
-                    'id' => $company->id,
-                    'company_code' => $company->company_code,
-                    'company_name' => $company->company_name,
-                    'created_by' => $company->created_by,
-                    'edited_on_behalf_of' =>
-                        $request->user()
-                        &&
-                        ! empty($company->created_by)
-                        &&
-                        (int) $request->user()->id !==
-                        (int) $company->created_by,
-                ],
-                'changed_fields' => [
-                    'status' => [
-                        'old' => $auditOldStatus,
-                        'new' => $company->status,
+                return response()->json(
+                    data_res(
+                        422,
+                        'Company is already '.
+                        str_replace(
+                            '_',
+                            ' ',
+                            $request->status
+                        ).
+                        '.',
+                        null
+                    ),
+                    422
+                );
+            }
+
+            $company->status =
+                $request->status;
+
+            $company->updated_by =
+                $request->user()?->id
+                ?? auth()->id();
+
+            $company->save();
+
+            AuditLogService::log(
+                module: 'companies',
+                entityType: 'company',
+                entityId: $company->id,
+                action: 'status_updated',
+                actor: $request->user(),
+                data: [
+                    'company' => [
+                        'id' => $company->id,
+                        'company_code' => $company->company_code,
+                        'company_name' => $company->company_name,
+                        'created_by' => $company->created_by,
+                        'edited_on_behalf_of' => $request->user()
+                            &&
+                            ! empty($company->created_by)
+                            &&
+                            (int) $request->user()->id !==
+                            (int) $company->created_by,
+                    ],
+                    'changed_fields' => [
+                        'status' => [
+                            'old' => $auditOldStatus,
+                            'new' => $company->status,
+                        ],
                     ],
                 ],
-            ],
-            organizationId: $request->user()?->organization_id ?? 1
-        );
-
-        DB::commit();
-
-        $companyNotificationUserIds =
-            $this->companyNotificationUserIds(
-                (int) $company->id,
-                $request->user()?->id
+                organizationId: $request->user()?->organization_id ?? 1
             );
 
-        if (! empty($companyNotificationUserIds)) {
-            AtsNotificationService::sendToUsers(
-                userIds:
-                    $companyNotificationUserIds,
+            DB::commit();
 
-                module:
-                    'companies',
-
-                process:
-                    'company_status',
-
-                type:
-                    'company_status_updated',
-
-                title:
-                    'Company Status Updated',
-
-                message:
-                    'Company "' .
-                    $company->company_name .
-                    '" status has been updated to ' .
-                    str_replace(
-                        '_',
-                        ' ',
-                        $company->status
-                    ) .
-                    '.',
-
-                entityType:
-                    'company',
-
-                entityId:
+            $companyNotificationUserIds =
+                $this->companyNotificationUserIds(
                     (int) $company->id,
-
-                data: [
-                    'company_id' =>
-                        (int) $company->id,
-
-                    'company_name' =>
-                        $company->company_name,
-
-                    'old_status' =>
-                        $auditOldStatus,
-
-                    'new_status' =>
-                        $company->status,
-                ],
-
-                redirectData: [
-                    'module' =>
-                        'companies',
-
-                    'screen' =>
-                        'company_preview',
-
-                    'company_id' =>
-                        (int) $company->id,
-                ],
-
-                organizationId:
-                    $request->user()?->organization_id
-                    ?? 1,
-
-                createdBy:
                     $request->user()?->id
+                );
+
+            if (! empty($companyNotificationUserIds)) {
+                AtsNotificationService::sendToUsers(
+                    userIds: $companyNotificationUserIds,
+
+                    module: 'companies',
+
+                    process: 'company_status',
+
+                    type: 'company_status_updated',
+
+                    title: 'Company Status Updated',
+
+                    message: 'Company "'.
+                        $company->company_name.
+                        '" status has been updated to '.
+                        str_replace(
+                            '_',
+                            ' ',
+                            $company->status
+                        ).
+                        '.',
+
+                    entityType: 'company',
+
+                    entityId: (int) $company->id,
+
+                    data: [
+                        'company_id' => (int) $company->id,
+
+                        'company_name' => $company->company_name,
+
+                        'old_status' => $auditOldStatus,
+
+                        'new_status' => $company->status,
+                    ],
+
+                    redirectData: [
+                        'module' => 'companies',
+
+                        'screen' => 'company_preview',
+
+                        'company_id' => (int) $company->id,
+                    ],
+
+                    organizationId: $request->user()?->organization_id
+                        ?? 1,
+
+                    createdBy: $request->user()?->id
+                );
+            }
+
+            return response()->json(
+                data_res(
+                    200,
+                    'Company status updated successfully.',
+                    [
+                        'id' => $company->id,
+
+                        'company_name' => $company->company_name,
+
+                        'status' => $company->status,
+
+                        'updated_at' => $company->updated_at,
+                    ]
+                ),
+                200
+            );
+
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            Log::error(
+                'Company status update error: '.
+                $e->getMessage()
+            );
+
+            return response()->json(
+                data_res(
+                    500,
+                    'Oops! Something went wrong. Please try again later.',
+                    [
+                        'error' => $e->getMessage(),
+                    ]
+                ),
+                500
             );
         }
-
-        return response()->json(
-            data_res(
-                200,
-                'Company status updated successfully.',
-                [
-                    'id' =>
-                        $company->id,
-
-                    'company_name' =>
-                        $company->company_name,
-
-                    'status' =>
-                        $company->status,
-
-                    'updated_at' =>
-                        $company->updated_at,
-                ]
-            ),
-            200
-        );
-
-    } catch (\Throwable $e) {
-        DB::rollBack();
-
-        Log::error(
-            'Company status update error: ' .
-            $e->getMessage()
-        );
-
-        return response()->json(
-            data_res(
-                500,
-                'Oops! Something went wrong. Please try again later.',
-                [
-                    'error' =>
-                        $e->getMessage(),
-                ]
-            ),
-            500
-        );
     }
-}
+
     public function index(Request $request)
     {
         try {
             $validator = Validator::make(
                 $request->all(),
                 [
-                    'search' =>
-                        'nullable|string|max:255',
+                    'search' => 'nullable|string|max:255',
 
-                    'status' =>
-                        'nullable|in:active,inactive,on_hold',
+                    'status' => 'nullable|in:active,inactive,on_hold',
 
-                    'location' =>
-                        'nullable|string|max:255',
+                    'location' => 'nullable|string|max:255',
 
-                    'industry' =>
-                        'nullable|string|max:255',
+                    'industry' => 'nullable|string|max:255',
 
-                    'sort_by' =>
-                        'nullable|in:recently_updated,new_to_old,old_to_new,a_to_z,z_to_a',
+                    'sort_by' => 'nullable|in:recently_updated,new_to_old,old_to_new,a_to_z,z_to_a',
 
-                    'location_search' =>
-                        'nullable|string|max:255',
+                    'location_search' => 'nullable|string|max:255',
 
-                    'industry_search' =>
-                        'nullable|string|max:255',
+                    'industry_search' => 'nullable|string|max:255',
 
-                    'page' =>
-                        'nullable|integer|min:1',
+                    'page' => 'nullable|integer|min:1',
 
-                    'per_page' =>
-                        'nullable|integer|min:1|max:100',
+                    'per_page' => 'nullable|integer|min:1|max:100',
                 ]
             );
 
-          if ($validator->fails()) {
-    return response()->json(
-        data_res(
-            422,
-            $validator->errors()->first(),
-            $validator->errors()
-        ),
-        422
-    );
-}
+            if ($validator->fails()) {
+                return response()->json(
+                    data_res(
+                        422,
+                        $validator->errors()->first(),
+                        $validator->errors()
+                    ),
+                    422
+                );
+            }
 
             $query = AtsCompany::query()
-        ->with([
-           'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
+                ->with([
+                    'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
 
-            'hrContacts.mobiles',
+                    'hrContacts.mobiles',
 
-            'hrContacts.locations',
+                    'hrContacts.locations',
 
-          'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
+                    'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
 
-            'hrContacts.comments.commenter:id,first_name,last_name,email,avatar',
+                    'hrContacts.comments.commenter:id,first_name,last_name,email,avatar',
 
-            'primaryHr.locations',
+                    'primaryHr.locations',
 
-            'primaryHr.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
-        ])
-        ->withCount('hrContacts');
+                    'primaryHr.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
+                ])
+                ->withCount('hrContacts');
 
             /*
             |--------------------------------------------------------------------------
@@ -482,10 +474,10 @@ public function changeStatus(
                                         ->where('first_name', 'like', "%{$search}%")
                                         ->orWhere('last_name', 'like', "%{$search}%")
                                         ->orWhere('email', 'like', "%{$search}%")
-                                       ->when(
-    preg_match('/^[0-9]{10}$/D', $search) === 1,
-    fn ($q) => $q->orWhere('mobile_number', '=', $search)
-)
+                                        ->when(
+                                            preg_match('/^[0-9]{10}$/D', $search) === 1,
+                                            fn ($q) => $q->orWhere('mobile_number', '=', $search)
+                                        )
                                         ->orWhereRaw(
                                             "CONCAT(first_name, ' ', last_name) LIKE ?",
                                             ["%{$search}%"]
@@ -511,19 +503,19 @@ public function changeStatus(
                                             'like',
                                             "%{$search}%"
                                         )
-                                       ->when(
-    preg_match('/^[0-9]{10}$/D', $search) === 1,
-    fn ($q) => $q->orWhereHas(
-        'mobiles',
-        function ($mobileQuery) use ($search) {
-            $mobileQuery->where(
-                'mobile_number',
-                '=',
-                $search
-            );
-        }
-    )
-)
+                                        ->when(
+                                            preg_match('/^[0-9]{10}$/D', $search) === 1,
+                                            fn ($q) => $q->orWhereHas(
+                                                'mobiles',
+                                                function ($mobileQuery) use ($search) {
+                                                    $mobileQuery->where(
+                                                        'mobile_number',
+                                                        '=',
+                                                        $search
+                                                    );
+                                                }
+                                            )
+                                        )
                                         ->orWhereHas(
                                             'locations',
                                             function ($locationQuery) use ($search) {
@@ -668,10 +660,9 @@ public function changeStatus(
             $companies
                 ->getCollection()
                 ->transform(
-                    fn ($company) =>
-                        $this->formatCompanyForListing(
-                            $company
-                        )
+                    fn ($company) => $this->formatCompanyForListing(
+                        $company
+                    )
                 );
 
             /*
@@ -680,33 +671,29 @@ public function changeStatus(
             |--------------------------------------------------------------------------
             */
             $summary = [
-                'total_companies' =>
-                    AtsCompany::query()
-                        ->count(),
+                'total_companies' => AtsCompany::query()
+                    ->count(),
 
-                'active_companies' =>
-                    AtsCompany::query()
-                        ->where(
-                            'status',
-                            'active'
-                        )
-                        ->count(),
-
-                'hr_contacts' =>
-                    DB::table(
-                        'ats_company_hr_contacts'
-                    )->count(),
-
-                'locations' =>
-                    DB::table(
-                        'ats_company_hr_locations'
+                'active_companies' => AtsCompany::query()
+                    ->where(
+                        'status',
+                        'active'
                     )
-                        ->select(
-                            'city',
-                            'state'
-                        )
-                        ->distinct()
-                        ->count(),
+                    ->count(),
+
+                'hr_contacts' => DB::table(
+                    'ats_company_hr_contacts'
+                )->count(),
+
+                'locations' => DB::table(
+                    'ats_company_hr_locations'
+                )
+                    ->select(
+                        'city',
+                        'state'
+                    )
+                    ->distinct()
+                    ->count(),
             ];
 
             /*
@@ -763,10 +750,10 @@ public function changeStatus(
                 $industriesMaster->where(
                     'industry',
                     'like',
-                    '%' .
+                    '%'.
                     trim(
                         $request->industry_search
-                    ) .
+                    ).
                     '%'
                 );
             }
@@ -776,8 +763,7 @@ public function changeStatus(
                     200,
                     'Companies fetched successfully.',
                     [
-                        'summary' =>
-                            $summary,
+                        'summary' => $summary,
 
                         'master_data' => [
                             'status' => [
@@ -786,111 +772,87 @@ public function changeStatus(
                                 'on_hold',
                             ],
 
-                            'locations' =>
-                                $locationsMaster
-                                    ->orderBy('city')
-                                    ->orderBy('state')
-                                    ->get()
-                                    ->map(
-                                        fn ($location) => [
-                                            'city' =>
-                                                $location->city,
+                            'locations' => $locationsMaster
+                                ->orderBy('city')
+                                ->orderBy('state')
+                                ->get()
+                                ->map(
+                                    fn ($location) => [
+                                        'city' => $location->city,
 
-                                            'state' =>
-                                                $location->state,
+                                        'state' => $location->state,
 
-                                            'label' =>
-                                                $location->city .
-                                                ', ' .
-                                                $location->state,
-                                        ]
-                                    )
-                                    ->values(),
+                                        'label' => $location->city.
+                                            ', '.
+                                            $location->state,
+                                    ]
+                                )
+                                ->values(),
 
-                            'industries' =>
-                                $industriesMaster
-                                    ->orderBy(
-                                        'industry'
-                                    )
-                                    ->pluck(
-                                        'industry'
-                                    )
-                                    ->values(),
+                            'industries' => $industriesMaster
+                                ->orderBy(
+                                    'industry'
+                                )
+                                ->pluck(
+                                    'industry'
+                                )
+                                ->values(),
 
                             'sort_options' => [
                                 [
-                                    'value' =>
-                                        'recently_updated',
+                                    'value' => 'recently_updated',
 
-                                    'label' =>
-                                        'Recently updated',
+                                    'label' => 'Recently updated',
                                 ],
                                 [
-                                    'value' =>
-                                        'new_to_old',
+                                    'value' => 'new_to_old',
 
-                                    'label' =>
-                                        'Newest to Oldest',
+                                    'label' => 'Newest to Oldest',
                                 ],
                                 [
-                                    'value' =>
-                                        'old_to_new',
+                                    'value' => 'old_to_new',
 
-                                    'label' =>
-                                        'Oldest to Newest',
+                                    'label' => 'Oldest to Newest',
                                 ],
                                 [
-                                    'value' =>
-                                        'a_to_z',
+                                    'value' => 'a_to_z',
 
-                                    'label' =>
-                                        'A to Z',
+                                    'label' => 'A to Z',
                                 ],
                                 [
-                                    'value' =>
-                                        'z_to_a',
+                                    'value' => 'z_to_a',
 
-                                    'label' =>
-                                        'Z to A',
+                                    'label' => 'Z to A',
                                 ],
                             ],
                         ],
 
-                        'companies' =>
-                            $companies->items(),
+                        'companies' => $companies->items(),
 
                         'pagination' => [
-                            'current_page' =>
-                                $companies
-                                    ->currentPage(),
+                            'current_page' => $companies
+                                ->currentPage(),
 
-                            'per_page' =>
-                                $companies
-                                    ->perPage(),
+                            'per_page' => $companies
+                                ->perPage(),
 
-                            'total' =>
-                                $companies
-                                    ->total(),
+                            'total' => $companies
+                                ->total(),
 
-                            'last_page' =>
-                                $companies
-                                    ->lastPage(),
+                            'last_page' => $companies
+                                ->lastPage(),
 
-                            'from' =>
-                                $companies
-                                    ->firstItem(),
+                            'from' => $companies
+                                ->firstItem(),
 
-                            'to' =>
-                                $companies
-                                    ->lastItem(),
+                            'to' => $companies
+                                ->lastItem(),
 
-                            'next_page_url' =>
-                                $companies
-                                    ->nextPageUrl(),
+                            'next_page_url' => $companies
+                                ->nextPageUrl(),
 
-                            'prev_page_url' =>
-                                $companies
-                                    ->previousPageUrl(),
+                            'prev_page_url' => $companies
+                                ->previousPageUrl(),
                         ],
                     ]
                 ),
@@ -899,14 +861,12 @@ public function changeStatus(
 
         } catch (\Throwable $e) {
             Log::error(
-                'Company listing error: ' .
+                'Company listing error: '.
                 $e->getMessage(),
                 [
-                    'line' =>
-                        $e->getLine(),
+                    'line' => $e->getLine(),
 
-                    'file' =>
-                        $e->getFile(),
+                    'file' => $e->getFile(),
                 ]
             );
 
@@ -915,11 +875,9 @@ public function changeStatus(
                     500,
                     'Oops! Something went wrong. Please try again later.',
                     [
-                        'error' =>
-                            $e->getMessage(),
+                        'error' => $e->getMessage(),
 
-                        'line' =>
-                            $e->getLine(),
+                        'line' => $e->getLine(),
                     ]
                 ),
                 500
@@ -942,18 +900,57 @@ public function changeStatus(
             $request,
             'internal_owner_ids'
         );
+        $this->normalizeJsonArray(
+            $request,
+            'tracker_fields'
+        );
+
+        $this->normalizeJsonArray(
+            $request,
+            'manual_tracker_fields'
+        );
+
+        if ($request->input('manual_tracker_fields') === 'null') {
+            $request->merge([
+                'manual_tracker_fields' => null,
+            ]);
+        }
+
+        if (is_array($request->input('manual_tracker_fields'))) {
+
+            $request->merge([
+                'manual_tracker_fields' => array_map(
+                    fn ($name) => is_string($name)
+                        ? Str::squish($name)
+                        : $name,
+                    $request->input('manual_tracker_fields')
+                ),
+            ]);
+        }
 
         $this->normalizeBoolean(
             $request,
             'remove_company_logo'
         );
+        $isCompanyUpdate = $request->filled('company_id');
 
+        $databaseTrackerFields = collect();
+
+        if ($request->hasAny([
+            'tracker_fields',
+            'manual_tracker_fields',
+        ])) {
+
+            $databaseTrackerFields = collect(
+                app(BulkEmailApprovalTrackerService::class)
+                    ->fieldMaster()
+            )->where('source', 'database');
+        }
         $validator =
             Validator::make(
                 $request->all(),
                 [
-                    'company_id' =>
-                        'nullable|integer|exists:ats_companies,id',
+                    'company_id' => 'nullable|integer|exists:ats_companies,id',
 
                     'company_name' => [
                         'required',
@@ -968,46 +965,81 @@ public function changeStatus(
                         ),
                     ],
 
-                    'legal_name' =>
-                        'nullable|string|max:255',
+                    'legal_name' => 'nullable|string|max:255',
 
-                    'industry' =>
-                        'required|string|max:255',
+                    'industry' => 'required|string|max:255',
 
-                    'website' =>
-                        'nullable|url|max:500',
+                    'website' => 'nullable|url|max:500',
 
-                    'address' =>
-                        'nullable|string|max:2000',
+                    'address' => 'nullable|string|max:2000',
 
-                    'status' =>
-                        'required|in:active,inactive,on_hold',
-                        'candidate_ownership_days' =>
-    'nullable|integer|min:1|max:4294967295',
+                    'status' => 'required|in:active,inactive,on_hold',
+                    'candidate_ownership_days' => 'nullable|integer|min:1|max:4294967295',
+                    'company_logo' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
 
-'task_edit_days' =>
-    'nullable|integer|min:1|max:4294967295',
-                    'company_logo' =>
-                        'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
-
-                    'remove_company_logo' =>
-                        'nullable|boolean',
+                    'remove_company_logo' => 'nullable|boolean',
 
                     'internal_owner_ids' => 'nullable|array',
                     'internal_owner_ids.*' => 'integer|distinct|exists:users,id',
+                    'tracker_fields' => $isCompanyUpdate
+    ? 'sometimes|required|array|min:1'
+    : 'required|array|min:1',
+
+                    'tracker_fields.*' => [
+                        'required',
+                        'string',
+                        'distinct',
+                        Rule::in(
+                            $databaseTrackerFields
+                                ->pluck('key')
+                                ->all()
+                        ),
+                    ],
+
+                    'manual_tracker_fields' => 'sometimes|nullable|array',
+
+                    'manual_tracker_fields.*' => [
+                        'bail',
+                        'required',
+                        'string',
+                        'max:150',
+                        'distinct:ignore_case',
+
+                        function ($attribute, $value, $fail) use ($databaseTrackerFields) {
+
+                            $name = Str::lower(
+                                Str::squish($value)
+                            );
+
+                            $slug = Str::slug($value, '_');
+
+                            $exists = $databaseTrackerFields->contains(
+                                fn ($field) => Str::lower(
+                                    Str::squish($field['label'])
+                                ) === $name
+                                    || $field['key'] === $slug
+                            );
+
+                            if ($exists) {
+                                $fail(
+                                    'This field is already available as a system tracker field.'
+                                );
+                            }
+                        },
+                    ],
                 ]
             );
 
-      if ($validator->fails()) {
-    return response()->json(
-        data_res(
-            422,
-            'Invalid data provided.',
-            $validator->errors()
-        ),
-        422
-    );
-}
+        if ($validator->fails()) {
+            return response()->json(
+                data_res(
+                    422,
+                    'Invalid data provided.',
+                    $validator->errors()
+                ),
+                422
+            );
+        }
 
         DB::beginTransaction();
 
@@ -1021,7 +1053,7 @@ public function changeStatus(
                         )
                         ->lockForUpdate()
                         ->first()
-                    : new AtsCompany();
+                    : new AtsCompany;
 
             if (! $company) {
                 DB::rollBack();
@@ -1081,96 +1113,76 @@ public function changeStatus(
 
             $company->status =
                 $request->status;
-                if ($request->has('candidate_ownership_days')) {
-    $company->candidate_ownership_days =
-        $request->input('candidate_ownership_days');
-} elseif ($isNew) {
-    $company->candidate_ownership_days = 7;
-}
-
-if ($request->has('task_edit_days')) {
-    $company->task_edit_days =
-        $request->input('task_edit_days');
-} elseif ($isNew) {
-    $company->task_edit_days = 7;
-}
-// Validate task edit days against candidate ownership days
-$ownershipDays = (int) ($company->candidate_ownership_days ?? 7);
-$editDays = (int) ($company->task_edit_days ?? 7);
-
-if ($editDays < $ownershipDays) {
-    $validator->errors()->add(
-        'task_edit_days',
-        'Task edit days cannot be less than candidate ownership days.'
-    );
-
-    DB::rollBack();
-
-    return response()->json(
-        data_res(
-            422,
-            'Invalid data provided.',
-            $validator->errors()
-        ),
-        422
-    );
-}
+            if ($request->has('candidate_ownership_days')) {
+                $company->candidate_ownership_days =
+                    $request->input('candidate_ownership_days');
+            } elseif ($isNew) {
+                $company->candidate_ownership_days = 7;
+            }
 
             /*
-            |--------------------------------------------------------------------------
-            | Remove Company Logo
-            |--------------------------------------------------------------------------
-            */
-            if (
-                $request->boolean(
-                    'remove_company_logo'
-                )
-                &&
-                $company->company_logo_path
-            ) {
-                if (
-                    Storage::disk('public')
-                        ->exists(
-                            $company->company_logo_path
-                        )
-                ) {
-                    Storage::disk('public')
-                        ->delete(
-                            $company->company_logo_path
-                        );
-                }
+|--------------------------------------------------------------------------
+| Remove Company Logo
+|--------------------------------------------------------------------------
+*/
 
-                $company->company_logo_path =
-                    null;
+            if (
+                $request->boolean('remove_company_logo')
+                && $company->company_logo_path
+            ) {
+
+                $this->deleteCompanyLogoFile($company);
+
+                $company->company_logo_path = null;
             }
 
             /*
             |--------------------------------------------------------------------------
-            | Upload / Replace Logo
+            | Upload / Replace Company Logo
             |--------------------------------------------------------------------------
             */
+
             if ($request->hasFile('company_logo')) {
-                if (
-                    $company->company_logo_path
-                    &&
-                    Storage::disk('public')
-                        ->exists(
-                            $company->company_logo_path
-                        )
-                ) {
-                    Storage::disk('public')
-                        ->delete(
-                            $company->company_logo_path
-                        );
+
+                $logoPath = $request
+                    ->file('company_logo')
+                    ->store(
+                        'companies/logos',
+                        'public'
+                    );
+
+                if (! $logoPath) {
+                    throw new \RuntimeException(
+                        'Unable to upload company logo.'
+                    );
                 }
 
-                $company->company_logo_path =
-                    $request
-                        ->file('company_logo')
-                        ->store(
-                            'companies/logos',
-                            'public'
-                        );
+                if ($company->company_logo_path) {
+                    $this->deleteCompanyLogoFile($company);
+                }
+
+                $company->company_logo_path = asset(
+                    'storage/'.$logoPath
+                );
+            }
+
+            if ($request->has('tracker_fields')) {
+
+                $company->tracker_fields = array_values(
+                    $request->input('tracker_fields')
+                );
+            }
+
+            if ($request->has('manual_tracker_fields')) {
+
+                $manualTrackerFields = $request->input(
+                    'manual_tracker_fields'
+                );
+
+                $company->manual_tracker_fields =
+                    $manualTrackerFields === null
+                        ? null
+                        : array_values($manualTrackerFields);
             }
 
             $company->save();
@@ -1182,7 +1194,7 @@ if ($editDays < $ownershipDays) {
             */
             if (! $company->company_code) {
                 $company->company_code =
-                    'COMP-' .
+                    'COMP-'.
                     str_pad(
                         $company->id,
                         4,
@@ -1244,8 +1256,7 @@ if ($editDays < $ownershipDays) {
                                 'company_code' => $company->company_code,
                                 'company_name' => $company->company_name,
                                 'created_by' => $company->created_by,
-                                'edited_on_behalf_of' =>
-                                    $request->user()
+                                'edited_on_behalf_of' => $request->user()
                                     &&
                                     ! empty($company->created_by)
                                     &&
@@ -1277,57 +1288,44 @@ if ($editDays < $ownershipDays) {
 
                 if (! empty($companyNotificationUserIds)) {
                     AtsNotificationService::sendToUsers(
-                        userIds:
-                            $companyNotificationUserIds,
+                        userIds: $companyNotificationUserIds,
 
-                        module:
-                            'companies',
+                        module: 'companies',
 
-                        process:
-                            $isNew
+                        process: $isNew
                                 ? 'company_created'
                                 : 'company_updated',
 
-                        type:
-                            $isNew
+                        type: $isNew
                                 ? 'company_created'
                                 : 'company_updated',
 
-                        title:
-                            $isNew
+                        title: $isNew
                                 ? 'Company Created'
                                 : 'Company Updated',
 
-                        message:
-                            $isNew
-                                ? 'Company "' .
-                                    $company->company_name .
+                        message: $isNew
+                                ? 'Company "'.
+                                    $company->company_name.
                                     '" has been created.'
-                                : 'Company "' .
-                                    $company->company_name .
+                                : 'Company "'.
+                                    $company->company_name.
                                     '" has been updated.',
 
-                        entityType:
-                            'company',
+                        entityType: 'company',
 
-                        entityId:
-                            (int) $company->id,
+                        entityId: (int) $company->id,
 
                         data: [
-                            'company_id' =>
-                                (int) $company->id,
+                            'company_id' => (int) $company->id,
 
-                            'company_code' =>
-                                $company->company_code,
+                            'company_code' => $company->company_code,
 
-                            'company_name' =>
-                                $company->company_name,
+                            'company_name' => $company->company_name,
 
-                            'status' =>
-                                $company->status,
+                            'status' => $company->status,
 
-                            'changed_fields' =>
-                                $isNew
+                            'changed_fields' => $isNew
                                     ? null
                                     : (
                                         $auditChangedFields
@@ -1336,22 +1334,17 @@ if ($editDays < $ownershipDays) {
                         ],
 
                         redirectData: [
-                            'module' =>
-                                'companies',
+                            'module' => 'companies',
 
-                            'screen' =>
-                                'company_preview',
+                            'screen' => 'company_preview',
 
-                            'company_id' =>
-                                (int) $company->id,
+                            'company_id' => (int) $company->id,
                         ],
 
-                        organizationId:
-                            $request->user()?->organization_id
+                        organizationId: $request->user()?->organization_id
                             ?? 1,
 
-                        createdBy:
-                            $request->user()?->id
+                        createdBy: $request->user()?->id
                     );
                 }
             }
@@ -1373,14 +1366,12 @@ if ($editDays < $ownershipDays) {
             DB::rollBack();
 
             Log::error(
-                'Company save error: ' .
+                'Company save error: '.
                 $e->getMessage(),
                 [
-                    'line' =>
-                        $e->getLine(),
+                    'line' => $e->getLine(),
 
-                    'file' =>
-                        $e->getFile(),
+                    'file' => $e->getFile(),
                 ]
             );
 
@@ -1389,11 +1380,9 @@ if ($editDays < $ownershipDays) {
                     500,
                     'Oops! Something went wrong. Please try again later.',
                     [
-                        'error' =>
-                            $e->getMessage(),
+                        'error' => $e->getMessage(),
 
-                        'line' =>
-                            $e->getLine(),
+                        'line' => $e->getLine(),
                     ]
                 ),
                 500
@@ -1408,7 +1397,7 @@ if ($editDays < $ownershipDays) {
     */
     public function show($id)
     {
-        
+
         $company =
             AtsCompany::query()
                 ->where(
@@ -1441,18 +1430,14 @@ if ($editDays < $ownershipDays) {
             &&
             $currentUser->hasRole('super-admin')
                 ? AuditLogService::getEntityLog(
-                    organizationId:
-                        $currentUser->organization_id
+                    organizationId: $currentUser->organization_id
                         ?? 1,
 
-                    module:
-                        'companies',
+                    module: 'companies',
 
-                    entityType:
-                        'company',
+                    entityType: 'company',
 
-                    entityId:
-                        $company->id
+                    entityId: $company->id
                 )
                 : null;
 
@@ -1504,24 +1489,9 @@ if ($editDays < $ownershipDays) {
                 $this->buildCompanyAuditSnapshot(
                     $company->id
                 );
-
-            if (
-                $company->company_logo_path
-                &&
-                Storage::disk('public')
-                    ->exists(
-                        $company->company_logo_path
-                    )
-            ) {
-                Storage::disk('public')
-                    ->delete(
-                        $company->company_logo_path
-                    );
-            }
-
+            $this->deleteCompanyLogoFile($company);
             foreach (
-                $company->hrContacts
-                as $hr
+                $company->hrContacts as $hr
             ) {
                 if (
                     $hr->profile_photo_path
@@ -1583,54 +1553,40 @@ if ($editDays < $ownershipDays) {
 
             if (! empty($companyNotificationUserIds)) {
                 AtsNotificationService::sendToUsers(
-                    userIds:
-                        $companyNotificationUserIds,
+                    userIds: $companyNotificationUserIds,
 
-                    module:
-                        'companies',
+                    module: 'companies',
 
-                    process:
-                        'company_deleted',
+                    process: 'company_deleted',
 
-                    type:
-                        'company_deleted',
+                    type: 'company_deleted',
 
-                    title:
-                        'Company Deleted',
+                    title: 'Company Deleted',
 
-                    message:
-                        'Company "' .
-                        $companyNotificationName .
+                    message: 'Company "'.
+                        $companyNotificationName.
                         '" has been deleted.',
 
-                    entityType:
-                        'company',
+                    entityType: 'company',
 
-                    entityId:
-                        (int) $id,
+                    entityId: (int) $id,
 
                     data: [
-                        'company_id' =>
-                            (int) $id,
+                        'company_id' => (int) $id,
 
-                        'company_name' =>
-                            $companyNotificationName,
+                        'company_name' => $companyNotificationName,
                     ],
 
                     redirectData: [
-                        'module' =>
-                            'companies',
+                        'module' => 'companies',
 
-                        'screen' =>
-                            'company_list',
+                        'screen' => 'company_list',
                     ],
 
-                    organizationId:
-                        $currentUser?->organization_id
+                    organizationId: $currentUser?->organization_id
                         ?? 1,
 
-                    createdBy:
-                        $currentUser?->id
+                    createdBy: $currentUser?->id
                 );
             }
 
@@ -1647,7 +1603,7 @@ if ($editDays < $ownershipDays) {
             DB::rollBack();
 
             Log::error(
-                'Company delete error: ' .
+                'Company delete error: '.
                 $e->getMessage()
             );
 
@@ -1656,8 +1612,7 @@ if ($editDays < $ownershipDays) {
                     500,
                     'Oops! Something went wrong. Please try again later.',
                     [
-                        'error' =>
-                            $e->getMessage(),
+                        'error' => $e->getMessage(),
                     ]
                 ),
                 500
@@ -1675,10 +1630,10 @@ if ($editDays < $ownershipDays) {
     ): ?array {
         $company =
             AtsCompany::with([
-               'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
-                                'hrContacts.mobiles',
+                'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
+                'hrContacts.mobiles',
                 'hrContacts.locations',
-               'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
+                'hrContacts.internalRecruiters:id,first_name,last_name,email,mobile_number,status,avatar',
                 'hrContacts.comments.commenter:id,first_name,last_name,email,avatar',
                 'primaryHr.locations',
                 'creator:id,first_name,last_name,email,mobile_number',
@@ -1693,48 +1648,33 @@ if ($editDays < $ownershipDays) {
         }
 
         return [
-            'id' =>
-                $company->id,
+            'id' => $company->id,
 
-            'company_code' =>
-                $company->company_code,
+            'company_code' => $company->company_code,
 
-            'company_name' =>
-                $company->company_name,
+            'company_name' => $company->company_name,
 
-            'legal_name' =>
-                $company->legal_name,
+            'legal_name' => $company->legal_name,
 
-            'industry' =>
-                $company->industry,
+            'industry' => $company->industry,
 
-            'website' =>
-                $company->website,
+            'website' => $company->website,
 
-            'address' =>
-                $company->address,
-                'candidate_ownership_days' =>
-    $company->candidate_ownership_days,
+            'address' => $company->address,
+            'candidate_ownership_days' => $company->candidate_ownership_days,
 
-'task_edit_days' =>
-    $company->task_edit_days,
+            'tracker_fields' => $company->tracker_fields,
 
-            'company_logo_url' =>
-                $company->company_logo_path
-                    ? asset(
-                        'storage/' .
-                        $company->company_logo_path
-                    )
-                    : null,
+            'manual_tracker_fields' => $company->manual_tracker_fields,
 
-            'status' =>
-                $company->status,
+            'company_logo_url' => $company->company_logo_url,
+
+            'status' => $company->status,
 
             'internal_owners' => $company->internalOwners->map(fn ($user) => $this->formatInternalUser($user))->values(),
 
-            'primary_hr_contact_id' =>
-                $company
-                    ->primaryHr?->id,
+            'primary_hr_contact_id' => $company
+                ->primaryHr?->id,
 
             /*
             |--------------------------------------------------------------------------
@@ -1744,82 +1684,70 @@ if ($editDays < $ownershipDays) {
             | Unique hiring locations from all HR contacts.
             |
             */
-            'locations' =>
-                $company
-                    ->hrContacts
-                    ->flatMap(
-                        fn ($hr) =>
-                            $hr->locations
+            'locations' => $company
+                ->hrContacts
+                ->flatMap(
+                    fn ($hr) => $hr->locations
+                )
+                ->map(
+                    fn ($location) => [
+                        'id' => $location->id,
+
+                        'city' => $location->city,
+
+                        'state' => $location->state,
+
+                        'label' => $location->hiring_scope === 'pan_india'
+                                ? $location->area
+                                : $location->city.
+                                    ', '.
+                                    $location->state,
+                    ]
+                )
+                ->unique(
+                    fn ($location) => strtolower(
+                        trim(
+                            $location['city'].
+                            '|'.
+                            $location['state']
+                        )
                     )
-                    ->map(
-                        fn ($location) => [
-                            'id' =>
-                                $location->id,
+                )
+                ->values(),
 
-                            'city' =>
-                                $location->city,
-
-                            'state' =>
-                                $location->state,
-
-                            'label' =>
-                                $location->hiring_scope === 'pan_india'
-                                    ? $location->area
-                                    : $location->city .
-                                        ', ' .
-                                        $location->state,
-                        ]
-                    )
-                    ->unique(
-                        fn ($location) =>
-                            strtolower(
-                                trim(
-                                    $location['city'] .
-                                    '|' .
-                                    $location['state']
-                                )
-                            )
-                    )
-                    ->values(),
-
-            'primary_location' =>
-                $company
-                    ->primaryHr
-                    ?->locations
-                    ?->first()
+            'primary_location' => $company
+                ->primaryHr
+                ?->locations
+                ?->first()
                     ? [
-                        'id' =>
-                            $company
-                                ->primaryHr
-                                ->locations
-                                ->first()
-                                ->id,
+                        'id' => $company
+                            ->primaryHr
+                            ->locations
+                            ->first()
+                            ->id,
 
-                        'city' =>
-                            $company
-                                ->primaryHr
-                                ->locations
-                                ->first()
-                                ->city,
+                        'city' => $company
+                            ->primaryHr
+                            ->locations
+                            ->first()
+                            ->city,
 
-                        'state' =>
-                            $company
-                                ->primaryHr
-                                ->locations
-                                ->first()
-                                ->state,
+                        'state' => $company
+                            ->primaryHr
+                            ->locations
+                            ->first()
+                            ->state,
 
-                        'label' =>
-                            $company
+                        'label' => $company
+                            ->primaryHr
+                            ->locations
+                            ->first()
+                            ->hiring_scope === 'pan_india'
+                            ? $company
                                 ->primaryHr
                                 ->locations
                                 ->first()
-                                ->hiring_scope === 'pan_india'
-                                ? $company
-                                    ->primaryHr
-                                    ->locations
-                                    ->first()
-                                    ->area
+                                ->area
                                 : $company
                                     ->primaryHr
                                     ->locations
@@ -1836,87 +1764,74 @@ if ($editDays < $ownershipDays) {
                     ]
                     : null,
 
-            'hr_contacts_count' =>
-                $company
-                    ->hrContacts
-                    ->count(),
+            'hr_contacts_count' => $company
+                ->hrContacts
+                ->count(),
 
-            'hr_contacts' =>
-                $company
-                    ->hrContacts
-                    ->map(
-                        fn ($hr) =>
-                            $this->formatHrForCompany(
-                                $hr
-                            )
+            'hr_contacts' => $company
+                ->hrContacts
+                ->map(
+                    fn ($hr) => $this->formatHrForCompany(
+                        $hr
                     )
-                    ->values(),
+                )
+                ->values(),
 
-            'created_by' =>
-                $company->creator
+            'created_by' => $company->creator
                     ? [
-                        'id' =>
-                            $company
-                                ->creator
-                                ->id,
+                        'id' => $company
+                            ->creator
+                            ->id,
 
-                        'full_name' =>
-                            trim(
-                                ($company
-                                    ->creator
-                                    ->first_name
-                                    ?? '')
-                                .
-                                ' '
-                                .
-                                ($company
-                                    ->creator
-                                    ->last_name
-                                    ?? '')
-                            ),
-
-                        'email' =>
-                            $company
+                        'full_name' => trim(
+                            ($company
                                 ->creator
-                                ->email,
+                                ->first_name
+                                ?? '')
+                            .
+                            ' '
+                            .
+                            ($company
+                                ->creator
+                                ->last_name
+                                ?? '')
+                        ),
+
+                        'email' => $company
+                            ->creator
+                            ->email,
                     ]
                     : null,
 
-            'updated_by' =>
-                $company->updater
+            'updated_by' => $company->updater
                     ? [
-                        'id' =>
-                            $company
-                                ->updater
-                                ->id,
+                        'id' => $company
+                        ->updater
+                        ->id,
 
-                        'full_name' =>
-                            trim(
-                                ($company
-                                    ->updater
-                                    ->first_name
-                                    ?? '')
-                                .
-                                ' '
-                                .
-                                ($company
-                                    ->updater
-                                    ->last_name
-                                    ?? '')
-                            ),
-
-                        'email' =>
-                            $company
+                        'full_name' => trim(
+                            ($company
                                 ->updater
-                                ->email,
+                                ->first_name
+                                ?? '')
+                            .
+                            ' '
+                            .
+                            ($company
+                                ->updater
+                                ->last_name
+                                ?? '')
+                        ),
+
+                        'email' => $company
+                        ->updater
+                        ->email,
                     ]
                     : null,
 
-            'created_at' =>
-                $company->created_at,
+            'created_at' => $company->created_at,
 
-            'updated_at' =>
-                $company->updated_at,
+            'updated_at' => $company->updated_at,
         ];
     }
 
@@ -1932,15 +1847,13 @@ if ($editDays < $ownershipDays) {
             $company
                 ->hrContacts
                 ->flatMap(
-                    fn ($hr) =>
-                        $hr->locations
+                    fn ($hr) => $hr->locations
                 )
                 ->map(
-                    fn ($location) =>
-                        $location->hiring_scope === 'pan_india'
+                    fn ($location) => $location->hiring_scope === 'pan_india'
                             ? $location->area
-                            : $location->city .
-                                ', ' .
+                            : $location->city.
+                                ', '.
                                 $location->state
                 )
                 ->filter()
@@ -1953,306 +1866,237 @@ if ($editDays < $ownershipDays) {
                 ?->first();
 
         return [
-            'id' =>
-                $company->id,
+            'id' => $company->id,
 
-            'company_code' =>
-                $company->company_code,
+            'company_code' => $company->company_code,
 
-            'company_name' =>
-                $company->company_name,
+            'company_name' => $company->company_name,
 
-            'legal_name' =>
-                $company->legal_name,
+            'legal_name' => $company->legal_name,
 
-            'industry' =>
-                $company->industry,
+            'industry' => $company->industry,
 
-                'candidate_ownership_days' =>
-    $company->candidate_ownership_days,
+            'candidate_ownership_days' => $company->candidate_ownership_days,
 
-'task_edit_days' =>
-    $company->task_edit_days,
+            'status' => $company->status,
 
-            'status' =>
-                $company->status,
+            'company_logo_url' => $company->company_logo_url,
 
-            'company_logo_url' =>
-                $company->company_logo_path
-                    ? asset(
-                        'storage/' .
-                        $company
-                            ->company_logo_path
-                    )
-                    : null,
-
-            'headquarters' =>
-                $primaryLocation
+            'headquarters' => $primaryLocation
                     ? (
                         $primaryLocation->hiring_scope === 'pan_india'
                             ? $primaryLocation->area
-                            : $primaryLocation->city .
-                                ', ' .
+                            : $primaryLocation->city.
+                                ', '.
                                 $primaryLocation->state
                     )
                     : $company->address,
 
-            'website' =>
-                $company->website,
+            'website' => $company->website,
 
             'internal_owners' => $company->internalOwners->map(fn ($user) => $this->formatInternalUser($user))->values(),
 
-            'hr_contacts_count' =>
-                (int)
+            'hr_contacts_count' => (int)
                 $company
                     ->hr_contacts_count,
 
-            'locations' =>
-                $locations,
+            'locations' => $locations,
 
-            'location_details' =>
-                $company
-                    ->hrContacts
-                    ->flatMap(
-                        fn ($hr) =>
-                            $hr->locations
+            'location_details' => $company
+                ->hrContacts
+                ->flatMap(
+                    fn ($hr) => $hr->locations
+                )
+                ->map(
+                    fn ($location) => [
+                        'id' => $location->id,
+
+                        'city' => $location->city,
+
+                        'state' => $location->state,
+
+                        'label' => $location->hiring_scope === 'pan_india'
+                                ? $location->area
+                                : $location->city.
+                                    ', '.
+                                    $location->state,
+                    ]
+                )
+                ->unique(
+                    fn ($location) => strtolower(
+                        trim(
+                            $location['city'].
+                            '|'.
+                            $location['state']
+                        )
                     )
-                    ->map(
-                        fn ($location) => [
-                            'id' =>
-                                $location->id,
+                )
+                ->values(),
 
-                            'city' =>
-                                $location->city,
-
-                            'state' =>
-                                $location->state,
-
-                            'label' =>
-                                $location->hiring_scope === 'pan_india'
-                                    ? $location->area
-                                    : $location->city .
-                                        ', ' .
-                                        $location->state,
-                        ]
-                    )
-                    ->unique(
-                        fn ($location) =>
-                            strtolower(
-                                trim(
-                                    $location['city'] .
-                                    '|' .
-                                    $location['state']
-                                )
-                            )
-                    )
-                    ->values(),
-
-            'primary_location' =>
-                $primaryLocation
+            'primary_location' => $primaryLocation
                     ? [
-                        'id' =>
-                            $primaryLocation->id,
+                        'id' => $primaryLocation->id,
 
-                        'city' =>
-                            $primaryLocation->city,
+                        'city' => $primaryLocation->city,
 
-                        'state' =>
-                            $primaryLocation->state,
+                        'state' => $primaryLocation->state,
 
-                        'label' =>
-                            $primaryLocation->hiring_scope === 'pan_india'
+                        'label' => $primaryLocation->hiring_scope === 'pan_india'
                                 ? $primaryLocation->area
-                                : $primaryLocation->city .
-                                    ', ' .
+                                : $primaryLocation->city.
+                                    ', '.
                                     $primaryLocation->state,
                     ]
                     : null,
 
-            'primary_hr_contact_id' =>
-                $company
-                    ->primaryHr?->id,
+            'primary_hr_contact_id' => $company
+                ->primaryHr?->id,
 
-            'hr_contacts' =>
-                $company
-                    ->hrContacts
-                    ->map(
-                        fn ($hr) =>
-                            $this->formatHrForCompany(
-                                $hr
-                            )
+            'hr_contacts' => $company
+                ->hrContacts
+                ->map(
+                    fn ($hr) => $this->formatHrForCompany(
+                        $hr
                     )
-                    ->values(),
+                )
+                ->values(),
 
-            'updated_at' =>
-                $company->updated_at,
+            'updated_at' => $company->updated_at,
 
-            'created_at' =>
-                $company->created_at,
+            'created_at' => $company->created_at,
         ];
     }
 
-private function formatInternalUser($user): array
-{
-    return [
-        'id' => $user->id,
-        'name' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
-        'email' => $user->email,
-        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
-        'mobile_number' => $user->mobile_number,
-        'status' => $user->status,
-        'is_super_admin_default' => (int) $user->id === 1,
-    ];
-}
+    private function formatInternalUser($user): array
+    {
+        return [
+            'id' => $user->id,
+            'name' => trim(($user->first_name ?? '').' '.($user->last_name ?? '')),
+            'email' => $user->email,
+            'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+            'mobile_number' => $user->mobile_number,
+            'status' => $user->status,
+            'is_super_admin_default' => (int) $user->id === 1,
+        ];
+    }
 
- private function formatHrForCompany(
-    $hr
-): array {
-    return [
-        'id' =>
-            $hr->id,
+    private function formatHrForCompany(
+        $hr
+    ): array {
+        return [
+            'id' => $hr->id,
 
-        'full_name' =>
-            $hr->full_name,
+            'full_name' => $hr->full_name,
 
-        'work_email' =>
-            $hr->work_email,
+            'work_email' => $hr->work_email,
 
-        'designation' =>
-            $hr->designation,
+            'designation' => $hr->designation,
 
-        'status' =>
-            $hr->status,
+            'status' => $hr->status,
 
-        'is_primary' =>
-            (bool) $hr->is_primary,
+            'is_primary' => (bool) $hr->is_primary,
 
-        'profile_photo_url' =>
-            $hr->profile_photo_path
-                ? asset(
-                    'storage/' .
-                    $hr->profile_photo_path
-                )
-                : null,
+            'profile_photo_url' => $hr->profile_photo_path
+                    ? asset(
+                        'storage/'.
+                        $hr->profile_photo_path
+                    )
+                    : null,
 
-        'mobile_numbers' =>
-            $hr
+            'mobile_numbers' => $hr
                 ->mobiles
                 ->map(
                     fn ($mobile) => [
-                        'id' =>
-                            $mobile->id,
+                        'id' => $mobile->id,
 
-                        'country_code' =>
-                            $mobile->country_code,
+                        'country_code' => $mobile->country_code,
 
-                        'mobile_number' =>
-                            $mobile->mobile_number,
+                        'mobile_number' => $mobile->mobile_number,
 
-                        'is_primary' =>
-                            (bool)
+                        'is_primary' => (bool)
                             $mobile->is_primary,
                     ]
                 )
                 ->values(),
 
-        'hiring_locations' =>
-            $hr
+            'hiring_locations' => $hr
                 ->locations
                 ->map(
                     fn ($location) => [
-                        'id' =>
-                            $location->id,
+                        'id' => $location->id,
 
-                        'city' =>
-                            $location->city,
+                        'city' => $location->city,
 
-                        'state' =>
-                            $location->state,
+                        'state' => $location->state,
 
-                        'label' =>
-                            $location->hiring_scope === 'pan_india'
+                        'label' => $location->hiring_scope === 'pan_india'
                                 ? $location->area
-                                : $location->city .
-                                    ', ' .
+                                : $location->city.
+                                    ', '.
                                     $location->state,
                     ]
                 )
                 ->values(),
 
-        'internal_recruiters' =>
-            $hr
+            'internal_recruiters' => $hr
                 ->internalRecruiters
                 ->map(
                     fn ($user) => [
-                        'id' =>
-                            $user->id,
+                        'id' => $user->id,
 
-                        'name' =>
-                            trim(
-                                ($user->first_name ?? '') .
-                                ' ' .
-                                ($user->last_name ?? '')
-                            ),
+                        'name' => trim(
+                            ($user->first_name ?? '').
+                            ' '.
+                            ($user->last_name ?? '')
+                        ),
 
-                        'email' =>
-                            $user->email,
-                            'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+                        'email' => $user->email,
+                        'profile_image' => app(UserAvatarService::class)->cachedAvatarUrl($user),
 
-                        'mobile_number' =>
-                            $user->mobile_number,
+                        'mobile_number' => $user->mobile_number,
 
-                        'status' =>
-                            $user->status,
+                        'status' => $user->status,
                     ]
                 )
                 ->values(),
 
-        /*
+            /*
         |--------------------------------------------------------------------------
         | HR Comments
         |--------------------------------------------------------------------------
         */
 
-        'comments_count' =>
-            $hr->comments->count(),
+            'comments_count' => $hr->comments->count(),
 
-        'comments' =>
-            $hr
+            'comments' => $hr
                 ->comments
                 ->take(10)
                 ->map(
-                    fn ($comment) =>
-                        $this->formatHrComment(
-                            $comment
-                        )
+                    fn ($comment) => $this->formatHrComment(
+                        $comment
+                    )
                 )
                 ->values(),
 
-        'has_more_comments' =>
-            $hr->comments->count() > 10,
+            'has_more_comments' => $hr->comments->count() > 10,
 
-        'communication_preferences' => [
-            'hiring_updates' =>
-                (bool)
-                $hr->hiring_updates,
+            'communication_preferences' => [
+                'hiring_updates' => (bool)
+                    $hr->hiring_updates,
 
-            'interview_coordination' =>
-                (bool)
-                $hr->interview_coordination,
+                'interview_coordination' => (bool)
+                    $hr->interview_coordination,
 
-            'offer_communication' =>
-                (bool)
-                $hr->offer_communication,
+                'offer_communication' => (bool)
+                    $hr->offer_communication,
         ],
 
-        /*
+            /*
          * Keeping your old comment field untouched.
          */
-        'comment' =>
-            $hr->comment,
-    ];
-}
+            'comment' => $hr->comment,
+        ];
+    }
 
     private function formatHrComment(
         AtsCompanyHrComment $comment
@@ -2266,11 +2110,11 @@ private function formatInternalUser($user): array
                 ? [
                     'id' => $user->id,
                     'name' => trim(
-                        ($user->first_name ?? '') . ' ' .
+                        ($user->first_name ?? '').' '.
                         ($user->last_name ?? '')
                     ),
                     'email' => $user->email,
-                   'avatar_url' => app(UserAvatarService::class)->cachedAvatarUrl($user),
+                    'avatar_url' => app(UserAvatarService::class)->cachedAvatarUrl($user),
                 ]
                 : null,
             'commented_at' => [
@@ -2304,52 +2148,40 @@ private function formatInternalUser($user): array
         }
 
         return [
-            'id' =>
-                $company->id,
+            'id' => $company->id,
 
-            'company_code' =>
-                $company->company_code,
+            'company_code' => $company->company_code,
 
-            'company_name' =>
-                $company->company_name,
+            'company_name' => $company->company_name,
 
-            'legal_name' =>
-                $company->legal_name,
+            'legal_name' => $company->legal_name,
 
-            'industry' =>
-                $company->industry,
+            'industry' => $company->industry,
 
-            'website' =>
-                $company->website,
+            'website' => $company->website,
 
-            'address' =>
-                $company->address,
-                'candidate_ownership_days' =>
-    $company->candidate_ownership_days,
+            'address' => $company->address,
+            'candidate_ownership_days' => $company->candidate_ownership_days,
 
-'task_edit_days' =>
-    $company->task_edit_days,
+            'tracker_fields' => $company->tracker_fields,
 
-            'status' =>
-                $company->status,
+            'manual_tracker_fields' => $company->manual_tracker_fields,
 
-            'company_logo_path' =>
-                $company->company_logo_path,
+            'status' => $company->status,
 
-            'created_by' =>
-                $company->created_by,
+            'company_logo_path' => $company->company_logo_path,
 
-            'internal_owner_ids' =>
-                $company
-                    ->internalOwners
-                    ->pluck('id')
-                    ->map(
-                        fn ($userId) =>
-                            (int) $userId
-                    )
-                    ->sort()
-                    ->values()
-                    ->toArray(),
+            'created_by' => $company->created_by,
+
+            'internal_owner_ids' => $company
+                ->internalOwners
+                ->pluck('id')
+                ->map(
+                    fn ($userId) => (int) $userId
+                )
+                ->sort()
+                ->values()
+                ->toArray(),
         ];
     }
 
@@ -2371,10 +2203,11 @@ private function formatInternalUser($user): array
             'website',
             'address',
             'candidate_ownership_days',
-'task_edit_days',
             'status',
             'company_logo_path',
             'internal_owner_ids',
+            'tracker_fields',
+            'manual_tracker_fields',
         ];
 
         foreach ($fields as $field) {
@@ -2402,6 +2235,20 @@ private function formatInternalUser($user): array
     | Multipart JSON normalizer
     |--------------------------------------------------------------------------
     */
+    private function deleteCompanyLogoFile(
+        AtsCompany $company
+    ): void {
+
+        $path = $company->companyLogoStoragePath();
+
+        if (
+            $path
+            && Storage::disk('public')->exists($path)
+        ) {
+            Storage::disk('public')->delete($path);
+        }
+    }
+
     private function normalizeJsonArray(
         Request $request,
         string $key
@@ -2428,8 +2275,7 @@ private function formatInternalUser($user): array
             is_array($decoded)
         ) {
             $request->merge([
-                $key =>
-                    $decoded,
+                $key => $decoded,
             ]);
         }
     }
@@ -2448,12 +2294,11 @@ private function formatInternalUser($user): array
         }
 
         $request->merge([
-            $key =>
-                $this->toBoolean(
-                    $request->input(
-                        $key
-                    )
-                ),
+            $key => $this->toBoolean(
+                $request->input(
+                    $key
+                )
+            ),
         ]);
     }
 
@@ -2558,21 +2403,17 @@ private function formatInternalUser($user): array
             )
             ->filter()
             ->map(
-                fn ($userId) =>
-                    (int) $userId
+                fn ($userId) => (int) $userId
             )
             ->when(
                 $excludeUserId !== null,
-                fn ($userIds) =>
-                    $userIds->reject(
-                        fn ($userId) =>
-                            (int) $userId ===
-                            (int) $excludeUserId
-                    )
+                fn ($userIds) => $userIds->reject(
+                    fn ($userId) => (int) $userId ===
+                        (int) $excludeUserId
+                )
             )
             ->unique()
             ->values()
             ->all();
     }
-
 }

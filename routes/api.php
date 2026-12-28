@@ -508,6 +508,15 @@ Route::middleware('auth:sanctum')->group(function () {
             '/',
             [CvApprovalController::class, 'index']
         );
+        Route::post(
+    '/tracker-preview',
+    [CvApprovalController::class, 'previewTracker']
+);
+
+Route::post(
+    '/tracker-save',
+    [CvApprovalController::class, 'saveTracker']
+);
 
         /*
         |--------------------------------------------------------------------------
