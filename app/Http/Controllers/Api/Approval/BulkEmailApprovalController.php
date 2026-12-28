@@ -1853,10 +1853,10 @@ class BulkEmailApprovalController extends Controller
             true
         )
             ->with([
-                       'job.companyDetail.company',
-                       'pipeline',
-                       'pipelineStage',
-                   ])
+                'job.companyDetail.company',
+                'pipeline',
+                'pipelineStage',
+            ])
             ->where('status', 'active')
             ->where('is_process_completed', false)
             ->get();
@@ -2272,6 +2272,7 @@ class BulkEmailApprovalController extends Controller
             'candidate_pipeline_mapping_ids' => 'required|array|min:1|max:100',
             'candidate_pipeline_mapping_ids.*' => 'required|integer|min:1|distinct',
             'pipeline_stage_id' => 'required|integer|min:1',
+            'recruiter_id' => 'nullable|integer|min:1',
             'selected_fields' => 'nullable|array',
             'selected_fields.*' => 'string|max:100',
             'manual_values' => 'nullable|array',
@@ -2344,6 +2345,45 @@ class BulkEmailApprovalController extends Controller
                     $candidates,
                     $canSendEmailApproval
                 );
+            // START: TRACKER RECRUITER FILTER
+
+            $recruiters = $candidates
+                ->filter(fn ($candidate) => ! empty($candidate['recruiter']['id']))
+                ->groupBy('recruiter.id')
+                ->map(function ($items) {
+                    $recruiter = $items->first()['recruiter'];
+
+                    return [
+                        'id' => (int) $recruiter['id'],
+                        'name' => $recruiter['name'],
+                        'candidates_count' => $items->count(),
+                        'ready_candidates_count' => $items
+                            ->where('is_ready', true)
+                            ->count(),
+                        'pending_candidates_count' => $items
+                            ->where('is_ready', false)
+                            ->count(),
+                    ];
+                })
+                ->sortBy('name')
+                ->values();
+
+            $selectedRecruiterId = $request->filled('recruiter_id')
+                ? (int) $request->input('recruiter_id')
+                : null;
+
+            $filteredCandidates = $candidates;
+
+            if ($selectedRecruiterId !== null) {
+                $filteredCandidates = $candidates
+                    ->filter(function ($candidate) use ($selectedRecruiterId) {
+                        return (int) ($candidate['recruiter']['id'] ?? 0)
+                            === $selectedRecruiterId;
+                    })
+                    ->values();
+            }
+
+            // END: TRACKER RECRUITER FILTER
 
             $fields = collect($tracker->fieldMaster())
                 ->groupBy('group')
@@ -2465,7 +2505,10 @@ class BulkEmailApprovalController extends Controller
     && filled($emailConfig['email_message']),
                     'fields' => $fields,
                     'selected_fields' => $selectedFields,
-                    'candidates' => $candidates,
+                    'selected_recruiter_id' => $selectedRecruiterId,
+                    'recruiters' => $recruiters,
+                    'filtered_candidates_count' => $filteredCandidates->count(),
+                    'candidates' => $filteredCandidates,
                     'recipients' => [
                         'internal_owners' => $internalOwners,
                         'external_hr' => $externalHr,
