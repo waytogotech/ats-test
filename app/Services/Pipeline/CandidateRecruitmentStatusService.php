@@ -1379,8 +1379,11 @@ class CandidateRecruitmentStatusService
 
             'is_process_completed' => (bool) $mapping->is_process_completed,
 
-            'process_completed_at' => $mapping->process_completed_at
-                ?->format('Y-m-d H:i:s'),
+           'process_completed_at' => filled($mapping->process_completed_at)
+    ? \Carbon\Carbon::parse(
+        $mapping->process_completed_at
+    )->format('Y-m-d H:i:s')
+    : null,
 
             'recruitment_status_updated_by' => $updatedBy
                     ? [
@@ -1393,9 +1396,11 @@ class CandidateRecruitmentStatusService
                         ),
                     ]
                     : null,
-
-            'recruitment_status_updated_at' => $mapping->recruitment_status_updated_at
-                ?->format('Y-m-d H:i:s'),
+'recruitment_status_updated_at' => filled($mapping->recruitment_status_updated_at)
+    ? \Carbon\Carbon::parse(
+        $mapping->recruitment_status_updated_at
+    )->format('Y-m-d H:i:s')
+    : null,
 
             'recruitment_remarks' => $mapping->recruitment_remarks,
         ];
