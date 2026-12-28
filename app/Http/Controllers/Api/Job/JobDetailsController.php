@@ -4457,12 +4457,17 @@ private function resolveJobCompanyPipelineId(
     |--------------------------------------------------------------------------
     */
 
-    $waytogoDefaultPipeline = Pipeline::query()
-        ->where('id', 19)
-        ->where('organization_id', $organizationId)
-        ->where('company_id', 0)
-        ->where('status', 'active')
-        ->first();
+  $waytogoDefaultPipeline = Pipeline::query()
+    ->where('id', 19)
+    ->where('organization_id', $organizationId)
+    ->whereIn(
+        'company_id',
+        AtsCompany::query()
+            ->select('id')
+            ->where('company_code', 'WTG-DEFAULT')
+    )
+    ->where('status', 'active')
+    ->first();
 
     if ($waytogoDefaultPipeline) {
         return (int) $waytogoDefaultPipeline->id;

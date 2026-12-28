@@ -38,13 +38,15 @@ use Illuminate\Support\Str;
 
 class PipelineController extends Controller
 {
-    public function index(Request $request)
-    {
-        try {
-            $user = $request->user();
-            $organizationId = $user->organization_id ?? 1;
+ public function index(Request $request)
+{
+    try {
+        $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
 
-            $query = Pipeline::with([
+        $this->normalizePipelineCompanyId($request);
+
+        $query = Pipeline::with([
                 'stages',
                 'company:id,company_name',
                 'company:id,company_name',
@@ -2048,6 +2050,26 @@ class PipelineController extends Controller
 
         return true;
     }
+    private function normalizePipelineCompanyId(Request $request): void
+{
+    if (! in_array(
+        $request->input('company_id'),
+        [0, '0'],
+        true
+    )) {
+        return;
+    }
+
+    $defaultCompanyId = AtsCompany::query()
+        ->where('company_code', 'WTG-DEFAULT')
+        ->value('id');
+
+    if ($defaultCompanyId !== null) {
+        $request->merge([
+            'company_id' => (int) $defaultCompanyId,
+        ]);
+    }
+}
 
     private function companyPipelineQuery($organizationId, $companyId)
     {
@@ -2148,6 +2170,7 @@ class PipelineController extends Controller
         try {
             $user = $request->user();
             $organizationId = $user->organization_id ?? 1;
+            $this->normalizePipelineCompanyId($request);
             // Manage pipeline stage flags from backend.
             $stages = $request->input('stages');
 
@@ -2195,25 +2218,18 @@ class PipelineController extends Controller
                     'stages' => $stages,
                 ]);
             }
-
             $validator = Validator::make($request->all(), [
                 'name' => 'required|string|max:50|unique:ats_pipelines,name,NULL,id,organization_id,'.$organizationId,
-                'company_id' => [
-                    'required',
-                    'integer',
-                    'min:0',
-                    function ($attribute, $value, $fail) {
-                        if (
-                            (int) $value !== 0
-                            && ! AtsCompany::where(
-                                'id',
-                                $value
-                            )->exists()
-                        ) {
-                            $fail('Selected company is invalid.');
-                        }
-                    },
-                ],
+               'company_id' => [
+    'required',
+    'integer',
+    'min:1',
+    function ($attribute, $value, $fail) {
+        if (! AtsCompany::where('id', $value)->exists()) {
+            $fail('Selected company is invalid.');
+        }
+    },
+],
                 'description' => 'nullable|string|max:150',
                 'is_default' => 'nullable|boolean',
                 'status' => 'nullable|in:active,inactive',
@@ -2681,7 +2697,7 @@ class PipelineController extends Controller
                     'stages' => $stages,
                 ]);
             }
-
+$this->normalizePipelineCompanyId($request);
             $validator = Validator::make(
                 $request->all(),
                 [
@@ -2689,22 +2705,16 @@ class PipelineController extends Controller
                         $pipeline->id.
                         ',id,organization_id,'.
                         $organizationId,
-                    'company_id' => [
-                        'required',
-                        'integer',
-                        'min:0',
-                        function ($attribute, $value, $fail) {
-                            if (
-                                (int) $value !== 0
-                                && ! AtsCompany::where(
-                                    'id',
-                                    $value
-                                )->exists()
-                            ) {
-                                $fail('Selected company is invalid.');
-                            }
-                        },
-                    ],
+                   'company_id' => [
+    'required',
+    'integer',
+    'min:1',
+    function ($attribute, $value, $fail) {
+        if (! AtsCompany::where('id', $value)->exists()) {
+            $fail('Selected company is invalid.');
+        }
+    },
+],
 
                     'description' => 'nullable|string|max:150',
 
@@ -3756,13 +3766,18 @@ class PipelineController extends Controller
             $selectedPipelineId = $request->pipeline_id;
             // START: DEFAULT WAY TO GO PIPELINE
 
-            $wayToGoPipelineId = (int) Pipeline::query()
-                ->where('organization_id', $organizationId)
-                ->where('company_id', 0)
-                ->where('status', 'active')
-                ->orderByDesc('is_default')
-                ->orderBy('id')
-                ->value('id');
+           $wayToGoPipelineId = (int) Pipeline::query()
+    ->where('organization_id', $organizationId)
+    ->whereIn(
+        'company_id',
+        AtsCompany::query()
+            ->select('id')
+            ->where('company_code', 'WTG-DEFAULT')
+    )
+    ->where('status', 'active')
+    ->orderByDesc('is_default')
+    ->orderBy('id')
+    ->value('id');
 
             if (
                 $request->filled('pipeline_id')
@@ -7145,6 +7160,7 @@ str_contains(
         try {
             $user = request()->user();
             $organizationId = $user->organization_id ?? 1;
+          
 
             $isSuperAdmin =
                 (int) $user->id === 1

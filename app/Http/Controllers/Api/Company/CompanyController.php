@@ -40,6 +40,24 @@ class CompanyController extends Controller
     | industry_search
     |
     */
+    private function visibleCompanyQuery(?User $user)
+    {
+        $query = AtsCompany::query();
+
+        $isSuperAdmin = $user && (
+            (int) $user->id === 1
+            || $user->hasRole('super-admin')
+        );
+
+        if (! $isSuperAdmin) {
+            $query->where(function ($q) {
+                $q->whereNull('company_code')
+                    ->orWhere('company_code', '!=', 'WTG-DEFAULT');
+            });
+        }
+
+        return $query;
+    }
 
     public function companyMaster(Request $request)
     {
@@ -48,7 +66,7 @@ class CompanyController extends Controller
                 (string) $request->get('search', '')
             );
 
-            $companies = AtsCompany::query()
+            $companies = $this->visibleCompanyQuery($request->user())
                 ->select([
                     'id',
                     'company_name',
@@ -192,7 +210,7 @@ class CompanyController extends Controller
         DB::beginTransaction();
 
         try {
-            $company = AtsCompany::query()
+            $company = $this->visibleCompanyQuery($request->user())
                 ->where(
                     'id',
                     $companyId
@@ -406,7 +424,7 @@ class CompanyController extends Controller
                 );
             }
 
-            $query = AtsCompany::query()
+            $query = $this->visibleCompanyQuery($request->user())
                 ->with([
                     'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
 
@@ -671,14 +689,10 @@ class CompanyController extends Controller
             |--------------------------------------------------------------------------
             */
             $summary = [
-                'total_companies' => AtsCompany::query()
+                'total_companies' => $this->visibleCompanyQuery($request->user())
                     ->count(),
-
-                'active_companies' => AtsCompany::query()
-                    ->where(
-                        'status',
-                        'active'
-                    )
+                'active_companies' => $this->visibleCompanyQuery($request->user())
+                    ->where('status', 'active')
                     ->count(),
 
                 'hr_contacts' => DB::table(
@@ -730,9 +744,8 @@ class CompanyController extends Controller
                     }
                 );
             }
-
             $industriesMaster =
-                AtsCompany::query()
+                $this->visibleCompanyQuery($request->user())
                     ->whereNotNull(
                         'industry'
                     )
@@ -1046,7 +1059,7 @@ class CompanyController extends Controller
         try {
             $company =
                 $request->filled('company_id')
-                    ? AtsCompany::query()
+                    ? $this->visibleCompanyQuery($request->user())
                         ->where(
                             'id',
                             $request->company_id
@@ -1399,12 +1412,12 @@ class CompanyController extends Controller
     {
 
         $company =
-            AtsCompany::query()
-                ->where(
-                    'id',
-                    $id
-                )
-                ->first();
+    $this->visibleCompanyQuery(request()->user())
+         ->where(
+             'id',
+             $id
+         )
+         ->first();
 
         if (! $company) {
             return response()->json(
@@ -1462,15 +1475,14 @@ class CompanyController extends Controller
 
         try {
             $company =
-                AtsCompany::with(
-                    'hrContacts'
-                )
-                    ->where(
-                        'id',
-                        $id
-                    )
-                    ->lockForUpdate()
-                    ->first();
+               $this->visibleCompanyQuery(request()->user())
+                   ->with('hrContacts')
+                   ->where(
+                       'id',
+                       $id
+                   )
+                   ->lockForUpdate()
+                   ->first();
 
             if (! $company) {
                 DB::rollBack();
@@ -1806,8 +1818,8 @@ class CompanyController extends Controller
             'updated_by' => $company->updater
                     ? [
                         'id' => $company
-                        ->updater
-                        ->id,
+                            ->updater
+                            ->id,
 
                         'full_name' => trim(
                             ($company
@@ -1824,8 +1836,8 @@ class CompanyController extends Controller
                         ),
 
                         'email' => $company
-                        ->updater
-                        ->email,
+                            ->updater
+                            ->email,
                     ]
                     : null,
 
@@ -2089,7 +2101,7 @@ class CompanyController extends Controller
 
                 'offer_communication' => (bool)
                     $hr->offer_communication,
-        ],
+            ],
 
             /*
          * Keeping your old comment field untouched.
