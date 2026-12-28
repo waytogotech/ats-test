@@ -22,6 +22,7 @@ use App\Models\User;
 use App\Services\Approval\BulkEmailApprovalManualResponseService;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
 use App\Services\Approval\BulkEmailPrefillService;
+use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
 use App\Services\CandidateApplicationService;
@@ -2688,6 +2689,8 @@ class BulkEmailApprovalController extends Controller
 
         $summary['can_submit'] = $summary['can_submit']
             && $canSubmitPreparation;
+        $summary['can_remind'] = $canSubmitPreparation
+    && $summary['pending_candidates_count'] > 0;
 
         $job = $items->first()?->mapping;
 
@@ -2734,6 +2737,280 @@ class BulkEmailApprovalController extends Controller
         $prefill = $this->visiblePrefillQuery($request->user())->findOrFail($id);
 
         return $this->responseData(200, 'Email prefill details fetched.', $this->prefillDetailsData($prefill, $request->user()));
+    }
+
+    public function remindEmailPrefill(Request $request, int $id)
+    {
+        $user = $request->user();
+
+        $validator = Validator::make($request->all(), [
+            'recruiter_id' => 'nullable|integer|min:1',
+            'remind_all' => 'nullable|boolean',
+        ]);
+
+        if ($validator->fails()) {
+            return $this->responseData(
+                422,
+                $validator->errors()->first(),
+                $validator->errors()
+            );
+        }
+
+        $recruiterId = $request->filled('recruiter_id')
+            ? (int) $request->input('recruiter_id')
+            : null;
+
+        $remindAll = $request->boolean('remind_all');
+
+        if ($remindAll === ($recruiterId !== null)) {
+            return $this->responseData(
+                422,
+                'Select a recruiter or enable remind_all.'
+            );
+        }
+
+        try {
+            $result = DB::transaction(function () use (
+                $user,
+                $id,
+                $recruiterId
+            ) {
+                $prefill = AtsEmailPrefillRequest::query()
+                    ->where('organization_id', $user->organization_id)
+                    ->lockForUpdate()
+                    ->findOrFail($id);
+
+                if ($prefill->status !== 'open') {
+                    throw ValidationException::withMessages([
+                        'prefill_request_id' => [
+                            'Only open prefill requests can be reminded.',
+                        ],
+                    ]);
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Reminder Permission
+                |--------------------------------------------------------------------------
+                */
+
+                if (
+                    ! $this->canSubmitPrefillRequest($user, $prefill)
+                    || ! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                        $user,
+                        (int) $prefill->job_id
+                    )
+                ) {
+                    throw new AuthorizationException(
+                        'Only the prefill requester or super admin can send reminders.'
+                    );
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Refresh Current Candidate Readiness
+                |--------------------------------------------------------------------------
+                */
+
+                $details = $this->prefillDetailsData($prefill, $user);
+
+                $pending = collect($details['candidates'])
+                    ->filter(function ($candidate) use ($recruiterId) {
+                        return ! $candidate['is_ready']
+                            && (
+                                $recruiterId === null
+                                || (int) ($candidate['recruiter']['id'] ?? 0)
+                                    === $recruiterId
+                            );
+                    })
+                    ->values();
+
+                if ($pending->isEmpty()) {
+                    throw ValidationException::withMessages([
+                        'candidates' => [
+                            'No pending candidates found for reminder.',
+                        ],
+                    ]);
+                }
+
+                $items = $prefill->items()
+                    ->whereIn(
+                        'candidate_pipeline_mapping_id',
+                        $pending->pluck('candidate_pipeline_mapping_id')
+                    )
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('candidate_pipeline_mapping_id');
+
+                /*
+                |--------------------------------------------------------------------------
+                | Group Pending CVs By Actual Sourcing Recruiter
+                |--------------------------------------------------------------------------
+                */
+
+                $pendingRecruiters = [];
+
+                foreach ($pending as $candidate) {
+
+                    $mappingId = (int)
+                        $candidate['candidate_pipeline_mapping_id'];
+
+                    $sourcedBy = (int)
+                        ($candidate['recruiter']['id'] ?? 0);
+
+                    $item = $items->get($mappingId);
+
+                    if (
+                        ! $item
+                        || $sourcedBy <= 0
+                        || (int) $item->sourced_by !== $sourcedBy
+                    ) {
+                        throw ValidationException::withMessages([
+                            'candidates.'.$mappingId => [
+                                'Valid assigned sourcing recruiter not found.',
+                            ],
+                        ]);
+                    }
+
+                    $pendingRecruiters[$sourcedBy][] = $mappingId;
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Validate Recruiters Within Organization
+                |--------------------------------------------------------------------------
+                */
+
+                $validRecruitersCount = User::query()
+                    ->where('organization_id', $user->organization_id)
+                    ->whereIn('id', array_keys($pendingRecruiters))
+                    ->count();
+
+                if ($validRecruitersCount !== count($pendingRecruiters)) {
+                    throw ValidationException::withMessages([
+                        'recruiter_id' => [
+                            'One or more sourcing recruiters are invalid.',
+                        ],
+                    ]);
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Send Consolidated Recruiter Notifications
+                |--------------------------------------------------------------------------
+                */
+
+                $remindedRecruiters = [];
+
+                $jobTitle = $details['job_details']['job_title']
+                    ?? 'this job';
+
+                foreach ($pendingRecruiters as $sourcingId => $mappingIds) {
+
+                    $count = count($mappingIds);
+
+                    // Allow access for candidates that have newly become pending.
+                    // Existing requested_at values remain unchanged.
+
+                    $prefill->items()
+                        ->whereIn(
+                            'candidate_pipeline_mapping_id',
+                            $mappingIds
+                        )
+                        ->whereNull('requested_at')
+                        ->update([
+                            'requested_at' => now(),
+                            'updated_by' => $user->id,
+                        ]);
+
+                    $notification = AtsNotificationService::send(
+                        userId: (int) $sourcingId,
+
+                        module: 'email_approval',
+
+                        process: 'email_prefill',
+
+                        type: 'missing_data_request',
+
+                        title: 'Email Prefill Reminder',
+
+                        message: 'Reminder: '.$count
+                            .' candidate(s) require missing data for '
+                            .$jobTitle.'.',
+
+                        entityType: 'email_prefill_request',
+
+                        entityId: (int) $prefill->id,
+
+                        data: [
+                            'prefill_request_id' => (int) $prefill->id,
+                            'job_id' => (int) $prefill->job_id,
+                            'pending_candidates_count' => $count,
+                            'candidate_pipeline_mapping_ids' => $mappingIds,
+                            'is_reminder' => true,
+                        ],
+
+                        redirectData: [
+                            'module' => 'my_email_prefill',
+                            'prefill_request_id' => (int) $prefill->id,
+                        ],
+
+                        organizationId: (int) $user->organization_id,
+
+                        createdBy: (int) $user->id
+                    );
+
+                    if (! $notification) {
+                        throw ValidationException::withMessages([
+                            'notification' => [
+                                'Unable to send reminder to sourcing recruiter.',
+                            ],
+                        ]);
+                    }
+
+                    $remindedRecruiters[] = [
+                        'recruiter_id' => (int) $sourcingId,
+                        'pending_candidates_count' => $count,
+                    ];
+                }
+
+                return [
+                    'prefill_request_id' => (int) $prefill->id,
+                    'reminded_recruiters_count' => count($remindedRecruiters),
+                    'pending_candidates_count' => $pending->count(),
+                    'recruiters' => $remindedRecruiters,
+                ];
+
+            }, 3);
+
+            return $this->responseData(
+                200,
+                'Reminder sent successfully.',
+                $result
+            );
+
+        } catch (AuthorizationException $e) {
+
+            return $this->responseData(
+                403,
+                $e->getMessage()
+            );
+
+        } catch (ValidationException $e) {
+
+            return $this->responseData(
+                422,
+                collect($e->errors())->flatten()->first(),
+                $e->errors()
+            );
+
+        } catch (ModelNotFoundException $e) {
+
+            return $this->responseData(
+                404,
+                'Prefill request not found.'
+            );
+        }
     }
 
     public function saveEmailPrefill(Request $request, int $id, int $mappingId)

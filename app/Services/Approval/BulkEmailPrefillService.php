@@ -2,15 +2,15 @@
 
 namespace App\Services\Approval;
 
-use App\Models\User;
 use App\Models\Approval\AtsEmailPrefillRequest;
 use App\Models\Approval\AtsEmailPrefillRequestItem;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
+use App\Models\User;
 use App\Services\AtsNotificationService;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Validation\ValidationException;
 
 class BulkEmailPrefillService
@@ -86,45 +86,32 @@ class BulkEmailPrefillService
             && $resumeAvailable;
 
         return [
-            'candidate_pipeline_mapping_id' =>
-                (int) $mapping->id,
+            'candidate_pipeline_mapping_id' => (int) $mapping->id,
 
-            'full_name' =>
-                $mapping->candidate?->full_name,
+            'full_name' => $mapping->candidate?->full_name,
 
-            'tracker' =>
-                $review['tracker'],
+            'tracker' => $review['tracker'],
 
-            'missing_fields' =>
-                $missingFields->all(),
+            'missing_fields' => $missingFields->all(),
 
-            'missing_fields_count' =>
-                $missingFields->count(),
+            'missing_fields_count' => $missingFields->count(),
 
-            'system_missing_fields_count' =>
-                $systemMissingCount,
+            'system_missing_fields_count' => $systemMissingCount,
 
-            'manual_missing_fields_count' =>
-                $manualMissingCount,
+            'manual_missing_fields_count' => $manualMissingCount,
 
-            'field_errors' =>
-                $review['field_errors'],
+            'field_errors' => $review['field_errors'],
 
-            'resume_available' =>
-                $resumeAvailable,
+            'resume_available' => $resumeAvailable,
 
             'resume_error' => $resumeError,
-            'resume_url' =>
-                $resumeUrl,
+            'resume_url' => $resumeUrl,
 
-            'is_ready' =>
-                $isReady,
+            'is_ready' => $isReady,
 
-            'cv_status' =>
-                $isReady ? 'Ready' : 'Pending',
+            'cv_status' => $isReady ? 'Ready' : 'Pending',
 
-            'can_submit' =>
-                $isReady,
+            'can_submit' => $isReady,
         ];
     }
 
@@ -153,47 +140,36 @@ class BulkEmailPrefillService
             && $pendingCandidates === 0;
 
         return [
-            'total_candidates' =>
-                $totalCandidates,
+            'total_candidates' => $totalCandidates,
 
-            'ready_candidates_count' =>
-                $readyCandidates,
+            'ready_candidates_count' => $readyCandidates,
 
-            'pending_candidates_count' =>
-                $pendingCandidates,
+            'pending_candidates_count' => $pendingCandidates,
 
-            'total_missing_fields_count' =>
-                (int) $candidates->sum(
-                    'missing_fields_count'
-                ),
+            'total_missing_fields_count' => (int) $candidates->sum(
+                'missing_fields_count'
+            ),
 
-            'system_missing_fields_count' =>
-                (int) $candidates->sum(
-                    'system_missing_fields_count'
-                ),
+            'system_missing_fields_count' => (int) $candidates->sum(
+                'system_missing_fields_count'
+            ),
 
-            'manual_missing_fields_count' =>
-                (int) $candidates->sum(
-                    'manual_missing_fields_count'
-                ),
+            'manual_missing_fields_count' => (int) $candidates->sum(
+                'manual_missing_fields_count'
+            ),
 
-            'missing_resume_count' =>
-                $candidates
-                    ->where('resume_available', false)
-                    ->count(),
+            'missing_resume_count' => $candidates
+                ->where('resume_available', false)
+                ->count(),
 
-            'all_candidates_ready' =>
-                $allCandidatesReady,
+            'all_candidates_ready' => $allCandidatesReady,
 
-            'can_request_missing_data' =>
-                $canSendEmailApproval
+            'can_request_missing_data' => $canSendEmailApproval
                 && $pendingCandidates > 0,
 
-            'can_send_email_approval' =>
-                $canSendEmailApproval,
+            'can_send_email_approval' => $canSendEmailApproval,
 
-            'can_submit' =>
-                $canSendEmailApproval
+            'can_submit' => $canSendEmailApproval
                 && $allCandidatesReady,
         ];
     }
@@ -225,8 +201,7 @@ class BulkEmailPrefillService
             )) {
 
                 throw ValidationException::withMessages([
-                    'manual_values.'.$key =>
-                        'This tracker field is not editable or selected.',
+                    'manual_values.'.$key => 'This tracker field is not editable or selected.',
                 ]);
             }
 
@@ -239,8 +214,7 @@ class BulkEmailPrefillService
             ) {
 
                 throw ValidationException::withMessages([
-                    'manual_values.'.$key =>
-                        'Invalid manual tracker value.',
+                    'manual_values.'.$key => 'Invalid manual tracker value.',
                 ]);
             }
         }
@@ -272,8 +246,7 @@ class BulkEmailPrefillService
         if ($mappings->isEmpty()) {
 
             throw ValidationException::withMessages([
-                'candidate_pipeline_mapping_ids' =>
-                    'Please select at least one candidate.',
+                'candidate_pipeline_mapping_ids' => 'Please select at least one candidate.',
             ]);
         }
 
@@ -361,8 +334,7 @@ class BulkEmailPrefillService
                 ) {
 
                     throw ValidationException::withMessages([
-                        'candidate_pipeline_mapping_ids' =>
-                            'Some candidates already belong to another open prefill request.',
+                        'candidate_pipeline_mapping_ids' => 'Some candidates already belong to another open prefill request.',
                     ]);
                 }
 
@@ -376,38 +348,27 @@ class BulkEmailPrefillService
             if (! $prefill) {
 
                 $prefill = AtsEmailPrefillRequest::create([
-                    'organization_id' =>
-                        $user->organization_id,
+                    'organization_id' => $user->organization_id,
 
-                    'company_id' =>
-                        $jobSnapshot['company_id'],
+                    'company_id' => $jobSnapshot['company_id'],
 
-                    'job_id' =>
-                        $first->job_id,
+                    'job_id' => $first->job_id,
 
-                    'job_source' =>
-                        $first->job_source,
+                    'job_source' => $first->job_source,
 
-                    'external_job_id' =>
-                        $first->external_job_id,
+                    'external_job_id' => $first->external_job_id,
 
-                    'pipeline_id' =>
-                        $first->pipeline_id,
+                    'pipeline_id' => $first->pipeline_id,
 
-                    'pipeline_stage_id' =>
-                        $pipelineStageId,
+                    'pipeline_stage_id' => $pipelineStageId,
 
-                    'selected_fields' =>
-                        $selectedFields,
+                    'selected_fields' => $selectedFields,
 
-                    'requested_by' =>
-                        $user->id,
+                    'requested_by' => $user->id,
 
-                    'requested_at' =>
-                        now(),
+                    'requested_at' => now(),
 
-                    'status' =>
-                        'open',
+                    'status' => 'open',
                 ]);
             }
 
@@ -436,8 +397,7 @@ class BulkEmailPrefillService
                 ) {
 
                     throw ValidationException::withMessages([
-                        'candidates.'.$mappingId =>
-                            'Valid sourcing recruiter not found.',
+                        'candidates.'.$mappingId => 'Valid sourcing recruiter not found.',
                     ]);
                 }
 
@@ -480,47 +440,36 @@ class BulkEmailPrefillService
                 if (! $item) {
 
                     $item = $prefill->items()->create([
-                        'candidate_pipeline_mapping_id' =>
-                            $mappingId,
+                        'candidate_pipeline_mapping_id' => $mappingId,
 
-                        'sourced_by' =>
-                            $sourcedBy,
+                        'sourced_by' => $sourcedBy,
 
-                        'manual_values' =>
-                            $savedValues,
+                        'manual_values' => $savedValues,
 
-                        'initial_missing_fields' =>
-                            array_column(
-                                $readiness['missing_fields'],
-                                'key'
-                            ),
+                        'initial_missing_fields' => array_column(
+                            $readiness['missing_fields'],
+                            'key'
+                        ),
 
-                        'initial_resume_missing' =>
-                            ! $readiness['resume_available'],
+                        'initial_resume_missing' => ! $readiness['resume_available'],
 
-                        'requested_at' =>
-                            $shouldNotify ? now() : null,
+                        'requested_at' => $shouldNotify ? now() : null,
 
-                        'updated_by' =>
-                            $user->id,
+                        'updated_by' => $user->id,
                     ]);
 
                 } else {
 
                     $item->update([
-                        'sourced_by' =>
-                            $sourcedBy,
+                        'sourced_by' => $sourcedBy,
 
-                        'manual_values' =>
-                            $savedValues,
+                        'manual_values' => $savedValues,
 
-                        'requested_at' =>
-                            $shouldNotify
+                        'requested_at' => $shouldNotify
                                 ? now()
                                 : $item->requested_at,
 
-                        'updated_by' =>
-                            $user->id,
+                        'updated_by' => $user->id,
                     ]);
                 }
 
@@ -567,38 +516,32 @@ class BulkEmailPrefillService
                     entityId: (int) $prefill->id,
 
                     data: [
-                        'prefill_request_id' =>
-                            (int) $prefill->id,
+                        'prefill_request_id' => (int) $prefill->id,
 
-                        'job_id' =>
-                            (int) $prefill->job_id,
+                        'job_id' => (int) $prefill->job_id,
 
-                        'pending_candidates_count' =>
-                            $count,
+                        'pending_candidates_count' => $count,
 
-                        'candidate_pipeline_mapping_ids' =>
-                            $ids,
+                        'candidate_pipeline_mapping_ids' => $ids,
+
+                        'is_reminder' => false,
                     ],
 
                     redirectData: [
                         'module' => 'my_email_prefill',
 
-                        'prefill_request_id' =>
-                            (int) $prefill->id,
+                        'prefill_request_id' => (int) $prefill->id,
                     ],
 
-                    organizationId:
-                        (int) $user->organization_id,
+                    organizationId: (int) $user->organization_id,
 
-                    createdBy:
-                        (int) $user->id
+                    createdBy: (int) $user->id
                 );
 
                 if (! $notification) {
 
                     throw ValidationException::withMessages([
-                        'notification' =>
-                            'Unable to notify sourcing recruiter.',
+                        'notification' => 'Unable to notify sourcing recruiter.',
                     ]);
                 }
             }

@@ -260,6 +260,10 @@ Route::middleware('auth:sanctum')->group(function () {
             BulkEmailApprovalController::class,
             'saveEmailPrefill',
         ])->whereNumber('id')->whereNumber('mappingId');
+        Route::post(
+    'prefill/{id}/remind',
+    [BulkEmailApprovalController::class, 'remindEmailPrefill']
+);
     });
 
     Route::prefix('email-approvals')->group(function () {
