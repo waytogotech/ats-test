@@ -125,7 +125,7 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
 
         // Local testing: never send to actual recipients.
         $recipientEmail = app()->environment('local')
-            ? 'alok.kumar@workassist.in'
+            ? 'shashank.mor@workassist.in'
             : $recipient->email;
 
         try {
