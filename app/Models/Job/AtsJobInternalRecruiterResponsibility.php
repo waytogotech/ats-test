@@ -16,6 +16,7 @@ class AtsJobInternalRecruiterResponsibility extends Model
         'job_approval',
         'sourcing',
         'cv_approval',
+        'email_approval',
     ];
 
     protected $casts = [
@@ -33,7 +34,59 @@ class AtsJobInternalRecruiterResponsibility extends Model
 
         'cv_approval' =>
             'boolean',
+            'email_approval' =>
+    'boolean',
     ];
+    public static function restrictEmailApprovalJobs(
+    $query,
+    User $user
+) {
+    $organizationId = (int) ($user->organization_id ?? 0);
+
+    if ($organizationId <= 0) {
+        return $query->whereRaw('1 = 0');
+    }
+
+    // Restrict jobs to the logged-in user's organization.
+    $query->whereHas('atsRecruiter', function ($recruiter) use ($organizationId) {
+        $recruiter->where('organization_id', $organizationId);
+    });
+
+    $isSuperAdmin =
+        (int) $user->id === 1
+        || $user->hasRole('super-admin');
+
+    if ($isSuperAdmin) {
+        return $query;
+    }
+
+    return $query->where(function ($job) use ($user) {
+
+        // Job creator can send email approval.
+        $job->where('recruiter_id', $user->id)
+
+            // Tagged recruiter must have email approval permission.
+            ->orWhereHas(
+                'internalRecruiterResponsibilities',
+                function ($responsibility) use ($user) {
+
+                    $responsibility
+                        ->where('user_id', $user->id)
+                        ->where('email_approval', true);
+                }
+            );
+    });
+}
+
+public static function canSendEmailApproval(
+    User $user,
+    int $jobId
+): bool {
+    return self::restrictEmailApprovalJobs(
+        JobBasicDetail::query()->whereKey($jobId),
+        $user
+    )->exists();
+}
 
     public function job()
     {

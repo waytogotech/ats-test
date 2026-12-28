@@ -241,6 +241,25 @@ Route::middleware('auth:sanctum')->group(function () {
             '{id}/manual-response',
             [BulkEmailApprovalController::class, 'manualResponse']
         );
+        Route::post('/prefill/request-missing-data', [
+            BulkEmailApprovalController::class,
+            'requestMissingData',
+        ]);
+
+        Route::get('/prefill', [
+            BulkEmailApprovalController::class,
+            'myEmailPrefill',
+        ]);
+
+        Route::get('/prefill/{id}', [
+            BulkEmailApprovalController::class,
+            'emailPrefillDetails',
+        ])->whereNumber('id');
+
+        Route::post('/prefill/{id}/items/{mappingId}', [
+            BulkEmailApprovalController::class,
+            'saveEmailPrefill',
+        ])->whereNumber('id')->whereNumber('mappingId');
     });
 
     Route::prefix('email-approvals')->group(function () {

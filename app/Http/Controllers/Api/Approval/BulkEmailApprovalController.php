@@ -9,6 +9,8 @@ use App\Models\Approval\AtsEmailApprovalBatch;
 use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Approval\AtsEmailApprovalBatchRecipient;
 use App\Models\Approval\AtsEmailApprovalBatchResponse;
+use App\Models\Approval\AtsEmailPrefillRequest;
+use App\Models\Approval\AtsEmailPrefillRequestItem;
 use App\Models\Candidates\Candidate;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Candidates\CandidateResume;
@@ -19,6 +21,7 @@ use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
 use App\Services\Approval\BulkEmailApprovalManualResponseService;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
+use App\Services\Approval\BulkEmailPrefillService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
 use App\Services\CandidateApplicationService;
@@ -49,8 +52,11 @@ class BulkEmailApprovalController extends Controller
         );
     }
 
-    protected function mappingQuery($user, bool $forEmailSend = false)
-    {
+    protected function mappingQuery(
+        $user,
+        bool $forEmailSend = false,
+        bool $forEmailPreview = false
+    ) {
         $query = CandidatePipelineMapping::query()
             ->whereHas('pipeline', function ($q) use ($user) {
                 $q->where(
@@ -69,6 +75,86 @@ class BulkEmailApprovalController extends Controller
             });
         }
 
+        // START: Email Approval Preview Permission
+
+        if ($forEmailPreview) {
+
+            $query->whereHas(
+                'job.atsRecruiter',
+                function ($recruiter) use ($user) {
+                    $recruiter->where(
+                        'organization_id',
+                        $user->organization_id
+                    );
+                }
+            );
+
+            return $query->where(function ($scope) use ($user) {
+
+                // Super admin, job owner and email approval tagged users.
+                $scope->whereHas('job', function ($job) use ($user) {
+
+                    AtsJobInternalRecruiterResponsibility::restrictEmailApprovalJobs(
+                        $job,
+                        $user
+                    );
+
+                })->orWhere(function ($own) use ($user) {
+
+                    // Sourcing permission without email approval permission.
+                    $own->whereHas(
+                        'job.internalRecruiterResponsibilities',
+                        function ($responsibility) use ($user) {
+
+                            $responsibility
+                                ->where('user_id', $user->id)
+                                ->where('sourcing', true);
+                        }
+                    )->whereHas(
+                        'atsApplication',
+                        function ($application) use ($user) {
+
+                            $application
+                                ->where(
+                                    'organization_id',
+                                    $user->organization_id
+                                )
+                                ->whereColumn(
+                                    'ats_job_applications.job_id',
+                                    'ats_candidate_pipeline_mappings.job_id'
+                                )
+                                ->where(function ($sourcing) use ($user) {
+
+                                    $sourcing->whereHas(
+                                        'cvApproval',
+                                        function ($approval) use ($user) {
+
+                                            $approval
+                                                ->where(
+                                                    'organization_id',
+                                                    $user->organization_id
+                                                )
+                                                ->whereColumn(
+                                                    'ats_candidate_cv_approvals.job_id',
+                                                    'ats_job_applications.job_id'
+                                                )
+                                                ->where('requested_by', $user->id)
+                                                ->where('status', 'Approved');
+                                        }
+                                    )->orWhere(function ($legacy) use ($user) {
+
+                                        $legacy
+                                            ->whereNull('cv_approval_id')
+                                            ->where('sourced_by', $user->id);
+                                    });
+                                });
+                        }
+                    );
+                });
+            });
+        }
+
+        // END: Email Approval Preview Permission
         if (! $user->hasRole('super-admin')) {
 
             $visibleUserIds = $user->visibleUserIds();
@@ -212,69 +298,70 @@ class BulkEmailApprovalController extends Controller
     }
 
     protected function resolveSourcingRecruiter(
-    CandidatePipelineMapping $mapping
-): array {
+        CandidatePipelineMapping $mapping
+    ): array {
 
-    $application = $mapping->atsApplication;
+        $application = $mapping->atsApplication;
 
-    if (
-        ! $application
-        || (int) $application->job_id !== (int) $mapping->job_id
-        || (int) $application->organization_id
-            !== (int) $mapping->pipeline?->organization_id
-    ) {
+        if (
+            ! $application
+            || (int) $application->job_id !== (int) $mapping->job_id
+            || (int) $application->organization_id
+                !== (int) $mapping->pipeline?->organization_id
+        ) {
+            return [
+                'id' => null,
+                'name' => null,
+            ];
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Actual CV Approval Requester
+        |--------------------------------------------------------------------------
+        */
+
+        $cvApproval = $application->cvApproval;
+
+        if (
+            $cvApproval
+            && $cvApproval->status === 'Approved'
+            && (int) $cvApproval->job_id === (int) $mapping->job_id
+            && (int) $cvApproval->organization_id
+                === (int) $application->organization_id
+            && $cvApproval->requested_by
+        ) {
+
+            return [
+                'id' => (int) $cvApproval->requested_by,
+                'name' => $cvApproval->requester?->full_name,
+            ];
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Application Sourcing Recruiter
+        |--------------------------------------------------------------------------
+        |
+        | For historical applications without a linked CV approval,
+        | use the already recorded sourcing recruiter.
+        |
+        */
+
+        if (! $application->cv_approval_id && $application->sourced_by) {
+
+            return [
+                'id' => (int) $application->sourced_by,
+                'name' => $application->sourcedBy?->full_name,
+            ];
+        }
+
         return [
             'id' => null,
             'name' => null,
         ];
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Actual CV Approval Requester
-    |--------------------------------------------------------------------------
-    */
-
-    $cvApproval = $application->cvApproval;
-
-    if (
-        $cvApproval
-        && $cvApproval->status === 'Approved'
-        && (int) $cvApproval->job_id === (int) $mapping->job_id
-        && (int) $cvApproval->organization_id
-            === (int) $application->organization_id
-        && $cvApproval->requested_by
-    ) {
-
-        return [
-            'id' => (int) $cvApproval->requested_by,
-            'name' => $cvApproval->requester?->full_name,
-        ];
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Existing Application Sourcing Recruiter
-    |--------------------------------------------------------------------------
-    |
-    | For historical applications without a linked CV approval,
-    | use the already recorded sourcing recruiter.
-    |
-    */
-
-    if (! $application->cv_approval_id && $application->sourced_by) {
-
-        return [
-            'id' => (int) $application->sourced_by,
-            'name' => $application->sourcedBy?->full_name,
-        ];
-    }
-
-    return [
-        'id' => null,
-        'name' => null,
-    ];
-}
     public function eligibleCandidates(Request $request)
     {
         $user = $request->user();
@@ -303,7 +390,7 @@ class BulkEmailApprovalController extends Controller
         |--------------------------------------------------------------------------
         */
 
-        $contextMapping = $this->mappingQuery($user, true)
+        $contextMapping = $this->mappingQuery($user, false, true)
             ->with([
                 'job.companyDetail.company',
                 'pipeline',
@@ -317,18 +404,11 @@ class BulkEmailApprovalController extends Controller
                 'Candidate pipeline mapping not found.'
             );
         }
-
-        if (
-            ! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+        $canSendEmailApproval =
+            AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
                 $user,
                 (int) $contextMapping->job_id
-            )
-        ) {
-            return $this->responseData(
-                403,
-                'You are not authorized to send email approval for this job.'
             );
-        }
 
         $job = $contextMapping->job;
         $company = $job?->companyDetail?->company;
@@ -440,6 +520,7 @@ class BulkEmailApprovalController extends Controller
             'pipeline_stage_name' => $targetStage->name,
 
             'requires_email_approval' => $this->isEmailApprovalStage($targetStage),
+            'can_send_email_approval' => $canSendEmailApproval,
 
             'is_required' => (bool)
                 $targetStage->is_required,
@@ -488,16 +569,16 @@ class BulkEmailApprovalController extends Controller
         |--------------------------------------------------------------------------
         */
 
-      $records = $this->mappingQuery($user, true)
-    ->with([
-        'candidate.professionalDetail',
-        'pipeline',
-        'pipelineStage',
-        'creator',
+        $records = $this->mappingQuery($user, false, true)
+            ->with([
+                'candidate.professionalDetail',
+                'pipeline',
+                'pipelineStage',
+                'creator',
 
-        'atsApplication.cvApproval.requester',
-        'atsApplication.sourcedBy',
-    ])
+                'atsApplication.cvApproval.requester',
+                'atsApplication.sourcedBy',
+            ])
             ->where('job_id', $contextMapping->job_id)
             ->where('job_source', $contextMapping->job_source)
             ->where('external_job_id', $contextMapping->external_job_id)
@@ -545,9 +626,12 @@ class BulkEmailApprovalController extends Controller
                     'expected_ctc' => $professional?->expected_ctc
                         ?? $candidate?->expected_ctc,
 
-                  'sourced_by' => $this->resolveSourcingRecruiter($mapping),
+                    'sourced_by' => $this->resolveSourcingRecruiter($mapping),
 
-                    'cv_status' => 'Ready',
+                    'cv_status' => 'Eligible',
+                    'prefill_request_id' => null,
+                    'prefill_status' => 'not_requested',
+                    'is_email_approval_eligible' => true,
                 ];
             })
             ->filter()
@@ -558,6 +642,18 @@ class BulkEmailApprovalController extends Controller
         | Overall Recruiter Summary Before Filters & Pagination
         |--------------------------------------------------------------------------
         */
+
+        $prefillItems = $this->openPrefillItems($user, $records->pluck('candidate_pipeline_mapping_id'), $targetStageId);
+        $records = $records->map(function ($row) use ($prefillItems) {
+            $item = $prefillItems->get($row['candidate_pipeline_mapping_id']);
+            if ($item) {
+                $row['prefill_request_id'] = (int) $item->request_id;
+                $row['prefill_status'] = 'requested';
+                $row['cv_status'] = 'Preparation';
+            }
+
+            return $row;
+        });
 
         $totalEligibleCandidates = $records->count();
 
@@ -744,7 +840,7 @@ class BulkEmailApprovalController extends Controller
             );
         }
 
-        $mapping = $this->mappingQuery($user, true)
+        $mapping = $this->mappingQuery($user, false, true)
             ->with([
                 'job.companyDetail.company.internalOwners',
                 'job.companyDetail.company.hrContacts',
@@ -1751,12 +1847,16 @@ class BulkEmailApprovalController extends Controller
             return $this->batchListingMaster($request);
         }
 
-        $mappings = $this->mappingQuery($request->user(), true)
+        $mappings = $this->mappingQuery(
+            $request->user(),
+            false,
+            true
+        )
             ->with([
-                'job.companyDetail.company',
-                'pipeline',
-                'pipelineStage',
-            ])
+                       'job.companyDetail.company',
+                       'pipeline',
+                       'pipelineStage',
+                   ])
             ->where('status', 'active')
             ->where('is_process_completed', false)
             ->get();
@@ -1873,7 +1973,8 @@ class BulkEmailApprovalController extends Controller
         $user,
         array $mappingIds,
         int $stageId,
-        bool $forEmailSend = false
+        bool $forEmailSend = false,
+        bool $forEmailPreview = false
     ) {
         $mappingIds = array_values(
             array_unique(array_map('intval', $mappingIds))
@@ -1881,7 +1982,11 @@ class BulkEmailApprovalController extends Controller
 
         sort($mappingIds);
 
-        $mappings = $this->mappingQuery($user, $forEmailSend)
+        $mappings = $this->mappingQuery(
+            $user,
+            $forEmailSend,
+            $forEmailPreview
+        )
             ->whereIn('id', $mappingIds)
             ->orderBy('id')
             ->lockForUpdate()
@@ -1894,16 +1999,16 @@ class BulkEmailApprovalController extends Controller
             ]);
         }
 
-     $mappings->load([
-    'candidate',
-    'pipeline',
-    'pipelineStage',
-    'job.companyDetail.company.internalOwners',
-    'job.companyDetail.company.hrContacts',
+        $mappings->load([
+            'candidate',
+            'pipeline',
+            'pipelineStage',
+            'job.companyDetail.company.internalOwners',
+            'job.companyDetail.company.hrContacts',
 
-    'atsApplication.cvApproval.requester',
-    'atsApplication.sourcedBy',
-]);
+            'atsApplication.cvApproval.requester',
+            'atsApplication.sourcedBy',
+        ]);
 
         $first = $mappings->first();
 
@@ -2192,6 +2297,9 @@ class BulkEmailApprovalController extends Controller
 
         try {
             $tracker = app(BulkEmailApprovalTrackerService::class);
+            $prefillService = app(
+                BulkEmailPrefillService::class
+            );
 
             $selectedFields = $tracker->normalizeSelectedFields(
                 $request->input('selected_fields')
@@ -2202,21 +2310,18 @@ class BulkEmailApprovalController extends Controller
                     $user,
                     $request->candidate_pipeline_mapping_ids,
                     (int) $request->pipeline_stage_id,
+                    false,
                     true
                 );
             }, 3);
 
             $first = $mappings->first();
 
-            if (! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
-                $user,
-                (int) $first->job_id
-            )) {
-                return $this->responseData(
-                    403,
-                    'You are not authorized to send email approval for this job.'
-                );
-            }
+            $canSendEmailApproval =
+    AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+        $user,
+        (int) $first->job_id
+    );
 
             $mappings->loadMissing([
                 'candidate.professionalDetail',
@@ -2225,63 +2330,31 @@ class BulkEmailApprovalController extends Controller
 
             $jobSnapshot = $tracker->buildJobSnapshot($first);
             $manualValues = $request->input('manual_values', []) ?? [];
+            $prefillItems = $this->openPrefillItems($user, $mappings->pluck('id'), (int) $request->pipeline_stage_id);
+            $manualValues = $this->mergePrefillValues($prefillItems, $manualValues, $selectedFields);
+            $candidates = $mappings->map(function ($mapping) use ($selectedFields, $manualValues, $prefillItems) {
+                $item = $prefillItems->get($mapping->id);
+                $row = $this->prefillCandidateRow($mapping, $selectedFields, $manualValues[$mapping->id] ?? [], $item);
 
-            $fieldMaster = collect($tracker->fieldMaster())->keyBy('key');
-
-            $candidates = $mappings->map(function ($mapping) use (
-                $tracker,
-                $selectedFields,
-                $manualValues,
-                $fieldMaster
-            ) {
-                $review = $tracker->buildCandidateReview(
-                    $mapping,
-                    $selectedFields,
-                    $manualValues[$mapping->id] ?? []
-                );
-
-                $missingFields = collect($review['missing_fields'])
-                    ->map(function ($key) use ($fieldMaster) {
-                        return [
-                            'key' => $key,
-                            'label' => $fieldMaster[$key]['label'],
-                            'source' => $fieldMaster[$key]['source'],
-                        ];
-                    })->values();
-
-                $resumeAvailable = false;
-                $resumeError = null;
-
-                try {
-                    $this->resolveBulkResume($mapping);
-                    $resumeAvailable = true;
-                } catch (ValidationException $e) {
-                    $resumeError = collect($e->errors())->flatten()->first();
-                }
-
-                return [
-                    'candidate_pipeline_mapping_id' => (int) $mapping->id,
-                    'full_name' => $mapping->candidate?->full_name,
-                    'tracker' => $review['tracker'],
-                    'missing_fields_count' => $missingFields->count(),
-                    'missing_fields' => $missingFields,
-                    'field_errors' => (object) $review['field_errors'],
-                    'resume_available' => $resumeAvailable,
-                    'resume_error' => $resumeError,
-                    'can_submit' => $review['can_submit'] && $resumeAvailable,
-                ];
+                return $row;
             })->values();
 
-          $fields = collect($tracker->fieldMaster())
-    ->groupBy('group')
-    ->map(function ($items) {
-        return $items->map(function ($field) {
-            return [
-                'key' => $field['key'],
-                'label' => $field['label'],
-            ];
-        })->values();
-    });
+            $preparationSummary =
+                $prefillService->getPreparationSummary(
+                    $candidates,
+                    $canSendEmailApproval
+                );
+
+            $fields = collect($tracker->fieldMaster())
+                ->groupBy('group')
+                ->map(function ($items) {
+                    return $items->map(function ($field) {
+                        return [
+                            'key' => $field['key'],
+                            'label' => $field['label'],
+                        ];
+                    })->values();
+                });
 
             $company = $first->job->companyDetail->company;
             $requiredApprovalCount = (int) (
@@ -2375,18 +2448,21 @@ class BulkEmailApprovalController extends Controller
                     'job_details' => $jobSnapshot,
                     'pipeline_id' => (int) $first->pipeline_id,
                     'pipeline_stage_id' => (int) $request->pipeline_stage_id,
+                    'can_send_email_approval' => $canSendEmailApproval,
+                    'preparation_summary' => $preparationSummary,
                     'total_candidates' => $candidates->count(),
                     'resume_available_count' => $candidates->where(
                         'resume_available',
                         true
                     )->count(),
-                    'can_submit' => $candidates->every(
-                        fn ($candidate) => $candidate['can_submit']
-                    )
-                        && $selectedRecipientCount > 0
-                        && $requiredApprovalCount <= $selectedRecipientCount
-                        && filled($emailConfig['email_subject'])
-                        && filled($emailConfig['email_message']),
+                    'can_submit' => $canSendEmailApproval
+    && $candidates->every(
+        fn ($candidate) => $candidate['can_submit']
+    )
+    && $selectedRecipientCount > 0
+    && $requiredApprovalCount <= $selectedRecipientCount
+    && filled($emailConfig['email_subject'])
+    && filled($emailConfig['email_message']),
                     'fields' => $fields,
                     'selected_fields' => $selectedFields,
                     'candidates' => $candidates,
@@ -2410,9 +2486,189 @@ class BulkEmailApprovalController extends Controller
         }
     }
 
+    protected function openPrefillItems($user, $ids, int $stageId)
+    {
+        return AtsEmailPrefillRequestItem::query()->whereIn('candidate_pipeline_mapping_id', $ids)
+            ->whereHas('request', fn ($q) => $q->where('organization_id', $user->organization_id)->where('pipeline_stage_id', $stageId)->where('status', 'open'))
+            ->with('request')->orderBy('id')->get()->keyBy('candidate_pipeline_mapping_id');
+    }
+
+    protected function mergePrefillValues($items, array $values, array $fields): array
+    {
+        $service = app(BulkEmailPrefillService::class);
+        foreach ($items as $id => $item) {
+            $values[$id] = array_replace(array_intersect_key($item->manual_values ?? [], array_flip($fields)), $service->validateManualValues($values[$id] ?? [], $fields));
+        }
+
+        return $values;
+    }
+
+    protected function prefillCandidateRow($mapping, array $fields, array $values, $item = null): array
+    {
+        $row = app(BulkEmailPrefillService::class)->getCandidateReadiness($mapping, $fields, $values, fn ($m) => $this->resolveBulkResume($m));
+        unset($row['resume_url']);
+        $row['field_errors'] = (object) $row['field_errors'];
+        $row['candidate_id'] = (int) $mapping->candidate_id;
+        $row['recruiter'] = $this->resolveSourcingRecruiter($mapping);
+        $row['prefill_request_id'] = $item?->request_id;
+        $row['prefill_status'] = $item ? ($row['is_ready'] ? 'ready' : 'pending') : 'not_requested';
+
+        return $row;
+    }
+
+    public function requestMissingData(Request $request)
+    {
+        if ($error = $this->normalizeBulkManualValues($request)) {
+            return $error;
+        }
+        $data = $request->validate([
+            'candidate_pipeline_mapping_ids' => 'required|array|min:1|max:100',
+            'candidate_pipeline_mapping_ids.*' => 'required|integer|min:1|distinct',
+            'pipeline_stage_id' => 'required|integer|min:1',
+            'selected_fields' => 'required|array|min:1', 'selected_fields.*' => 'required|string|max:100|distinct',
+            'manual_values' => 'nullable|array', 'manual_values.*' => 'array', 'manual_values.*.*' => 'nullable|string|max:5000',
+        ]);
+        $user = $request->user();
+        try {
+            $prefill = DB::transaction(function () use ($data, $user) {
+                $mappings = $this->validateSelectedMappings($user, $data['candidate_pipeline_mapping_ids'], (int) $data['pipeline_stage_id'], true);
+                $mappings->loadMissing(['candidate.professionalDetail', 'candidate.skills']);
+
+                return app(BulkEmailPrefillService::class)->createRequest($user, $mappings, (int) $data['pipeline_stage_id'], $data['selected_fields'], $data['manual_values'] ?? [], fn ($m) => $this->resolveSourcingRecruiter($m), fn ($m) => $this->resolveBulkResume($m));
+            }, 3);
+
+            return $this->responseData(200, 'Preparation saved.', ['prefill_request_id' => $prefill->id, 'total_candidates' => $prefill->items->count(), 'requested_candidates_count' => $prefill->items->whereNotNull('requested_at')->count(), 'requested_recruiters_count' => $prefill->items->whereNotNull('requested_at')->pluck('sourced_by')->unique()->count(), 'email_sent' => false]);
+        } catch (ValidationException $e) {
+            return $this->responseData(422, collect($e->errors())->flatten()->first(), $e->errors());
+        } catch (AuthorizationException $e) {
+            return $this->responseData(403, $e->getMessage());
+        }
+    }
+
+    protected function visiblePrefillQuery($user)
+    {
+        return AtsEmailPrefillRequest::query()->where('organization_id', $user->organization_id)
+            ->where(function ($q) use ($user) {
+                $q->whereHas('items', fn ($i) => $i->where('sourced_by', $user->id)->whereNotNull('requested_at'));
+                $jobs = JobBasicDetail::query();
+                AtsJobInternalRecruiterResponsibility::restrictEmailApprovalJobs($jobs, $user);
+                $q->orWhereIn('job_id', $jobs->select('ats_job_basic_details.id'));
+            });
+    }
+
+    protected function prefillDetailsData($prefill, $user): array
+    {
+        $manager = AtsJobInternalRecruiterResponsibility::canSendEmailApproval($user, (int) $prefill->job_id);
+        $items = $prefill->items()->when(! $manager, fn ($q) => $q->where('sourced_by', $user->id)->whereNotNull('requested_at'))->with(['mapping.candidate.professionalDetail', 'mapping.candidate.skills', 'mapping.pipeline', 'mapping.job.companyDetail.company', 'mapping.atsApplication.cvApproval.requester', 'mapping.atsApplication.sourcedBy'])->get();
+        $rows = $items->filter(fn ($i) => $i->mapping !== null)->map(fn ($i) => $this->prefillCandidateRow($i->mapping, $prefill->selected_fields, array_intersect_key($i->manual_values ?? [], array_flip($prefill->selected_fields)), $i))->values();
+        $job = $items->first()?->mapping;
+
+        return ['prefill_request_id' => $prefill->id, 'job_id' => $prefill->job_id, 'job_details' => $job ? app(BulkEmailApprovalTrackerService::class)->buildJobSnapshot($job) : null, 'pipeline_stage_id' => $prefill->pipeline_stage_id, 'status' => $prefill->status, 'selected_fields' => $prefill->selected_fields, 'requested_at' => $prefill->requested_at, 'can_edit' => $prefill->status === 'open', 'summary' => app(BulkEmailPrefillService::class)->getPreparationSummary($rows, $manager && $prefill->status === 'open'), 'candidates' => $rows];
+    }
+
+    public function myEmailPrefill(Request $request)
+    {
+        $data = $request->validate(['per_page' => 'nullable|integer|min:1|max:100', 'page' => 'nullable|integer|min:1', 'company_id' => 'nullable|integer|min:1', 'job_id' => 'nullable|integer|min:1', 'status' => 'nullable|in:open,submitted']);
+        $user = $request->user();
+        $query = $this->visiblePrefillQuery($user);
+        foreach (['company_id', 'job_id', 'status'] as $key) {
+            if (! empty($data[$key])) {
+                $query->where($key, $data[$key]);
+            }
+        }
+        $page = $query->latest('id')->paginate($data['per_page'] ?? 10);
+        $page->getCollection()->transform(function ($prefill) use ($user) {
+            $row = $this->prefillDetailsData($prefill, $user);
+            unset($row['candidates']);
+
+            return $row;
+        });
+
+        return $this->responseData(200, 'Email prefill requests fetched.', $page);
+    }
+
+    public function emailPrefillDetails(Request $request, int $id)
+    {
+        $prefill = $this->visiblePrefillQuery($request->user())->findOrFail($id);
+
+        return $this->responseData(200, 'Email prefill details fetched.', $this->prefillDetailsData($prefill, $request->user()));
+    }
+
+    public function saveEmailPrefill(Request $request, int $id, int $mappingId)
+    {
+        $data = $request->validate(['manual_values' => 'required|array', 'manual_values.*' => 'nullable|string|max:5000']);
+        $user = $request->user();
+        try {
+            DB::transaction(function () use ($user, $id, $mappingId, $data) {
+                $prefill = $this->visiblePrefillQuery($user)->where('status', 'open')->findOrFail($id);
+                $this->validateSelectedMappings($user, [$mappingId], (int) $prefill->pipeline_stage_id, false, true);
+                app(BulkEmailPrefillService::class)->updateManualValues($user, $id, $mappingId, $data['manual_values']);
+            }, 3);
+
+            return $this->emailPrefillDetails($request, $id);
+        } catch (ValidationException $e) {
+            return $this->responseData(422, collect($e->errors())->flatten()->first(), $e->errors());
+        } catch (AuthorizationException $e) {
+            return $this->responseData(403, $e->getMessage());
+        }
+    }
+
     public function store(Request $request)
     {
         $user = $request->user();
+
+        // START: PREFILL REQUEST PAYLOAD
+        $prefillValidator = Validator::make($request->all(), [
+            'prefill_request_id' => 'nullable|integer|min:1',
+        ]);
+
+        if ($prefillValidator->fails()) {
+            return $this->responseData(
+                422,
+                $prefillValidator->errors()->first(),
+                $prefillValidator->errors()
+            );
+        }
+
+        if ($request->filled('prefill_request_id')) {
+
+            $prefill = AtsEmailPrefillRequest::query()
+                ->where('organization_id', $user->organization_id)
+                ->where('status', 'open')
+                ->find($request->input('prefill_request_id'));
+
+            if (! $prefill) {
+                return $this->responseData(
+                    422,
+                    'Invalid or already submitted prefill request.'
+                );
+            }
+
+            if (! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                $user,
+                (int) $prefill->job_id
+            )) {
+                return $this->responseData(
+                    403,
+                    'You are not authorized to send email approval for this job.'
+                );
+            }
+
+            $request->merge([
+                'candidate_pipeline_mapping_ids' => $prefill->items()
+                    ->pluck('candidate_pipeline_mapping_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->values()
+                    ->all(),
+
+                'pipeline_stage_id' => (int) $prefill->pipeline_stage_id,
+
+                'selected_fields' => $prefill->selected_fields,
+
+                'manual_values' => [],
+            ]);
+        }
+        // END: PREFILL REQUEST PAYLOAD
 
         if ($manualValuesError = $this->normalizeBulkManualValues($request)) {
             return $manualValuesError;
@@ -2508,6 +2764,31 @@ class BulkEmailApprovalController extends Controller
                     'candidate.professionalDetail',
                     'candidate.skills',
                 ]);
+
+                $prefillItems = $this->openPrefillItems($user, $mappings->pluck('id'), (int) $request->pipeline_stage_id);
+                $prefillIds = $prefillItems->pluck('request_id')->unique()->values();
+                // START: VALIDATE SELECTED PREFILL REQUEST
+                if ($request->filled('prefill_request_id')) {
+
+                    $requestedPrefillId = (int) $request->input('prefill_request_id');
+
+                    if (
+                        $prefillIds->count() !== 1
+                        || (int) $prefillIds->first() !== $requestedPrefillId
+                    ) {
+                        throw ValidationException::withMessages([
+                            'prefill_request_id' => 'The selected prefill request is no longer available.',
+                        ]);
+                    }
+                }
+                // END: VALIDATE SELECTED PREFILL REQUEST
+                foreach ($prefillIds as $prefillId) {
+                    $preparation = AtsEmailPrefillRequest::query()->where('organization_id', $user->organization_id)->where('status', 'open')->lockForUpdate()->findOrFail($prefillId);
+                    if ($preparation->items()->pluck('candidate_pipeline_mapping_id')->map(fn ($id) => (int) $id)->sort()->values()->all() !== $mappings->pluck('id')->map(fn ($id) => (int) $id)->sort()->values()->all() || collect($preparation->selected_fields)->sort()->values()->all() !== collect($selectedFields)->sort()->values()->all()) {
+                        throw ValidationException::withMessages(['prefill_request_id' => 'Use the complete saved preparation and its selected fields.']);
+                    }
+                }
+                $manualValues = $this->mergePrefillValues($prefillItems, $manualValues, $selectedFields);
 
                 // END: BULK CANDIDATE TRACKER
 
@@ -2626,7 +2907,7 @@ class BulkEmailApprovalController extends Controller
 
                         'external_candidate_id' => $mapping->external_candidate_id,
 
-                       'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
+                        'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
 
                         'resume_url' => $resumeUrl,
 
@@ -2679,6 +2960,11 @@ class BulkEmailApprovalController extends Controller
                         (int) $recipient->id
                     )->afterCommit();
                 }
+
+                AtsEmailPrefillRequest::query()->whereIn('id', $prefillIds)->update([
+                    'status' => 'submitted', 'email_approval_batch_id' => $batch->id,
+                    'submitted_by' => $user->id, 'submitted_at' => now(),
+                ]);
 
                 return $batch->fresh([
                     'items',
@@ -2926,7 +3212,7 @@ class BulkEmailApprovalController extends Controller
 
                         'external_candidate_id' => $mapping->external_candidate_id,
 
-                      'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
+                        'sourced_by' => $this->resolveSourcingRecruiter($mapping)['id'],
 
                         'tracker_snapshot' => [
 
