@@ -4899,9 +4899,34 @@ class CandidateController extends Controller
                 return response()->json(data_res(404, 'Candidate not found', null), 404);
             }
 
-            $before = $this->candidateOwnershipAuditSnapshot($candidate);
+          $before = $this->candidateOwnershipAuditSnapshot($candidate);
 
-            $this->normalizeCandidateExperience($request);
+// Normalize extension candidate payload.
+if ($request->boolean('extension_source')) {
+
+    try {
+
+        app(ExtensionCandidatePayloadService::class)
+            ->normalize($request);
+
+    } catch (ValidationException $e) {
+
+        DB::rollBack();
+
+        return response()->json(
+            data_res(
+                422,
+                $e->errors()
+                    ? collect($e->errors())->flatten()->first()
+                    : 'Invalid extension candidate payload.',
+                $e->errors()
+            ),
+            422
+        );
+    }
+}
+
+$this->normalizeCandidateExperience($request);
             $validator = Validator::make(
                 $request->all(),
                 $this->validationRules($request),
