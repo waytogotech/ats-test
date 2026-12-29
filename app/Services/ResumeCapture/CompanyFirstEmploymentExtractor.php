@@ -239,9 +239,9 @@ final class CompanyFirstEmploymentExtractor
     private function dateValue(string $value): ?DateTimeImmutable
     {
         $value = trim($value);
-        if (preg_match('/^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}$/', $value)) {
+      if (preg_match('~^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}$~', $value)) {
             $value = str_replace(['/', '.'], '-', $value);
-        } elseif (preg_match('/^\d{1,2}[/.\-]\d{4}$/', $value)) {
+       } elseif (preg_match('~^\d{1,2}[/.\-]\d{4}$~', $value)) {
             $value = str_replace(['.', '-'], '/', $value);
         }
         foreach (['d-m-Y', 'j F Y', 'j M Y', 'F Y', 'M Y', 'm/Y'] as $format) {
@@ -267,7 +267,7 @@ final class CompanyFirstEmploymentExtractor
 
     private function hasDay(string $value): bool
     {
-        return preg_match('/^(?:\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})$/', $value) === 1;
+       return preg_match('~^(?:\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})$~', $value) === 1;
     }
 
     private function normalizeDate(string $value, DateTimeImmutable $date): string
