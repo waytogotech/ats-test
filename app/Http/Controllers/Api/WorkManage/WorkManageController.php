@@ -13,6 +13,7 @@ use App\Models\User;
 use App\Models\WorkManage\WorkManageTask;
 use App\Models\WorkManage\WorkManageTaskCandidate;
 use App\Services\AuditLogService;
+use App\Services\Candidates\CandidateJobTrackerService;
 use App\Services\Candidates\CandidateOwnershipService;
 use App\Services\UserAvatarService;
 use Carbon\Carbon;
@@ -1251,6 +1252,7 @@ class WorkManageController extends Controller
             ]);
 
             $candidateStatusOwner = null;
+$trackerJob = null;
 
             if (! empty($data['job_id']) || ! empty($data['job_source'])) {
                 if (empty($data['job_id']) || empty($data['job_source'])) {
@@ -1264,12 +1266,12 @@ class WorkManageController extends Controller
                     isset($data['user_id']) ? (int) $data['user_id'] : null
                 );
 
-                // Reuse existing job visibility and active-job verification.
-                $this->jobForOwner(
-                    $candidateStatusOwner,
-                    $data['job_source'],
-                    (int) $data['job_id']
-                );
+            // Reuse existing job visibility and active-job verification.
+$trackerJob = $this->jobForOwner(
+    $candidateStatusOwner,
+    $data['job_source'],
+    (int) $data['job_id']
+);
             }
 
             $email = strtolower(trim($data['email']));
@@ -1396,10 +1398,71 @@ class WorkManageController extends Controller
                     )
                     ->values();
 
-            $candidates = $resultCandidates->map(function ($candidate) use ($data, $candidateStatusOwner) {
-                $source = data_get($candidate, 'candidate_source');
-                $isWorkassist = $source === 'workassist_candidate';
-                $id = (int) data_get($candidate, 'id', 0);
+           $candidates = $resultCandidates->map(function ($candidate) use (
+    $data,
+    $candidateStatusOwner,
+    $trackerJob,
+    $searchErrors,
+    $request
+) {
+    $source = data_get($candidate, 'candidate_source');
+    $isWorkassist = $source === 'workassist_candidate';
+    $id = (int) data_get($candidate, 'id', 0);
+
+    /*
+    |--------------------------------------------------------------------------
+    | Company Wise Candidate Tracker Completion
+    |--------------------------------------------------------------------------
+    */
+
+    $canSubmit = null;
+
+    if (
+        $candidateStatusOwner
+        && $trackerJob
+        && empty($searchErrors)
+        && $id > 0
+    ) {
+        try {
+
+            $tracker = app(
+                CandidateJobTrackerService::class
+            )->preview(
+                $trackerJob['job'],
+                $request->user(),
+                [
+                    'job_source' => $data['job_source'],
+
+                    'external_job_id' =>
+                        $trackerJob['external_job_id'] ?? null,
+
+                    'candidate_source' => $source,
+
+                    'candidate_id' => $isWorkassist
+                        ? null
+                        : $id,
+
+                    'external_candidate_id' => $isWorkassist
+                        ? $id
+                        : null,
+                ]
+            );
+
+            $canSubmit = $tracker['can_submit'] ?? null;
+
+        } catch (Throwable $e) {
+
+            Log::warning(
+                'WorkManage candidate tracker preview failed.',
+                [
+                    'job_id' => $data['job_id'],
+                    'candidate_source' => $source,
+                    'candidate_id' => $id,
+                    'error_type' => get_class($e),
+                ]
+            );
+        }
+    }
                 $name = data_get($candidate, 'full_name')
                     ?: data_get($candidate, 'name')
                     ?: trim(implode(' ', array_filter([
@@ -1427,7 +1490,10 @@ class WorkManageController extends Controller
                     'mobile_number' => data_get($candidate, 'mobile_number'),
                     'current_organization' => $organization ?: null,
                     'ctc' => $ctc,
-                    'calling_statuses' => $candidateStatusOwner
+
+'can_submit' => $canSubmit,
+
+'calling_statuses' => $candidateStatusOwner
                         ? $this->newCandidateCallingStatuses(
                             (int) $candidateStatusOwner->organization_id,
                             (int) $data['job_id'],

@@ -4823,10 +4823,14 @@ private function handleCandidateTracker(
                     'tracker_fields' => [$message],
                 ] + $errors;
 
-                return response()->json(
-                    data_res(422, $message, $errors),
-                    422
-                );
+               return response()->json(
+    ['can_submit' => false] + (array) data_res(
+        422,
+        $message,
+        $errors
+    ),
+    422
+);
             }
 
             /*
@@ -4842,18 +4846,18 @@ private function handleCandidateTracker(
 
                 DB::rollBack();
 
-                return response()->json(
-                    data_res(
-                        422,
-                        'DOB is required before sending approval.',
-                        [
-                            'date_of_birth' => [
-                                'DOB is required before sending approval.',
-                            ],
-                        ]
-                    ),
-                    422
-                );
+               return response()->json(
+    ['can_submit' => true] + (array) data_res(
+        422,
+        'DOB is required before sending approval.',
+        [
+            'date_of_birth' => [
+                'DOB is required before sending approval.',
+            ],
+        ]
+    ),
+    422
+);
             }
 
             /*
@@ -5183,12 +5187,12 @@ private function handleCandidateTracker(
             |--------------------------------------------------------------------------
             */
 
-            return response()->json(
-                data_res(
-                    200,
-                    'Candidate CV sent for approval successfully.',
-                    [
-                        'cv_approval_id' => $cvApproval->id,
+          return response()->json(
+    ['can_submit' => true] + (array) data_res(
+        200,
+        'Candidate CV sent for approval successfully.',
+        [
+            'cv_approval_id' => $cvApproval->id,
 
                         'status' => $cvApproval->status,
 
