@@ -23,8 +23,10 @@ final class ResumeProfileEnricher
         }
 
         $data['skills'] = (new ProfileSkillSupplement())->enrich(
-            $data['skills'], $data['employment_history']
+            $data['skills'], $data['employment_history'], $sections['skills'] ?? []
         );
+
+        $data['certifications'] = (new CertificationDetailsExtractor())->enrich($data['certifications']);
 
         $fields = new ProfileFieldsExtractor($reader);
         foreach (['current' => 'candidate', 'expected' => 'professional_details'] as $type => $group) {

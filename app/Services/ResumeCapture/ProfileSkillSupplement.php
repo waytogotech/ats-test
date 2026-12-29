@@ -21,7 +21,7 @@ final class ProfileSkillSupplement
         'Demat Operations' => '\bdemat operations\b|\bhandling\s*:?[ ]*(?:the\s+)?(?:demat|casa\s+account\s*,\s*demat)\s+accounts?\b',
     ];
 
-    public function enrich(array $existing, array $history): array
+    public function enrich(array $existing, array $history, array $explicitSkillLines = []): array
     {
         $result = [];
         $seen = [];
@@ -35,6 +35,33 @@ final class ProfileSkillSupplement
             }
             $k = $key($skill);
             if (!isset($seen[$k])) {
+                $result[] = $skill;
+                $seen[$k] = true;
+            }
+        }
+
+        // Specific and generic versions of these known competencies should
+        // not consume two slots. Retain the original explicit specific label.
+        if (isset($seen[$key('Mutual Funds (Equity & Debt)')], $seen[$key('Mutual Funds')])) {
+            $result = array_values(array_filter($result, static fn (string $skill): bool => $key($skill) !== $key('Mutual Funds')));
+            unset($seen[$key('Mutual Funds')]);
+        }
+
+        // Only supplement exact terms in an explicit skills section, not from
+        // company names or from a list of unrelated course titles.
+        $explicit = implode(' ', $explicitSkillLines);
+        $explicit = preg_replace('/\s+/u', ' ', $explicit) ?? $explicit;
+        $explicitPatterns = [
+            'SIP & STP Drives' => '\bSIP\s*(?:&|and|/)\s*STP\s+Drives?\b',
+            'Risk Profiling' => '\bRisk Profiling\b',
+            'Asset Rebalancing' => '\bAsset Rebalancing\b',
+            'Sales Pipeline Structuring' => '\bSales Pipeline Structuring\b',
+            'Folio Diagnostics' => '\bFolio Diagnostics\b',
+            'Net Sales Tracking' => '\bNet Sales Tracking\b',
+        ];
+        foreach ($explicitPatterns as $skill => $pattern) {
+            $k = $key($skill);
+            if (count($result) < 10 && !isset($seen[$k]) && preg_match('~' . $pattern . '~iu', $explicit)) {
                 $result[] = $skill;
                 $seen[$k] = true;
             }

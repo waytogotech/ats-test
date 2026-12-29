@@ -1466,6 +1466,13 @@ class ResumeParserService
             if (!isset($unique[$key])) $unique[$key]=$row;
             elseif (empty($unique[$key]['description']) && !empty($row['description'])) $unique[$key]['description']=$row['description'];
         }
+        // Prefer a fully evidenced company-first section over incomplete/mislabelled rows.
+        $companyFirstExtractor = new \App\Services\ResumeCapture\CompanyFirstEmploymentExtractor();
+        $companyFirst = $companyFirstExtractor->extract($text);
+        if ($companyFirstExtractor->preferOver($companyFirst, array_values($unique))) {
+            return $this->validateEmploymentDates($companyFirst);
+        }
+
         // Existing parsers take precedence. Date-first resumes are a fallback.
         if (!$unique) {
             $dateFirst = $this->validateEmploymentDates(

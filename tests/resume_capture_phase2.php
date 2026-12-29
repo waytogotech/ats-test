@@ -15,6 +15,7 @@ foreach ([
     'EducationDetailsExtractor',
     'ProfileSkillSupplement',
     'ProfileFieldsExtractor',
+    'CertificationDetailsExtractor',
     'ResumeProfileEnricher',
 ] as $class) {
     require_once __DIR__ . '/../app/Services/ResumeCapture/' . $class . '.php';
