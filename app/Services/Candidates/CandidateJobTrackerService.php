@@ -117,7 +117,11 @@ class CandidateJobTrackerService
              |--------------------------------------------------------------------------
              */
 
-            if (! empty($trackerValues)) {
+            $isWorkassist =
+                ($identity['candidate_source'] ?? null) === 'workassist_candidate';
+
+            // ATS profile updates must never run for a Workassist candidate.
+            if (! $isWorkassist && ! empty($trackerValues)) {
 
                 $normalizedIdentity = $this->normalizeIdentity(
                     $lockedJob,
@@ -150,7 +154,10 @@ class CandidateJobTrackerService
                 $actor,
                 $identity,
                 $manualValues,
-                true
+                true,
+                $isWorkassist ? $trackerValues : [],
+                $isWorkassist && ! $requireComplete,
+                $isWorkassist && $requireComplete
             );
 
             $response = $state['response'];
@@ -160,6 +167,12 @@ class CandidateJobTrackerService
                 && ! $response['can_submit']
             ) {
                 $this->throwMissingFields($response);
+            }
+
+            // Workassist approvals require a complete, previously saved tracker.
+            // Never implicitly save prefills during an approval request.
+            if ($isWorkassist && $requireComplete) {
+                return $response;
             }
 
             $record = $state['record']
@@ -182,7 +195,15 @@ class CandidateJobTrackerService
                 $record->created_by = $actor->id;
             }
 
-            $record->save();
+            $saved = $record->save();
+
+            if ($isWorkassist && ! $saved) {
+                throw ValidationException::withMessages([
+                    'tracker_fields' => [
+                        'Unable to save the Workassist candidate tracker. Please try again.',
+                    ],
+                ]);
+            }
 
             $response['tracker_id'] = $record->id;
 
@@ -202,7 +223,10 @@ class CandidateJobTrackerService
         User $actor,
         array $identity,
         array $incomingManualValues = [],
-        bool $lock = false
+        bool $lock = false,
+        array $incomingTrackerValues = [],
+        bool $savingWorkassistTracker = false,
+        bool $checkingWorkassistApproval = false
     ): array {
         $identity = $this->normalizeIdentity(
             $job,
@@ -306,10 +330,53 @@ class CandidateJobTrackerService
         |--------------------------------------------------------------------------
         */
 
-        $profileValues = $this->resolveCandidateValues(
-            $identity,
-            $job
-        );
+        $isWorkassist = $identity['candidate_source'] === 'workassist_candidate';
+        $sameCompanyRecord = $record
+            && (int) $record->company_id === (int) $company->id;
+
+        // The approval check reads the saved tracker only. The preview and
+        // save still use the existing Workassist read API for prefilling.
+        $profileValues = $isWorkassist && $checkingWorkassistApproval
+            ? []
+            : $this->resolveCandidateValues($identity, $job);
+
+        $savedSystemValues = [];
+
+        if ($isWorkassist) {
+            if ($sameCompanyRecord) {
+                $savedSystemValues = array_intersect_key(
+                    $record->tracker_values ?? [],
+                    array_flip($trackerFields)
+                );
+            }
+
+            // Saved, nonblank job-specific values take precedence over the
+            // Workassist prefill. An empty saved value can still be prefilled
+            // from Workassist, but remains incomplete in the database until saved.
+            $localValues = $checkingWorkassistApproval
+                ? $savedSystemValues
+                : array_filter(
+                    $savedSystemValues,
+                    fn ($value) => $this->hasValue($value)
+                );
+
+            $profileValues = array_replace($profileValues, $localValues);
+
+            if (! $checkingWorkassistApproval) {
+                // Job title is derived from the selected ATS job, not user input.
+                $profileValues['job_title'] = $job->job_title;
+            }
+
+            if (! empty($incomingTrackerValues)) {
+                $profileValues = array_replace(
+                    $profileValues,
+                    $this->validateWorkassistTrackerValues(
+                        $incomingTrackerValues,
+                        $trackerFields
+                    )
+                );
+            }
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -394,7 +461,7 @@ class CandidateJobTrackerService
                 'value' => $value,
                 'is_required' => true,
                 'is_filled' => $isFilled,
-                'is_editable' => $canEditProfile
+                'is_editable' => ($canEditProfile || $isWorkassist)
                     && $key !== 'job_title',
             ];
 
@@ -440,6 +507,20 @@ class CandidateJobTrackerService
         );
 
         $canSubmit = empty($missingFields);
+
+        if ($isWorkassist && ! $savingWorkassistTracker) {
+            // Search and preview must not report ready merely because the
+            // unsaved Workassist prefill happens to have every required value.
+            $savedTrackerComplete = $sameCompanyRecord
+                && collect($trackerFields)->every(
+                    fn ($key) => $this->hasValue($savedSystemValues[$key] ?? null)
+                )
+                && collect($manualFields)->every(
+                    fn ($key) => $this->hasValue($savedManualValues[$key] ?? null)
+                );
+
+            $canSubmit = $canSubmit && $savedTrackerComplete;
+        }
 
         $response = [
 
@@ -501,7 +582,11 @@ class CandidateJobTrackerService
 
             'message' => $canSubmit
                 ? 'All required tracker fields are complete.'
-                : 'Please complete all required tracker fields before sending the CV for approval.',
+                : (
+                    $isWorkassist && empty($missingFields)
+                        ? 'Please save the Workassist candidate tracker before sending the CV for approval.'
+                        : 'Please complete all required tracker fields before sending the CV for approval.'
+                ),
         ];
 
         return [
@@ -1385,6 +1470,88 @@ class CandidateJobTrackerService
 
     /*
     |--------------------------------------------------------------------------
+    | Validate Workassist Job-Specific System Values
+    |--------------------------------------------------------------------------
+    |
+    | These values are only persisted in ats_candidate_job_trackers.
+    | Do not apply ATS candidate uniqueness rules or update candidate profiles.
+    |
+    */
+
+    private function validateWorkassistTrackerValues(
+        array $values,
+        array $allowedFields
+    ): array {
+        $fieldRules = [
+            'full_name' => 'nullable|string|max:150',
+            'email' => 'nullable|email:rfc|max:255',
+            'mobile_number' => 'nullable|string|digits:10',
+            'gender' => 'nullable|string|max:50',
+            'date_of_birth' => 'nullable|date|before:today',
+            'current_location' => 'nullable|string|max:255',
+            'notice_period' => 'nullable|string|max:100',
+            'current_ctc' => 'nullable|numeric|min:0',
+            'current_company' => 'nullable|string|max:255',
+            'current_job_title' => 'nullable|string|max:255',
+            'total_experience' => 'nullable|numeric|min:0',
+            'relevant_experience' => 'nullable|numeric|min:0',
+            'expected_ctc' => 'nullable|numeric|min:0',
+            'variable_pay' => 'nullable|numeric|min:0',
+            'preferred_location' => 'nullable|string|max:255',
+            'highest_education' => 'nullable|string|max:255',
+            'reason_for_job_change' => 'nullable|string|max:5000',
+            'skills' => 'nullable|array',
+            'last_3_years_rating' => 'nullable|array',
+        ];
+
+        $rules = [];
+
+        foreach ($values as $key => $value) {
+            if (! in_array($key, $allowedFields, true) || $key === 'job_title') {
+                throw ValidationException::withMessages([
+                    'tracker_values.'.$key => [
+                        $key.' is not an editable tracker field for this company.',
+                    ],
+                ]);
+            }
+
+            // prepare() has already validated the configured fields against
+            // the database tracker master. New text fields remain supported.
+            $rules['tracker_values.'.$key] =
+                $fieldRules[$key] ?? 'nullable|string|max:5000';
+
+            if (is_string($value)) {
+                $values[$key] = trim($value);
+                if ($values[$key] === '') {
+                    $values[$key] = null;
+                }
+            }
+        }
+
+        if (array_key_exists('skills', $values)) {
+            $rules['tracker_values.skills.*'] =
+                'required|string|max:100|distinct:ignore_case';
+        }
+
+        if (array_key_exists('last_3_years_rating', $values)) {
+            $rules['tracker_values.last_3_years_rating.*'] =
+                'required|array:year,rating';
+
+            $rules['tracker_values.last_3_years_rating.*.year'] =
+                'required|integer|min:1900|max:'.now()->year.'|distinct';
+
+            $rules['tracker_values.last_3_years_rating.*.rating'] =
+                'required|string|max:100';
+        }
+
+        return Validator::make(
+            ['tracker_values' => $values],
+            $rules
+        )->validate()['tracker_values'] ?? [];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Validate Manual Values
     |--------------------------------------------------------------------------
     */
@@ -1452,10 +1619,15 @@ class CandidateJobTrackerService
         $candidateName =
             $response['candidate_name'] ?? 'Candidate';
 
+        $isWorkassist =
+            ($response['candidate_source'] ?? null) === 'workassist_candidate';
+
         $errors = [
             'tracker_fields' => [
                 $candidateName
-                .': Please complete the required tracker fields before sending for CV approval. Missing fields: '
+                .($isWorkassist
+                    ? ': Please complete and save the required Workassist candidate tracker fields before sending for CV approval. Missing saved fields: '
+                    : ': Please complete the required tracker fields before sending for CV approval. Missing fields: ')
                 .$labels.'.',
             ],
         ];
@@ -1465,7 +1637,9 @@ class CandidateJobTrackerService
         ) {
             $errors['tracker_values.'.$field['key']] = [
                 $field['label']
-                .' is required. Please update the candidate profile.',
+                .($isWorkassist
+                    ? ' is required. Please fill and save the value in the ATS job tracker.'
+                    : ' is required. Please update the candidate profile.'),
             ];
         }
 
