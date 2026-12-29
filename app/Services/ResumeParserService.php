@@ -325,6 +325,10 @@ class ResumeParserService
                 ),
         ];
 
+        // Phase 2: enrich existing response fields using explicit resume evidence.
+        $parsedData = (new \App\Services\ResumeCapture\ResumeProfileEnricher())
+            ->enrich($resumeText, $parsedData);
+
         return array_merge(
             [
                 'accuracy_matched' =>
@@ -1463,22 +1467,21 @@ class ResumeParserService
             elseif (empty($unique[$key]['description']) && !empty($row['description'])) $unique[$key]['description']=$row['description'];
         }
         // Existing parsers take precedence. Date-first resumes are a fallback.
-      if (!$unique) {
+        if (!$unique) {
+            $dateFirst = $this->validateEmploymentDates(
+                $this->extractDateFirstEmployment($text)
+            );
 
-    $dateFirst = $this->validateEmploymentDates(
-        $this->extractDateFirstEmployment($text)
-    );
+            if ($dateFirst !== []) {
+                return $dateFirst;
+            }
 
-    if ($dateFirst !== []) {
-        return $dateFirst;
-    }
-
-    // Phase 1: explicit employer/designation/date fallback.
-    return $this->validateEmploymentDates(
-        (new \App\Services\ResumeCapture\ResumeCaptureService())
-            ->captureEmployment($text)
-    );
-}
+            // Phase 1: explicit employer/designation/date fallback.
+            return $this->validateEmploymentDates(
+                (new \App\Services\ResumeCapture\ResumeCaptureService())
+                    ->captureEmployment($text)
+            );
+        }
         return $this->validateEmploymentDates(array_values($unique));
     }
 
