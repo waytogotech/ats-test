@@ -1463,7 +1463,22 @@ class ResumeParserService
             elseif (empty($unique[$key]['description']) && !empty($row['description'])) $unique[$key]['description']=$row['description'];
         }
         // Existing parsers take precedence. Date-first resumes are a fallback.
-        if (!$unique) return $this->validateEmploymentDates($this->extractDateFirstEmployment($text));
+      if (!$unique) {
+
+    $dateFirst = $this->validateEmploymentDates(
+        $this->extractDateFirstEmployment($text)
+    );
+
+    if ($dateFirst !== []) {
+        return $dateFirst;
+    }
+
+    // Phase 1: explicit employer/designation/date fallback.
+    return $this->validateEmploymentDates(
+        (new \App\Services\ResumeCapture\ResumeCaptureService())
+            ->captureEmployment($text)
+    );
+}
         return $this->validateEmploymentDates(array_values($unique));
     }
 
