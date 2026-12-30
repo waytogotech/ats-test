@@ -2,10 +2,13 @@
 
 namespace App\Services\Candidates;
 
+use App\Models\Approval\AtsEmailPrefillRequestItem;
 use App\Models\Candidates\AtsCandidateJobTracker;
 use App\Models\Candidates\Candidate;
+use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Candidates\CandidateProfessionalDetail;
 use App\Models\Candidates\CandidateSkill;
+use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\Job\JobBasicDetail;
 use App\Models\User;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
@@ -16,7 +19,6 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
-use App\Models\Candidates\CandidatePipelineMapping;
 
 class CandidateJobTrackerService
 {
@@ -179,14 +181,34 @@ class CandidateJobTrackerService
             $record = $state['record']
                 ?? new AtsCandidateJobTracker;
 
+            $trackerValuesToSave = $response['tracker_values'];
+            $manualValuesToSave = $response['manual_values'];
+
+            // Keep email-selected fields outside the current CV configuration.
+            if (
+                $isWorkassist
+                && $record->exists
+                && (int) $record->company_id === (int) $response['company_id']
+            ) {
+                $trackerValuesToSave = array_replace(
+                    $record->tracker_values ?? [],
+                    $trackerValuesToSave
+                );
+
+                $manualValuesToSave = array_replace(
+                    $record->manual_values ?? [],
+                    $manualValuesToSave
+                );
+            }
+
             $record->fill(array_merge(
                 $state['identity'],
                 [
                     'company_id' => $response['company_id'],
 
-                    'tracker_values' => $response['tracker_values'],
+                    'tracker_values' => $trackerValuesToSave,
 
-                    'manual_values' => $response['manual_values'] ?: null,
+                    'manual_values' => $manualValuesToSave ?: null,
 
                     'updated_by' => $actor->id,
                 ]
@@ -714,129 +736,366 @@ class CandidateJobTrackerService
             'candidate_key' => $candidateKey,
         ];
     }
-    public function canFillMissingEmailPrefillProfile(
-    User $actor,
-    CandidatePipelineMapping $mapping
-): bool {
-    $candidate = $mapping->candidate;
 
-    return $mapping->candidate_source === 'ats_candidate'
-        && $candidate !== null
-        && (int) $actor->organization_id > 0
-        && (int) $candidate->organization_id === (int) $actor->organization_id
-        && (
-            (int) $candidate->created_by === (int) $actor->id
-            || (int) $actor->id === 1
-            || $actor->hasRole('super-admin')
-        );
-}
+    /**
+     * Only call with a pipeline mapping already scoped by the caller.
+     * Weak keys avoid re-fetching the same profile during one operation.
+     */
+    public function getWorkassistEmailProfile(
+        CandidatePipelineMapping $mapping
+    ): array {
+        if (
+            $mapping->candidate_source !== 'workassist_candidate'
+            || (int) $mapping->external_candidate_id < 1
+            || $mapping->candidate_id !== null
+            || (int) $mapping->pipeline?->organization_id < 1
+        ) {
+            throw ValidationException::withMessages([
+                'candidate_source' => 'Invalid Workassist candidate mapping.',
+            ]);
+        }
 
-public function fillMissingEmailPrefillProfile(
-    User $actor,
-    CandidatePipelineMapping $mapping,
-    array $selectedFields,
-    array $trackerValues
-): void {
-    if ($trackerValues === []) {
-        return;
+        static $profiles = null;
+        $profiles ??= new \WeakMap;
+
+        if (! isset($profiles[$mapping])) {
+            $profiles[$mapping] = $this->fetchWorkassistCandidate(
+                (int) $mapping->external_candidate_id
+            );
+        }
+
+        return $profiles[$mapping];
     }
 
-    if (
-        $mapping->candidate_source !== 'ats_candidate'
-        || ! $mapping->candidate_id
-    ) {
-        throw ValidationException::withMessages([
-            'tracker_values' => [
-                'Only ATS candidate profiles can be updated from email prefill.',
-            ],
-        ]);
+    public function getWorkassistEmailTrackerValues(
+        CandidatePipelineMapping $mapping
+    ): array {
+        $mapping->loadMissing(['job.companyDetail.company', 'pipeline']);
+
+        $job = $mapping->job;
+        $company = $job?->companyDetail?->company;
+
+        if (! $job || ! $company) {
+            throw ValidationException::withMessages([
+                'company_id' => 'Company details not found for this job.',
+            ]);
+        }
+
+        $profile = $this->getWorkassistEmailProfile($mapping);
+        $values = $this->resolveWorkassistValues(
+            (int) $mapping->external_candidate_id,
+            $job,
+            $profile
+        );
+
+        // The actual Workassist response can expose current_location directly.
+        if (! $this->hasValue($values['current_location'] ?? null)) {
+            $values['current_location'] = $this->entityValue(
+                data_get($profile, 'current_location')
+            );
+        }
+
+        $record = AtsCandidateJobTracker::query()
+            ->where('organization_id', $mapping->pipeline->organization_id)
+            ->where('job_id', $mapping->job_id)
+            ->where('company_id', $company->id)
+            ->where('candidate_source', 'workassist_candidate')
+            ->where('candidate_key', 'wa:'.$mapping->external_candidate_id)
+            ->first();
+
+        $savedSystem = array_filter(
+            array_intersect_key(
+                $record?->tracker_values ?? [],
+                BulkEmailApprovalTrackerService::AUTO_FIELDS
+                    + BulkEmailApprovalTrackerService::OPTIONAL_FIELDS
+            ),
+            fn ($value) => $this->hasValue($value)
+        );
+
+        $savedManual = array_intersect_key(
+            $record?->manual_values ?? [],
+            BulkEmailApprovalTrackerService::MANUAL_FIELDS
+        );
+
+        $values = array_replace($values, $savedSystem, $savedManual);
+        $values['job_title'] = $job->job_title;
+
+        foreach ($values as $key => $value) {
+            if (! $this->hasValue($value)) {
+                $values[$key] = null;
+            }
+        }
+
+        return $values;
     }
 
-    DB::transaction(function () use (
-        $actor,
-        $mapping,
-        $selectedFields,
-        $trackerValues
-    ) {
-        $candidate = Candidate::query()
-            ->where('organization_id', $actor->organization_id)
-            ->whereKey($mapping->candidate_id)
-            ->lockForUpdate()
-            ->firstOrFail();
-
-        $mapping->setRelation(
-            'candidate',
-            $candidate->load([
-                'professionalDetail',
-                'skills',
-            ])
-        );
+    /**
+     * Missing email-specific system values are ATS-local only.
+     * CV-required fields retain their existing saved-tracker validation.
+     */
+    public function saveWorkassistEmailTracker(
+        User $actor,
+        CandidatePipelineMapping $mapping,
+        array $selectedFields,
+        array $trackerValues
+    ): void {
+        if ($trackerValues === []) {
+            return;
+        }
 
         if (
-            ! $this->canFillMissingEmailPrefillProfile(
+            $mapping->candidate_source !== 'workassist_candidate'
+            || ! $this->canFillMissingEmailPrefillProfile($actor, $mapping)
+        ) {
+            throw ValidationException::withMessages([
+                'tracker_values' => 'You are not authorized to edit this Workassist tracker.',
+            ]);
+        }
+
+        DB::transaction(function () use (
+            $actor, $mapping, $selectedFields, $trackerValues
+        ) {
+            // Serialize with the existing CV tracker writer.
+            $job = JobBasicDetail::query()
+                ->whereKey($mapping->job_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $job->load('companyDetail.company');
+            $company = $job->companyDetail?->company;
+
+            if (! $company) {
+                throw ValidationException::withMessages([
+                    'company_id' => 'Company details not found.',
+                ]);
+            }
+
+            $mapping->setRelation('job', $job);
+
+            $identity = $this->normalizeIdentity($job, $actor, [
+                'job_source' => $mapping->job_source,
+                'external_job_id' => $mapping->external_job_id,
+                'candidate_source' => 'workassist_candidate',
+                'candidate_id' => null,
+                'external_candidate_id' => $mapping->external_candidate_id,
+            ]);
+
+            $record = AtsCandidateJobTracker::query()
+                ->where('organization_id', $identity['organization_id'])
+                ->where('job_id', $identity['job_id'])
+                ->where('candidate_key', $identity['candidate_key'])
+                ->lockForUpdate()
+                ->first();
+
+            $tracker = app(BulkEmailApprovalTrackerService::class);
+            $selectedFields = $tracker->normalizeSelectedFields($selectedFields);
+
+            $review = $tracker->buildCandidateReview($mapping, $selectedFields, []);
+
+            $allowedFields = collect($tracker->fieldMaster())
+                ->where('source', 'database')
+                ->pluck('key')
+                ->diff(['job_title'])
+                ->intersect($selectedFields)
+                ->intersect($review['missing_fields'])
+                ->values()
+                ->all();
+
+            $validated = $this->validateWorkassistTrackerValues(
+                $trackerValues,
+                $allowedFields
+            );
+
+            foreach ($validated as $key => $value) {
+                if (! $this->hasValue($value)) {
+                    throw ValidationException::withMessages([
+                        'tracker_values.'.$key => 'Please enter a valid value for this missing field.',
+                    ]);
+                }
+            }
+
+            $sameCompany = $record
+                && (int) $record->company_id === (int) $company->id;
+
+            $oldSystem = $sameCompany ? ($record->tracker_values ?? []) : [];
+            $oldManual = $sameCompany ? $record->manual_values : null;
+            $record ??= new AtsCandidateJobTracker;
+
+            $record->fill(array_merge($identity, [
+                'company_id' => $company->id,
+                'tracker_values' => array_replace($oldSystem, $validated),
+                'manual_values' => $oldManual,
+                'updated_by' => $actor->id,
+            ]));
+
+            if (! $record->exists) {
+                $record->created_by = $actor->id;
+            }
+
+            if (! $record->save()) {
+                throw ValidationException::withMessages([
+                    'tracker_values' => 'Unable to save Workassist email tracker.',
+                ]);
+            }
+        }, 3);
+    }
+
+    public function canFillMissingEmailPrefillProfile(
+        User $actor,
+        CandidatePipelineMapping $mapping
+    ): bool {
+        if ($mapping->candidate_source === 'workassist_candidate') {
+            if (
+                (int) $actor->organization_id < 1
+                || (int) $mapping->pipeline?->organization_id !== (int) $actor->organization_id
+                || (int) $mapping->external_candidate_id < 1
+                || $mapping->candidate_id !== null
+            ) {
+                return false;
+            }
+
+            return AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
                 $actor,
-                $mapping
-            )
+                (int) $mapping->job_id
+            ) || AtsEmailPrefillRequestItem::query()
+                ->where('candidate_pipeline_mapping_id', $mapping->id)
+                ->where('sourced_by', $actor->id)
+                ->whereNotNull('requested_at')
+                ->whereHas('request', function ($query) use ($actor, $mapping) {
+                    $query->where('organization_id', $actor->organization_id)
+                        ->where('job_id', $mapping->job_id)
+                        ->where('status', 'open');
+                })
+                ->exists();
+        }
+
+        $candidate = $mapping->candidate;
+
+        return $mapping->candidate_source === 'ats_candidate'
+            && $candidate !== null
+            && (int) $actor->organization_id > 0
+            && (int) $candidate->organization_id === (int) $actor->organization_id
+            && (
+                (int) $candidate->created_by === (int) $actor->id
+                || (int) $actor->id === 1
+                || $actor->hasRole('super-admin')
+            );
+    }
+
+    public function fillMissingEmailPrefillProfile(
+        User $actor,
+        CandidatePipelineMapping $mapping,
+        array $selectedFields,
+        array $trackerValues
+    ): void {
+        if ($trackerValues === []) {
+            return;
+        }
+
+        if ($mapping->candidate_source === 'workassist_candidate') {
+            $this->saveWorkassistEmailTracker(
+                $actor, $mapping, $selectedFields, $trackerValues
+            );
+
+            return;
+        }
+
+        if (
+            $mapping->candidate_source !== 'ats_candidate'
+            || ! $mapping->candidate_id
         ) {
             throw ValidationException::withMessages([
                 'tracker_values' => [
-                    'You are not authorized to edit this candidate profile.',
+                    'Only ATS candidate profiles can be updated from email prefill.',
                 ],
             ]);
         }
 
-        $tracker = app(
-            BulkEmailApprovalTrackerService::class
-        );
-
-        $review = $tracker->buildCandidateReview(
+        DB::transaction(function () use (
+            $actor,
             $mapping,
             $selectedFields,
-            []
-        );
-
-        $allowedMissingFields = collect($tracker->fieldMaster())
-            ->where('source', 'database')
-            ->pluck('key')
-            ->diff(['job_title'])
-            ->intersect($selectedFields)
-            ->intersect($review['missing_fields'])
-            ->values()
-            ->all();
-
-        foreach ($trackerValues as $key => $value) {
-
-            if (! in_array($key, $allowedMissingFields, true)) {
-                throw ValidationException::withMessages([
-                    'tracker_values.'.$key => [
-                        'This field is not selected, is not a candidate profile field, or is already filled. Please refresh the prefill details.',
-                    ],
-                ]);
-            }
-
-            if (! $this->hasValue($value)) {
-                throw ValidationException::withMessages([
-                    'tracker_values.'.$key => [
-                        'Please enter a valid value for this missing field.',
-                    ],
-                ]);
-            }
-        }
-
-        $this->updateCandidateProfile(
-            [
-                'organization_id' => (int) $actor->organization_id,
-                'candidate_source' => 'ats_candidate',
-                'candidate_id' => (int) $candidate->id,
-                'job_id' => (int) $mapping->job_id,
-            ],
-            $actor,
-            $allowedMissingFields,
             $trackerValues
-        );
+        ) {
+            $candidate = Candidate::query()
+                ->where('organization_id', $actor->organization_id)
+                ->whereKey($mapping->candidate_id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-    }, 3);
-}
+            $mapping->setRelation(
+                'candidate',
+                $candidate->load([
+                    'professionalDetail',
+                    'skills',
+                ])
+            );
+
+            if (
+                ! $this->canFillMissingEmailPrefillProfile(
+                    $actor,
+                    $mapping
+                )
+            ) {
+                throw ValidationException::withMessages([
+                    'tracker_values' => [
+                        'You are not authorized to edit this candidate profile.',
+                    ],
+                ]);
+            }
+
+            $tracker = app(
+                BulkEmailApprovalTrackerService::class
+            );
+
+            $review = $tracker->buildCandidateReview(
+                $mapping,
+                $selectedFields,
+                []
+            );
+
+            $allowedMissingFields = collect($tracker->fieldMaster())
+                ->where('source', 'database')
+                ->pluck('key')
+                ->diff(['job_title'])
+                ->intersect($selectedFields)
+                ->intersect($review['missing_fields'])
+                ->values()
+                ->all();
+
+            foreach ($trackerValues as $key => $value) {
+
+                if (! in_array($key, $allowedMissingFields, true)) {
+                    throw ValidationException::withMessages([
+                        'tracker_values.'.$key => [
+                            'This field is not selected, is not a candidate profile field, or is already filled. Please refresh the prefill details.',
+                        ],
+                    ]);
+                }
+
+                if (! $this->hasValue($value)) {
+                    throw ValidationException::withMessages([
+                        'tracker_values.'.$key => [
+                            'Please enter a valid value for this missing field.',
+                        ],
+                    ]);
+                }
+            }
+
+            $this->updateCandidateProfile(
+                [
+                    'organization_id' => (int) $actor->organization_id,
+                    'candidate_source' => 'ats_candidate',
+                    'candidate_id' => (int) $candidate->id,
+                    'job_id' => (int) $mapping->job_id,
+                ],
+                $actor,
+                $allowedMissingFields,
+                $trackerValues
+            );
+
+        }, 3);
+    }
 
     /*
     |--------------------------------------------------------------------------
@@ -1345,9 +1604,10 @@ public function fillMissingEmailPrefillProfile(
 
     private function resolveWorkassistValues(
         int $candidateId,
-        JobBasicDetail $job
+        JobBasicDetail $job,
+        ?array $candidate = null
     ): array {
-        $candidate = $this->fetchWorkassistCandidate(
+        $candidate = $candidate ?? $this->fetchWorkassistCandidate(
             $candidateId
         );
 

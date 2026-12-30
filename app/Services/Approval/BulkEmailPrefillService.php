@@ -90,7 +90,9 @@ class BulkEmailPrefillService
         return [
             'candidate_pipeline_mapping_id' => (int) $mapping->id,
 
-            'full_name' => $mapping->candidate?->full_name,
+            'full_name' => $mapping->candidate_source === 'workassist_candidate'
+                ? ($review['tracker']['full_name'] ?? null)
+                : $mapping->candidate?->full_name,
 
             'tracker' => $review['tracker'],
 

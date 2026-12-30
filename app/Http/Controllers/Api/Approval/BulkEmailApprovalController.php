@@ -24,6 +24,7 @@ use App\Services\Approval\BulkEmailApprovalDeliveryService;
 use App\Services\Approval\BulkEmailApprovalManualResponseService;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
 use App\Services\Approval\BulkEmailPrefillService;
+use App\Services\Approval\WorkassistEmailResumeService;
 use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
@@ -34,6 +35,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -606,6 +608,35 @@ class BulkEmailApprovalController extends Controller
                     || (int) $stage->id !== $targetStageId
                 ) {
                     return null;
+                }
+
+                if ($mapping->candidate_source === 'workassist_candidate') {
+                    try {
+                        $values = app(CandidateJobTrackerService::class)
+                            ->getWorkassistEmailTrackerValues($mapping);
+                        $profileError = null;
+                    } catch (ValidationException $e) {
+                        $values = [];
+                        $profileError = collect($e->errors())->flatten()->first();
+                    }
+
+                    return [
+                        'candidate_pipeline_mapping_id' => (int) $mapping->id,
+                        'candidate_source' => 'workassist_candidate',
+                        'candidate_id' => null,
+                        'external_candidate_id' => (int) $mapping->external_candidate_id,
+                        'full_name' => $values['full_name'] ?? null,
+                        'current_job_title' => $values['current_job_title'] ?? null,
+                        'current_company' => $values['current_company'] ?? null,
+                        'current_ctc' => $values['current_ctc'] ?? null,
+                        'expected_ctc' => $values['expected_ctc'] ?? null,
+                        'profile_error' => $profileError,
+                        'sourced_by' => $this->resolveSourcingRecruiter($mapping),
+                        'cv_status' => 'Eligible',
+                        'prefill_request_id' => null,
+                        'prefill_status' => 'not_requested',
+                        'is_email_approval_eligible' => true,
+                    ];
                 }
 
                 $candidate = $mapping->candidate;
@@ -2586,7 +2617,14 @@ class BulkEmailApprovalController extends Controller
                         ?? $snapshot['mobile_number']
                         ?? null,
 
-                    'resume_url' => $item->resume_url,
+                    'resume_url' => $item->candidate_source === 'workassist_candidate'
+                        ? ($item->resume_url
+                            ? action([self::class, 'show'], [
+                                'id' => $batch->id,
+                                'resume_item_id' => $item->id,
+                            ])
+                            : null)
+                        : $item->resume_url,
 
                     'tracker_data' => $snapshot,
                 ],
@@ -2878,6 +2916,28 @@ class BulkEmailApprovalController extends Controller
 
     public function show(Request $request, int $id)
     {
+        // Optional file response on the existing authenticated batch route.
+        // Requests without this parameter retain the original JSON response.
+        if (array_key_exists('resume_item_id', $request->query())) {
+            $resumeValidator = Validator::make($request->query(), [
+                'resume_item_id' => 'required|integer|min:1',
+            ]);
+
+            if ($resumeValidator->fails()) {
+                return $this->responseData(
+                    422,
+                    $resumeValidator->errors()->first(),
+                    $resumeValidator->errors()
+                );
+            }
+
+            return $this->viewBatchItemResume(
+                $request,
+                $id,
+                (int) $resumeValidator->validated()['resume_item_id']
+            );
+        }
+
         $validator = $this->batchListingFilterValidator($request);
 
         if ($validator->fails()) {
@@ -3251,6 +3311,11 @@ class BulkEmailApprovalController extends Controller
         CandidatePipelineMapping $mapping
     ): string {
 
+        if ($mapping->candidate_source === 'workassist_candidate') {
+            return app(WorkassistEmailResumeService::class)
+                ->prepare($mapping);
+        }
+
         if ($mapping->candidate_source !== 'ats_candidate') {
 
             throw ValidationException::withMessages([
@@ -3358,11 +3423,46 @@ class BulkEmailApprovalController extends Controller
     }
 
     /**
-     * Read-only tracker prefill (GET query parameters or existing POST JSON).
-     * No approval batch creation, pipeline movement or email dispatch.
+     * The existing preview route is read-only unless a POST explicitly
+     * requests a tracker save. No approval batch or email is created here.
      */
     public function trackerPreview(Request $request)
     {
+        if (! $request->boolean('save_tracker_values')) {
+            return $this->buildTrackerPreviewResponse($request);
+        }
+
+        if (! $request->isMethod('POST')) {
+            return $this->responseData(
+                422,
+                'Tracker values can only be saved using POST.'
+            );
+        }
+
+        try {
+            return DB::transaction(function () use ($request) {
+                $response = $this->buildTrackerPreviewResponse($request, true);
+
+                // Roll back every tracker edit if preview validation fails.
+                if ($response->getStatusCode() >= 400) {
+                    throw new HttpResponseException(
+                        $response
+                    );
+                }
+
+                return $response;
+            }, 3);
+        } catch (HttpResponseException $e) {
+            return $e->getResponse();
+        } catch (AuthorizationException $e) {
+            return $this->responseData(403, $e->getMessage());
+        }
+    }
+
+    protected function buildTrackerPreviewResponse(
+        Request $request,
+        bool $saveTrackerValues = false
+    ) {
         $user = $request->user();
 
         // GET query strings cannot carry an empty array directly.
@@ -3418,6 +3518,17 @@ class BulkEmailApprovalController extends Controller
                 $request->input('selected_fields')
             );
 
+            $trackerValues = [];
+            if ($saveTrackerValues) {
+                $saveData = Validator::make($request->all(), [
+                    'save_tracker_values' => 'required|boolean|accepted',
+                    'selected_fields' => 'required|array|min:1|max:32',
+                    'tracker_values' => 'required|array|min:1|max:100',
+                    'tracker_values.*' => 'required|array|min:1|max:32',
+                ])->validate();
+                $trackerValues = $saveData['tracker_values'];
+            }
+
             $mappings = DB::transaction(function () use ($request, $user) {
                 return $this->validateSelectedMappings(
                     $user,
@@ -3444,6 +3555,19 @@ class BulkEmailApprovalController extends Controller
             $jobSnapshot = $tracker->buildJobSnapshot($first);
             $manualValues = $request->input('manual_values', []) ?? [];
             $prefillItems = $this->openPrefillItems($user, $mappings->pluck('id'), (int) $request->pipeline_stage_id);
+
+            if ($saveTrackerValues) {
+                $this->saveDirectEmailTrackerValues(
+                    $user,
+                    $mappings,
+                    $selectedFields,
+                    $trackerValues,
+                    $manualValues,
+                    $prefillItems,
+                    $canSendEmailApproval
+                );
+            }
+
             $partialPreparation = config(
                 'bulk_email_approval.partial_prefill_enabled',
                 false
@@ -3853,6 +3977,12 @@ class BulkEmailApprovalController extends Controller
 
         $row['candidate_id'] = (int) $mapping->candidate_id;
 
+        if ($mapping->candidate_source === 'workassist_candidate') {
+            $row['candidate_id'] = null;
+            $row['candidate_source'] = 'workassist_candidate';
+            $row['external_candidate_id'] = (int) $mapping->external_candidate_id;
+        }
+
         $row['recruiter'] =
             $this->resolveSourcingRecruiter($mapping);
 
@@ -3890,6 +4020,24 @@ class BulkEmailApprovalController extends Controller
                     ->intersect($openRequestFields)
                     ->values()
                     ->all();
+        }
+
+        // Direct approval: only an authorized sender can fill missing WA fields.
+        if (
+            $mapping->candidate_source === 'workassist_candidate'
+            && $item === null
+            && $actor !== null
+            && $canManagePrefill
+            && app(CandidateJobTrackerService::class)
+                ->canFillMissingEmailPrefillProfile($actor, $mapping)
+        ) {
+            $row['editable_system_fields'] = collect($row['missing_fields'])
+                ->where('source', 'database')
+                ->pluck('key')
+                ->diff(['job_title'])
+                ->intersect($fields)
+                ->values()
+                ->all();
         }
 
         return $row;
@@ -4849,6 +4997,96 @@ class BulkEmailApprovalController extends Controller
         }
     }
 
+    protected function viewBatchItemResume(
+        Request $request,
+        int $batchId,
+        int $batchItemId
+    ) {
+        $user = $request->user();
+        $creatorIds = $this->batchListingCreatorIds($user);
+
+        $items = AtsEmailApprovalBatchItem::query()
+            ->where('batch_id', $batchId)
+            ->where('candidate_source', 'workassist_candidate')
+            ->whereIn('batch_id', $this->batchListingQuery(
+                $user, $creatorIds, true
+            )->select('id'));
+
+        $this->scopeBatchListingItems($items, $user, $creatorIds, true);
+
+        $item = $items->with('batch')->findOrFail($batchItemId);
+
+        try {
+            return app(WorkassistEmailResumeService::class)
+                ->responseForItem($item, (int) $item->batch->organization_id);
+        } catch (ValidationException $e) {
+            abort(404, 'Candidate resume not found.');
+        }
+    }
+
+    /**
+     * Direct-email edits use the same preview endpoint and are authorized
+     * against the validated pipeline mappings. Open prefill requests must
+     * continue to use their existing item-save endpoint.
+     */
+    protected function saveDirectEmailTrackerValues(
+        User $user,
+        $mappings,
+        array $selectedFields,
+        array $trackerValues,
+        array $manualValues,
+        $prefillItems,
+        bool $canSendEmailApproval
+    ): void {
+        if (! $canSendEmailApproval) {
+            throw new AuthorizationException(
+                'You are not authorized to send email approval for this job.'
+            );
+        }
+
+        $mappingById = $mappings->keyBy('id');
+        $service = app(CandidateJobTrackerService::class);
+        $prefillService = app(BulkEmailPrefillService::class);
+
+        foreach ($trackerValues as $mappingId => $values) {
+            $id = (int) $mappingId;
+
+            if ($id < 1 || (string) $id !== (string) $mappingId
+                || ! $mappingById->has($id)) {
+                throw ValidationException::withMessages([
+                    'tracker_values' => 'Tracker values must be keyed by a selected candidate pipeline mapping ID.',
+                ]);
+            }
+
+            $mapping = $mappingById->get($id);
+
+            if ($prefillItems->has($id)) {
+                throw ValidationException::withMessages([
+                    'prefill_request_id' => 'Please update the existing prefill request.',
+                ]);
+            }
+
+            // Source is taken from the validated DB mapping, not the request.
+            // Existing ATS direct-preview/profile editing rules stay unchanged.
+            if ($mapping->candidate_source !== 'workassist_candidate') {
+                throw ValidationException::withMessages([
+                    'tracker_values.'.$id => 'Use the existing ATS candidate profile editor for this candidate.',
+                ]);
+            }
+
+            $prefillService->validateManualValues(
+                $manualValues[$id] ?? [],
+                $selectedFields
+            );
+
+            // The service only persists permitted missing fields in the ATS
+            // job tracker, never a Workassist candidate profile.
+            $service->saveWorkassistEmailTracker(
+                $user, $mapping, $selectedFields, $values
+            );
+        }
+    }
+
     public function store(Request $request)
     {
         $user = $request->user();
@@ -5312,6 +5550,7 @@ class BulkEmailApprovalController extends Controller
                 */
                 $validationErrors = [];
                 $validatedResumeUrls = [];
+                $validatedWorkassistSnapshots = [];
 
                 foreach ($mappings as $mapping) {
 
@@ -5325,6 +5564,15 @@ class BulkEmailApprovalController extends Controller
                         $selectedFields,
                         $manualValues[$mappingId] ?? []
                     );
+
+                    if ($mapping->candidate_source === 'workassist_candidate') {
+                        $candidateName = $review['tracker']['full_name'] ?? $candidateName;
+                        // Preserve the original always-present job title in final snapshot.
+                        $validatedWorkassistSnapshots[$mappingId] = array_merge(
+                            ['job_title' => $mapping->job?->job_title],
+                            $review['tracker']
+                        );
+                    }
 
                     foreach ($review['field_errors'] as $key => $message) {
                         $validationErrors["candidates.{$mappingId}.{$key}"] =
@@ -5417,11 +5665,12 @@ class BulkEmailApprovalController extends Controller
 
                         'resume_url' => $resumeUrl,
 
-                        'tracker_snapshot' => $tracker->buildCandidateSnapshot(
-                            $mapping,
-                            $selectedFields,
-                            $manualValues[$mapping->id] ?? []
-                        ),
+                        'tracker_snapshot' => $validatedWorkassistSnapshots[(int) $mapping->id]
+                            ?? $tracker->buildCandidateSnapshot(
+                                $mapping,
+                                $selectedFields,
+                                $manualValues[$mapping->id] ?? []
+                            ),
 
                         'approved_count' => 0,
                         'rejected_count' => 0,

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Approval\AtsEmailApprovalBatchRecipient;
 use App\Services\Approval\BulkEmailApprovalService;
+use App\Services\Approval\WorkassistEmailResumeService;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -388,6 +389,18 @@ $item = $this->resolveItem(
     $itemId,
     $link['batch_item_ids']
 );
+
+        if ($item->candidate_source === 'workassist_candidate') {
+            try {
+                return app(WorkassistEmailResumeService::class)->responseForItem(
+                    $item,
+                    (int) $recipient->batch->organization_id,
+                    $this->securityHeaders()
+                );
+            } catch (ValidationException $e) {
+                abort(404, 'Candidate resume not found.');
+            }
+        }
 
         if (
             ! $item->resume_url

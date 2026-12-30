@@ -3,6 +3,7 @@
 namespace App\Services\Approval;
 
 use App\Models\Candidates\CandidatePipelineMapping;
+use App\Services\Candidates\CandidateJobTrackerService;
 use Illuminate\Validation\ValidationException;
 
 class BulkEmailApprovalTrackerService
@@ -237,6 +238,12 @@ class BulkEmailApprovalTrackerService
         array $manualValues = []
     ): array {
 
+        if ($mapping->candidate_source === 'workassist_candidate') {
+            return $this->buildWorkassistCandidateSnapshot(
+                $mapping, $selectedFields, $manualValues
+            );
+        }
+
         if ($mapping->candidate_source !== 'ats_candidate') {
             throw ValidationException::withMessages([
                 'candidate_source' => 'Tracker is not configured for this candidate source.',
@@ -363,6 +370,68 @@ class BulkEmailApprovalTrackerService
 
         foreach ($selectedFields as $field) {
             $snapshot[$field] = $values[$field] ?? null;
+        }
+
+        return $snapshot;
+    }
+
+    protected function buildWorkassistCandidateSnapshot(
+        CandidatePipelineMapping $mapping,
+        array $selectedFields,
+        array $manualValues = []
+    ): array {
+        $values = app(CandidateJobTrackerService::class)
+            ->getWorkassistEmailTrackerValues($mapping);
+
+        foreach ($manualValues as $key => $value) {
+            if (! array_key_exists($key, self::MANUAL_FIELDS)) {
+                throw ValidationException::withMessages([
+                    'manual_values.'.$mapping->id.'.'.$key => 'This tracker field is not editable.',
+                ]);
+            }
+
+            if ($value !== null && (! is_string($value) || mb_strlen($value) > 5000)) {
+                throw ValidationException::withMessages([
+                    $key => 'Invalid manual tracker value.',
+                ]);
+            }
+
+            $values[$key] = $value;
+        }
+
+        foreach (['total_experience', 'relevant_experience'] as $key) {
+            if (is_numeric($values[$key] ?? null)) {
+                $values[$key] = $this->formatExperience($values[$key]);
+            }
+        }
+
+        if (is_array($values['skills'] ?? null)) {
+            $values['skills'] = collect($values['skills'])
+                ->filter(fn ($value) => is_string($value) && trim($value) !== '')
+                ->unique()
+                ->implode(', ');
+        }
+
+        if (is_array($values['last_3_years_rating'] ?? null)) {
+            $values['last_3_years_rating'] = collect($values['last_3_years_rating'])
+                ->filter(fn ($rating) => is_array($rating)
+                    && isset($rating['year'], $rating['rating'])
+                    && is_scalar($rating['year']) && is_scalar($rating['rating']))
+                ->map(fn ($rating) => $rating['year'].': '.$rating['rating'])
+                ->implode('; ');
+        }
+
+        // Keep Workassist CTC values as supplied; currency/unit are not
+        // available in the provided API contract.
+        $selectedFields = $this->normalizeSelectedFields($selectedFields);
+        $snapshot = [
+            'full_name' => $values['full_name'] ?? null,
+            'job_title' => $mapping->job?->job_title,
+        ];
+
+        foreach ($selectedFields as $field) {
+            $value = $values[$field] ?? null;
+            $snapshot[$field] = is_scalar($value) ? $value : null;
         }
 
         return $snapshot;

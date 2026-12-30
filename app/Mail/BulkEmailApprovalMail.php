@@ -5,6 +5,7 @@ namespace App\Mail;
 use App\Models\Approval\AtsEmailApprovalBatch;
 use App\Models\Approval\AtsEmailApprovalBatchRecipient;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
+use App\Services\Approval\WorkassistEmailResumeService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Queue\SerializesModels;
@@ -15,17 +16,17 @@ class BulkEmailApprovalMail extends Mailable
 {
     use Queueable, SerializesModels;
 
-  public ?array $batchItemIds = null;
+    public ?array $batchItemIds = null;
 
-public function __construct(
-    public AtsEmailApprovalBatch $batch,
-    public ?AtsEmailApprovalBatchRecipient $recipient,
-    public ?string $approvalUrl,
-    public bool $readOnly = false,
-    ?array $batchItemIds = null
-) {
-    $this->batchItemIds = $batchItemIds;
-}
+    public function __construct(
+        public AtsEmailApprovalBatch $batch,
+        public ?AtsEmailApprovalBatchRecipient $recipient,
+        public ?string $approvalUrl,
+        public bool $readOnly = false,
+        ?array $batchItemIds = null
+    ) {
+        $this->batchItemIds = $batchItemIds;
+    }
 
     public function build()
     {
@@ -45,28 +46,28 @@ public function __construct(
             ->values()
             ->all();
 
-       $items = $this->batch->items;
+        $items = $this->batch->items;
 
-if ($this->batchItemIds !== null) {
+        if ($this->batchItemIds !== null) {
 
-    $selectedItemIds = collect($this->batchItemIds)
-        ->map(fn ($id) => (int) $id)
-        ->unique()
-        ->values();
+            $selectedItemIds = collect($this->batchItemIds)
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values();
 
-    $items = $items
-        ->whereIn('id', $selectedItemIds->all())
-        ->values();
+            $items = $items
+                ->whereIn('id', $selectedItemIds->all())
+                ->values();
 
-    if (
-        $selectedItemIds->isEmpty()
-        || $items->count() !== $selectedItemIds->count()
-    ) {
-        throw new RuntimeException(
-            'Invalid selected batch items for email delivery.'
-        );
-    }
-}
+            if (
+                $selectedItemIds->isEmpty()
+                || $items->count() !== $selectedItemIds->count()
+            ) {
+                throw new RuntimeException(
+                    'Invalid selected batch items for email delivery.'
+                );
+            }
+        }
 
         $jobDetails = $this->batch->job_snapshot ?? [];
 
@@ -102,18 +103,41 @@ if ($this->batchItemIds !== null) {
 
         foreach ($items as $item) {
 
+            if ($item->candidate_source === 'workassist_candidate') {
+                $resumes = app(WorkassistEmailResumeService::class);
+                $path = $resumes->pathForItem(
+                    $item,
+                    (int) $this->batch->organization_id
+                );
+
+                if (! $this->readOnly) {
+                    $resumeLinks[$item->id] = route(
+                        'bulk-email-approvals.resume',
+                        ['token' => $token, 'itemId' => $item->id]
+                    );
+                }
+
+                $mail->attachFromStorageDisk(
+                    'local',
+                    $path,
+                    $resumes->fileNameForItem($item, $path)
+                );
+
+                continue;
+            }
+
             $urlPath = (string) parse_url(
                 (string) $item->resume_url,
                 PHP_URL_PATH
             );
 
             $prefix = '/storage/candidate-resumes/'
-                . (int) $this->batch->organization_id . '/'
-                . (int) $item->candidate_id . '/';
+                .(int) $this->batch->organization_id.'/'
+                .(int) $item->candidate_id.'/';
 
             if (! str_starts_with($urlPath, $prefix)) {
                 throw new RuntimeException(
-                    'Invalid resume path for item ' . $item->id
+                    'Invalid resume path for item '.$item->id
                 );
             }
 
@@ -138,18 +162,18 @@ if ($this->batchItemIds !== null) {
                 )
             ) {
                 throw new RuntimeException(
-                    'Invalid resume filename for item ' . $item->id
+                    'Invalid resume filename for item '.$item->id
                 );
             }
 
             $path = substr(
                 $prefix,
                 strlen('/storage/')
-            ) . $filename;
+            ).$filename;
 
             if (! Storage::disk('public')->exists($path)) {
                 throw new RuntimeException(
-                    'Resume file missing for item ' . $item->id
+                    'Resume file missing for item '.$item->id
                 );
             }
 
@@ -167,8 +191,8 @@ if ($this->batchItemIds !== null) {
             $mail->attachFromStorageDisk(
                 'public',
                 $path,
-                'Candidate_' . $item->candidate_id
-                    . '_CV.' . $extension
+                'Candidate_'.$item->candidate_id
+                    .'_CV.'.$extension
             );
         }
 
