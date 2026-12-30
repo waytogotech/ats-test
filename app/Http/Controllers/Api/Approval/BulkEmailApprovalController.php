@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Jobs\SendBulkEmailApprovalJob;
 use App\Models\Approval\AtsEmailApproval;
 use App\Models\Approval\AtsEmailApprovalBatch;
+use App\Models\Approval\AtsEmailApprovalBatchDelivery;
 use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Approval\AtsEmailApprovalBatchRecipient;
 use App\Models\Approval\AtsEmailApprovalBatchResponse;
@@ -16,7 +17,6 @@ use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Candidates\CandidateResume;
 use App\Models\Candidates\CandidateSkill;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
-use App\Models\Approval\AtsEmailApprovalBatchDelivery;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
@@ -958,10 +958,36 @@ class BulkEmailApprovalController extends Controller
             ->all();
     }
 
-    protected function batchListingQuery($user, array $creatorIds)
-    {
+    protected function batchListingQuery(
+        $user,
+        array $creatorIds,
+        bool $summaryOnly = false
+    ) {
         $query = AtsEmailApprovalBatch::query()
             ->where('organization_id', $user->organization_id);
+        if ($summaryOnly) {
+
+            if (! $user->hasRole('super-admin')) {
+
+                $query->where(function ($q) use ($user) {
+
+                    $q->where('created_by', $user->id)
+
+                        ->orWhereIn(
+                            'job_id',
+                            JobBasicDetail::query()
+                                ->where('recruiter_id', $user->id)
+                                ->select('id')
+                        )
+
+                        ->orWhereHas('items', function ($items) use ($user) {
+                            $items->where('sourced_by', $user->id);
+                        });
+                });
+            }
+
+            return $query;
+        }
 
         if (! $user->hasRole('super-admin')) {
             $query->where(function ($q) use ($user, $creatorIds) {
@@ -969,6 +995,13 @@ class BulkEmailApprovalController extends Controller
                     ->orWhereIn('job_id', JobBasicDetail::query()
                         ->where('recruiter_id', $user->id)
                         ->select('id'))
+                    ->orWhereIn(
+                        'job_id',
+                        AtsJobInternalRecruiterResponsibility::restrictEmailApprovalJobs(
+                            JobBasicDetail::query(),
+                            $user
+                        )->select('ats_job_basic_details.id')
+                    )
                     ->orWhereHas('items', function ($items) use ($user) {
                         $items->where('sourced_by', $user->id);
                     });
@@ -978,10 +1011,37 @@ class BulkEmailApprovalController extends Controller
         return $query;
     }
 
-    protected function scopeBatchListingItems($query, $user, array $creatorIds)
-    {
+    protected function scopeBatchListingItems(
+        $query,
+        $user,
+        array $creatorIds,
+        bool $summaryOnly = false
+    ) {
         if ($user->hasRole('super-admin')) {
             return $query;
+        }
+
+        if ($summaryOnly) {
+
+            return $query->where(function ($q) use ($user) {
+
+                $q->where('sourced_by', $user->id)
+
+                    ->orWhereHas('batch', function ($batch) use ($user) {
+
+                        $batch->where(function ($owned) use ($user) {
+
+                            $owned->where('created_by', $user->id)
+
+                                ->orWhereIn(
+                                    'job_id',
+                                    JobBasicDetail::query()
+                                        ->where('recruiter_id', $user->id)
+                                        ->select('id')
+                                );
+                        });
+                    });
+            });
         }
 
         return $query->where(function ($q) use ($user, $creatorIds) {
@@ -991,7 +1051,14 @@ class BulkEmailApprovalController extends Controller
                         $owned->whereIn('created_by', $creatorIds)
                             ->orWhereIn('job_id', JobBasicDetail::query()
                                 ->where('recruiter_id', $user->id)
-                                ->select('id'));
+                                ->select('id'))
+                            ->orWhereIn(
+                                'job_id',
+                                AtsJobInternalRecruiterResponsibility::restrictEmailApprovalJobs(
+                                    JobBasicDetail::query(),
+                                    $user
+                                )->select('ats_job_basic_details.id')
+                            );
                     });
                 });
         });
@@ -1096,13 +1163,33 @@ class BulkEmailApprovalController extends Controller
         $canManageBatch = $user->hasRole('super-admin')
             || in_array((int) $batch->created_by, $creatorIds, true);
         $jobCreatorId = $batch->job_creator_id === null ? null : (int) $batch->job_creator_id;
-        $fullAccess = $canManageBatch || $jobCreatorId === (int) $user->id;
+        $fullAccess = $canManageBatch
+    || $jobCreatorId === (int) $user->id
+    || $batch->email_approval_job_id !== null;
 
-        $canManualRespond = BulkEmailApprovalManualResponseService::canAct($user, $batch, $jobCreatorId)
-            && in_array($batch->status, ['pending', 'in_progress'], true)
-            && $batch->recipients->contains(fn ($recipient) => $recipient->recipient_type === 'external_hr'
-                && (int) $recipient->actionable_pending_count > 0
+        $hasActionableExternal =
+            in_array(
+                $batch->status,
+                ['pending', 'in_progress'],
+                true
+            )
+            && $batch->recipients->contains(
+                fn ($recipient) => $recipient->recipient_type === 'external_hr'
+                    && (int) $recipient->actionable_pending_count > 0
             );
+
+        // Keep the existing resend authorization unchanged.
+        $canResendBatch =
+            $batch->email_approval_job_id !== null
+            && $hasActionableExternal;
+
+        $canManualRespond =
+            BulkEmailApprovalManualResponseService::canManualAct(
+                $user,
+                $batch,
+                $jobCreatorId
+            )
+            && $hasActionableExternal;
 
         $batch->setAttribute('can_manual_respond', $canManualRespond);
 
@@ -1120,7 +1207,7 @@ class BulkEmailApprovalController extends Controller
 
             $recipient->setAttribute(
                 'can_resend',
-                $canManualRespond
+                $canResendBatch
                     && $recipient->recipient_type === 'external_hr'
                     && (int) $recipient->send_count > 0
                     && (int) $recipient->actionable_pending_count > 0
@@ -1187,8 +1274,10 @@ class BulkEmailApprovalController extends Controller
     |--------------------------------------------------------------------------
     */
 
-    protected function batchListingFilterValidator(Request $request)
-    {
+    protected function batchListingFilterValidator(
+        Request $request,
+        bool $summaryOnly = false
+    ) {
         $dateRules = ['nullable', 'date_format:Y-m-d'];
 
         if ($request->filled('from_date') && $request->filled('to_date')) {
@@ -1214,6 +1303,13 @@ class BulkEmailApprovalController extends Controller
             'sort_by' => 'nullable|in:latest,oldest,job_title_asc,job_title_desc,company_name_asc,company_name_desc,sent_at_desc,sent_at_asc',
             'candidate_page' => 'nullable|integer|min:1',
             'candidate_per_page' => 'nullable|integer|min:1|max:200',
+            ...($summaryOnly ? [
+                'approval_status' => 'nullable|in:approved,rejected,pending,skipped,expired',
+                'user_id' => 'nullable|integer|min:1',
+                'date' => 'nullable|date_format:Y-m-d',
+                'page' => 'nullable|integer|min:1',
+                'per_page' => 'nullable|integer|min:1|max:100',
+            ] : []),
         ]);
     }
 
@@ -1281,24 +1377,76 @@ class BulkEmailApprovalController extends Controller
 
             // The tracker does not always contain email or skills. Search the
             // current ATS candidate record as well, within the same organization.
-            $q->orWhere(function ($ats) use ($like, $user) {
+            $q->orWhere(function ($ats) use ($like, $user, $search) {
                 $ats->where('candidate_source', 'ats_candidate')
                     ->whereIn('candidate_id', Candidate::query()
                         ->where('organization_id', $user->organization_id)
-                        ->where(function ($candidate) use ($like) {
+                        ->where(function ($candidate) use ($like, $search) {
+
                             $candidate->where('full_name', 'like', $like)
                                 ->orWhere('email', 'like', $like)
                                 ->orWhereHas('skills', function ($skills) use ($like) {
                                     $skills->where('skill_name', 'like', $like);
                                 });
-                        })->select('id'));
+
+                            // Same mobile search rule as Work Manage.
+                            if (preg_match('/^[0-9]{10}$/D', $search)) {
+
+                                $candidate->orWhere('mobile_number', $search);
+                            }
+                        })
+                        ->select('id'));
             });
         });
     }
 
-    protected function scopeMatchingBatchListingItems($items, Request $request, $user, array $creatorIds)
-    {
-        $this->scopeBatchListingItems($items, $user, $creatorIds);
+    protected function scopeMatchingBatchListingItems(
+        $items,
+        Request $request,
+        $user,
+        array $creatorIds,
+        bool $summaryOnly = false
+    ) {
+        $this->scopeBatchListingItems(
+            $items,
+            $user,
+            $creatorIds,
+            $summaryOnly
+        );
+
+        if ($summaryOnly) {
+
+            if ($request->filled('user_id')) {
+
+                $items->where(
+                    'sourced_by',
+                    (int) $request->input('user_id')
+                );
+            }
+
+            if ($request->filled('approval_status')) {
+
+                $approvalStatus = $request->input('approval_status');
+
+                if ($approvalStatus === 'approved') {
+
+                    $items->where('status', 'completed');
+
+                } elseif ($approvalStatus === 'pending') {
+
+                    $items->whereIn(
+                        'status',
+                        ['pending', 'in_progress']
+                    );
+
+                } else {
+
+                    $items->where('status', $approvalStatus);
+                }
+            }
+
+            $this->applySummaryCandidateDates($items, $request);
+        }
 
         if ($request->filled('candidate_id')) {
             $items->where('candidate_id', (int) $request->input('candidate_id'));
@@ -1340,6 +1488,86 @@ class BulkEmailApprovalController extends Controller
         return $items;
     }
 
+    protected function summaryCandidateSentAtSql(): string
+    {
+        return "
+        CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM ats_email_approval_batch_deliveries sd
+                WHERE sd.batch_id =
+                    ats_email_approval_batch_items.batch_id
+            )
+            THEN (
+                SELECT MAX(d.email_sent_at)
+                FROM ats_email_approval_batch_deliveries d
+                WHERE d.batch_id =
+                    ats_email_approval_batch_items.batch_id
+                AND d.delivery_type = 'external_approval'
+                AND d.email_status = 'sent'
+                AND JSON_CONTAINS(
+                    d.batch_item_ids,
+                    CAST(
+                        ats_email_approval_batch_items.id AS CHAR
+                    )
+                ) = 1
+            )
+            ELSE (
+                SELECT MAX(
+                    COALESCE(r.last_sent_at, r.email_sent_at)
+                )
+                FROM ats_email_approval_batch_recipients r
+                WHERE r.batch_id =
+                    ats_email_approval_batch_items.batch_id
+                AND r.recipient_type = 'external_hr'
+                AND r.send_count > 0
+            )
+        END
+    ";
+    }
+
+    protected function applySummaryCandidateDates(
+        $items,
+        Request $request
+    ): void {
+
+        $dateField = match (
+            $request->input('date_field', 'created_at')
+        ) {
+            'sent_at' => $this->summaryCandidateSentAtSql(),
+
+            'completed_at' => 'ats_email_approval_batch_items.completed_at',
+
+            default => 'ats_email_approval_batch_items.created_at',
+        };
+
+        if ($request->filled('from_date')) {
+
+            $from = CarbonImmutable::parse(
+                $request->input('from_date'),
+                'Asia/Kolkata'
+            )->startOfDay()->utc();
+
+            $items->whereRaw(
+                "($dateField) >= ?",
+                [$from->format('Y-m-d H:i:s')]
+            );
+        }
+
+        if ($request->filled('to_date')) {
+
+            $until = CarbonImmutable::parse(
+                $request->input('to_date'),
+                'Asia/Kolkata'
+            )->startOfDay()->addDay()->utc();
+
+            $items->whereRaw(
+                "($dateField) < ?",
+                [$until->format('Y-m-d H:i:s')]
+            );
+        }
+    }
+
     protected function applyBatchLocationFilter($query, string $location)
     {
         // Store and match the exact city/state label from the job snapshot.
@@ -1355,8 +1583,14 @@ class BulkEmailApprovalController extends Controller
         });
     }
 
-    protected function applyBatchListingFilters($query, Request $request, $user, array $creatorIds, bool $includeDependencyFilters = true)
-    {
+    protected function applyBatchListingFilters(
+        $query,
+        Request $request,
+        $user,
+        array $creatorIds,
+        bool $includeDependencyFilters = true,
+        bool $summaryOnly = false
+    ) {
         $fields = [
             'pipeline_id',
             'pipeline_stage_id',
@@ -1395,23 +1629,40 @@ class BulkEmailApprovalController extends Controller
 
         // Submitted calendar dates are IST; database timestamps are UTC.
         // Use an exclusive upper bound so the entire 'to_date' is included.
-        $dateField = $request->input('date_field') ?: 'created_at';
+        if (! $summaryOnly) {
+            $dateField = $request->input('date_field') ?: 'created_at';
 
-        if ($request->filled('from_date')) {
-            $from = CarbonImmutable::parse($request->input('from_date'), 'Asia/Kolkata')
-                ->startOfDay()->utc();
-            $query->where($dateField, '>=', $from->format('Y-m-d H:i:s'));
+            if ($request->filled('from_date')) {
+                $from = CarbonImmutable::parse($request->input('from_date'), 'Asia/Kolkata')
+                    ->startOfDay()->utc();
+                $query->where($dateField, '>=', $from->format('Y-m-d H:i:s'));
+            }
+
+            if ($request->filled('to_date')) {
+                $until = CarbonImmutable::parse($request->input('to_date'), 'Asia/Kolkata')
+                    ->startOfDay()->addDay()->utc();
+                $query->where($dateField, '<', $until->format('Y-m-d H:i:s'));
+            }
         }
 
-        if ($request->filled('to_date')) {
-            $until = CarbonImmutable::parse($request->input('to_date'), 'Asia/Kolkata')
-                ->startOfDay()->addDay()->utc();
-            $query->where($dateField, '<', $until->format('Y-m-d H:i:s'));
-        }
+        if (
+            $summaryOnly
+            || $this->hasBatchCandidateFilters($request)
+        ) {
+            $query->whereHas('items', function ($items) use (
+                $request,
+                $user,
+                $creatorIds,
+                $summaryOnly
+            ) {
 
-        if ($this->hasBatchCandidateFilters($request)) {
-            $query->whereHas('items', function ($items) use ($request, $user, $creatorIds) {
-                $this->scopeMatchingBatchListingItems($items, $request, $user, $creatorIds);
+                $this->scopeMatchingBatchListingItems(
+                    $items,
+                    $request,
+                    $user,
+                    $creatorIds,
+                    $summaryOnly
+                );
             });
         }
 
@@ -1487,11 +1738,18 @@ class BulkEmailApprovalController extends Controller
         );
     }
 
-    protected function buildBatchListingMasterData(Request $request, ?int $batchId = null): array
-    {
+    protected function buildBatchListingMasterData(
+        Request $request,
+        ?int $batchId = null,
+        bool $summaryOnly = false
+    ): array {
         $user = $request->user();
         $creatorIds = $this->batchListingCreatorIds($user);
-        $batchScope = $this->batchListingQuery($user, $creatorIds);
+        $batchScope = $this->batchListingQuery(
+            $user,
+            $creatorIds,
+            $summaryOnly
+        );
 
         // A detail response must not expose candidates from other batches.
         if ($batchId !== null) {
@@ -1505,7 +1763,8 @@ class BulkEmailApprovalController extends Controller
             $request,
             $user,
             $creatorIds,
-            false
+            false,
+            $summaryOnly
         );
 
         $rows = (clone $base)
@@ -1588,14 +1847,21 @@ class BulkEmailApprovalController extends Controller
             clone $batchScope,
             $request,
             $user,
-            $creatorIds
+            $creatorIds,
+            true,
+            $summaryOnly
         );
 
         $visibleItems = AtsEmailApprovalBatchItem::query()
             ->whereIn('batch_id', (clone $filteredBatches)->select('id'));
 
-        $this->scopeMatchingBatchListingItems($visibleItems, $request, $user, $creatorIds);
-
+        $this->scopeMatchingBatchListingItems(
+            $visibleItems,
+            $request,
+            $user,
+            $creatorIds,
+            $summaryOnly
+        );
         $candidateIds = (clone $visibleItems)
             ->where('candidate_source', 'ats_candidate')
             ->whereNotNull('candidate_id')
@@ -1610,7 +1876,15 @@ class BulkEmailApprovalController extends Controller
             ->orderBy('id')
             ->paginate(
                 (int) ($request->input('candidate_per_page') ?: 100),
-                ['id', 'full_name', 'email'],
+                $summaryOnly
+    ? [
+        'id',
+        'full_name',
+        'email',
+        'mobile_country_code',
+        'mobile_number',
+    ]
+    : ['id', 'full_name', 'email'],
                 'candidate_page'
             );
 
@@ -1732,21 +2006,708 @@ class BulkEmailApprovalController extends Controller
         );
     }
 
+    protected function applySummaryCandidateSort(
+        $query,
+        Request $request
+    ) {
+        $sort = $request->input('sort_by', 'latest');
+
+        if (in_array($sort, [
+            'job_title_asc',
+            'job_title_desc',
+            'company_name_asc',
+            'company_name_desc',
+        ], true)) {
+
+            $field = str_starts_with($sort, 'job_title')
+                ? 'job_title'
+                : 'company_name';
+
+            $direction = str_ends_with($sort, '_asc')
+                ? 'asc'
+                : 'desc';
+
+            return $query->orderBy(
+                AtsEmailApprovalBatch::query()
+                    ->selectRaw(
+                        "LOWER(JSON_UNQUOTE(
+                        JSON_EXTRACT(job_snapshot, '$.{$field}')
+                    ))"
+                    )
+                    ->whereColumn(
+                        'ats_email_approval_batches.id',
+                        'ats_email_approval_batch_items.batch_id'
+                    )
+                    ->limit(1),
+                $direction
+            )->orderByDesc('id');
+        }
+
+        if (in_array($sort, [
+            'sent_at_asc',
+            'sent_at_desc',
+        ], true)) {
+
+            $sentAtSql = $this->summaryCandidateSentAtSql();
+
+            $direction = $sort === 'sent_at_asc'
+                ? 'ASC'
+                : 'DESC';
+
+            return $query
+                ->orderByRaw("($sentAtSql) IS NULL ASC")
+                ->orderByRaw("($sentAtSql) {$direction}")
+                ->orderByDesc('id');
+        }
+
+        return $query->orderBy(
+            'id',
+            in_array($sort, ['oldest', 'old_to_new'], true)
+                ? 'asc'
+                : 'desc'
+        );
+    }
+
+    protected function summaryCandidateRecipients(
+        $batch,
+        $item,
+        $itemDeliveries,
+        bool $isPartialBatch,
+        bool $canManualRespond,
+        callable $person
+    ): array {
+
+        $responses = $item->responses
+            ->keyBy('batch_recipient_id');
+
+        return $batch->recipients->map(function ($recipient) use (
+            $batch,
+            $responses,
+            $itemDeliveries,
+            $isPartialBatch,
+            $canManualRespond,
+            $person
+        ) {
+
+            $external = $recipient->recipient_type === 'external_hr';
+
+            $response = $external
+                ? $responses->get($recipient->id)
+                : null;
+
+            $attempts = collect();
+
+            if ($isPartialBatch) {
+
+                $attempts = $itemDeliveries->where(
+                    'delivery_type',
+                    $external
+                        ? 'external_approval'
+                        : 'read_only_copy'
+                );
+
+                if ($external) {
+
+                    $attempts = $attempts->where(
+                        'batch_recipient_id',
+                        $recipient->id
+                    );
+                }
+
+                $latest = $attempts
+                    ->sortByDesc('id')
+                    ->first();
+
+                $sent = $attempts
+                    ->where('email_status', 'sent')
+                    ->sortBy('email_sent_at');
+
+                $firstSent = $sent->first();
+
+                $lastSent = $sent->last();
+
+                $sendCount = $sent->count();
+
+                $emailStatus = $sendCount > 0
+                    ? 'sent'
+                    : ($latest?->email_status ?? 'not_sent');
+
+                $latestStatus =
+                    $latest?->email_status ?? 'not_sent';
+
+                $firstSentAt = $firstSent?->email_sent_at;
+
+                $lastSentAt = $lastSent?->email_sent_at;
+
+                $firstSentBy = $person(
+                    $firstSent?->created_by
+                );
+
+                $lastSentBy = $person(
+                    $lastSent?->created_by
+                );
+
+            } else {
+
+                // Existing full-batch email records.
+
+                $sendCount = (int) $recipient->send_count;
+
+                $emailStatus = $sendCount > 0
+                    ? 'sent'
+                    : $recipient->email_status;
+
+                $latestStatus = $recipient->email_status;
+
+                $firstSentAt = $recipient->email_sent_at;
+
+                $lastSentAt = $recipient->last_sent_at
+                    ?? $recipient->email_sent_at;
+
+                $firstSentBy = $sendCount > 0
+                    ? $person($batch->created_by)
+                    : null;
+
+                // Legacy resend actor was not stored per delivery.
+                $lastSentBy = $sendCount === 1
+                    ? $person($batch->created_by)
+                    : null;
+            }
+
+            $canRespond = $canManualRespond
+                && $external
+                && $response?->status === 'pending';
+
+            return [
+
+                'batch_recipient_id' => (int) $recipient->id,
+
+                'recipient_id' => (int) $recipient->recipient_id,
+
+                'recipient_type' => $recipient->recipient_type,
+
+                'name' => $recipient->name,
+
+                'email' => $recipient->email,
+
+                'read_only' => ! $external,
+
+                'email_sent' => $sendCount > 0,
+
+                'email_status' => $emailStatus,
+
+                'latest_delivery_status' => $latestStatus,
+
+                'send_count' => $sendCount,
+
+                'first_sent_at' => $firstSentAt,
+
+                'first_sent_by' => $firstSentBy,
+
+                'email_sent_at' => $lastSentAt,
+
+                'sent_by' => $lastSentBy,
+
+                'response_status' => $response?->status,
+
+                'response_source' => $response?->response_source,
+
+                'remarks' => $response?->remarks,
+
+                'reviewed_at' => $response?->reviewed_at,
+
+                'reviewed_by' => $person(
+                    $response?->reviewed_by
+                ),
+
+                'can_manual_respond' => $canRespond,
+
+                'delivery_history' => $attempts
+                    ->sortByDesc('id')
+                    ->map(fn ($delivery) => [
+
+                        'delivery_id' => (int) $delivery->id,
+
+                        'email_status' => $delivery->email_status,
+
+                        'requested_by' => $person(
+                            $delivery->created_by
+                        ),
+
+                        'requested_at' => $delivery->created_at,
+
+                        'email_sent_at' => $delivery->email_sent_at,
+
+                    ])->values()->all(),
+            ];
+
+        })->values()->all();
+    }
+
+    protected function buildSummaryCandidateRows(
+        $items,
+        $user
+    ): array {
+
+        $batchIds = $items->pluck('batch_id')
+            ->unique()
+            ->values();
+
+        $jobIds = $items->map(
+            fn ($item) => $item->batch?->job_id
+        )->filter()->unique()->values();
+
+        $jobs = JobBasicDetail::query()
+            ->whereIn('id', $jobIds)
+            ->get(['id', 'recruiter_id', 'job_title'])
+            ->keyBy('id');
+
+        $candidateIds = $items
+            ->where('candidate_source', 'ats_candidate')
+            ->pluck('candidate_id')
+            ->filter()
+            ->unique();
+
+        $profiles = Candidate::query()
+            ->where(
+                'organization_id',
+                $user->organization_id
+            )
+            ->whereIn('id', $candidateIds)
+            ->get([
+                'id',
+                'full_name',
+                'email',
+                'mobile_country_code',
+                'mobile_number',
+            ])
+            ->keyBy('id');
+
+        $deliveries = AtsEmailApprovalBatchDelivery::query()
+            ->whereIn('batch_id', $batchIds)
+            ->orderBy('id')
+            ->get();
+
+        $deliveriesByBatch = $deliveries
+            ->groupBy('batch_id');
+
+        $deliveriesByItem = [];
+
+        foreach ($deliveries as $delivery) {
+
+            foreach ($delivery->batch_item_ids ?? [] as $itemId) {
+
+                $deliveriesByItem[(int) $itemId][] = $delivery;
+            }
+        }
+
+        $userIds = $items->pluck('sourced_by')
+            ->concat($items->pluck('completed_by'))
+
+            ->concat(
+                $items->map(
+                    fn ($item) => $item->batch?->created_by
+                )
+            )
+
+            ->concat($jobs->pluck('recruiter_id'))
+
+            ->concat(
+                $items->flatMap(
+                    fn ($item) => $item->responses->pluck('reviewed_by')
+                )
+            )
+
+            ->concat($deliveries->pluck('created_by'))
+
+            ->filter()
+            ->unique()
+            ->values();
+
+        $users = User::query()
+            ->where(
+                'organization_id',
+                $user->organization_id
+            )
+            ->whereIn('id', $userIds)
+            ->get()
+            ->keyBy('id');
+
+        $person = static function ($id) use ($users) {
+
+            if (! $id) {
+                return null;
+            }
+
+            return [
+                'id' => (int) $id,
+
+                'name' => $users->get($id)?->full_name,
+            ];
+        };
+
+        // Validate current candidate pipeline state in bulk.
+
+        $mappings = CandidatePipelineMapping::query()
+            ->whereIn(
+                'id',
+                $items->pluck(
+                    'candidate_pipeline_mapping_id'
+                )->filter()->unique()
+            )
+            ->whereHas('pipeline', fn ($pipeline) => $pipeline->where(
+                'organization_id',
+                $user->organization_id
+            )
+            )
+            ->get([
+                'id',
+                'job_id',
+                'pipeline_id',
+                'pipeline_stage_id',
+                'status',
+                'is_process_completed',
+            ])
+            ->keyBy('id');
+
+        $activeStages = PipelineStage::query()
+            ->whereIn(
+                'id',
+                $items->map(
+                    fn ($item) => $item->batch?->pipeline_stage_id
+                )->filter()->unique()
+            )
+            ->where('status', 'active')
+            ->where('requires_email_approval', true)
+            ->get(['id', 'pipeline_id'])
+            ->keyBy('id');
+
+        return $items->map(function ($item) use (
+            $user,
+            $jobs,
+            $profiles,
+            $person,
+            $mappings,
+            $activeStages,
+            $deliveriesByBatch,
+            $deliveriesByItem
+        ) {
+
+            $batch = $item->batch;
+
+            if (! $batch) {
+                return null;
+            }
+
+            $job = $jobs->get($batch->job_id);
+
+            $jobCreatorId = $job?->recruiter_id
+                ? (int) $job->recruiter_id
+                : null;
+
+            $isJobCreator =
+                $jobCreatorId === (int) $user->id;
+
+            $isBatchCreator =
+                (int) $batch->created_by === (int) $user->id;
+
+            $fullAccess = $user->hasRole('super-admin')
+                || $isJobCreator
+                || $isBatchCreator;
+
+            $mapping = $mappings->get(
+                $item->candidate_pipeline_mapping_id
+            );
+
+            $stage = $activeStages->get(
+                $batch->pipeline_stage_id
+            );
+
+            $canManualRespond =
+                BulkEmailApprovalManualResponseService::canManualAct(
+                    $user,
+                    $batch,
+                    $jobCreatorId
+                )
+
+                && in_array(
+                    $batch->status,
+                    ['pending', 'in_progress'],
+                    true
+                )
+
+                && in_array(
+                    $item->status,
+                    ['pending', 'in_progress'],
+                    true
+                )
+
+                && $mapping
+                && $stage
+
+                && $mapping->status === 'active'
+                && ! $mapping->is_process_completed
+
+                && (int) $mapping->job_id
+                    === (int) $batch->job_id
+
+                && (int) $mapping->pipeline_id
+                    === (int) $batch->pipeline_id
+
+                && (int) $mapping->pipeline_stage_id
+                    === (int) $batch->pipeline_stage_id
+
+                && (int) $stage->pipeline_id
+                    === (int) $batch->pipeline_id;
+
+            $recipients = collect(
+                $this->summaryCandidateRecipients(
+                    $batch,
+                    $item,
+                    collect(
+                        $deliveriesByItem[(int) $item->id] ?? []
+                    ),
+                    $deliveriesByBatch->has($batch->id),
+                    $canManualRespond,
+                    $person
+                )
+            );
+
+            $externalRecipients = $recipients
+                ->where('recipient_type', 'external_hr');
+
+            $sentRecipients = $externalRecipients
+                ->where('email_sent', true);
+
+            $latestSent = $sentRecipients
+                ->sortByDesc('email_sent_at')
+                ->first();
+
+            $emailStatus = 'not_sent';
+
+            if (
+                $externalRecipients->isNotEmpty()
+                && $sentRecipients->count()
+                    === $externalRecipients->count()
+            ) {
+                $emailStatus = 'sent';
+
+            } elseif ($sentRecipients->isNotEmpty()) {
+
+                $emailStatus = 'partially_sent';
+
+            } elseif (
+                $externalRecipients
+                    ->where('email_status', 'pending')
+                    ->isNotEmpty()
+            ) {
+                $emailStatus = 'pending';
+
+            } elseif (
+                $externalRecipients
+                    ->where('email_status', 'failed')
+                    ->isNotEmpty()
+            ) {
+                $emailStatus = 'failed';
+            }
+
+            $approvalStatus = match ($item->status) {
+
+                'completed' => 'approved',
+
+                'in_progress' => 'pending',
+
+                default => $item->status,
+            };
+
+            $snapshot = $item->tracker_snapshot ?? [];
+
+            $profile = $item->candidate_source === 'ats_candidate'
+                ? $profiles->get($item->candidate_id)
+                : null;
+
+            $jobSnapshot = $batch->job_snapshot ?? [];
+
+            return [
+
+                'batch_id' => (int) $batch->id,
+
+                'batch_item_id' => (int) $item->id,
+
+                'candidate_pipeline_mapping_id' => (int) $item->candidate_pipeline_mapping_id,
+
+                'visibility_scope' => $fullAccess
+                    ? 'all_candidates'
+                    : 'own_candidates',
+
+                'is_job_creator' => $isJobCreator,
+
+                'is_batch_creator' => $isBatchCreator,
+
+                'job_details' => [
+
+                    'job_id' => (int) $batch->job_id,
+
+                    'job_title' => $jobSnapshot['job_title']
+                        ?? $job?->job_title,
+
+                    'job_source' => $batch->job_source,
+
+                    'external_job_id' => $batch->external_job_id,
+
+                    'company_id' => $batch->company_id,
+
+                    'company_name' => $jobSnapshot['company_name'] ?? null,
+
+                    'job_location' => $jobSnapshot['job_location'] ?? null,
+
+                    'locations' => $jobSnapshot['locations'] ?? [],
+
+                    'job_creator' => $person($jobCreatorId),
+                ],
+
+                'candidate_details' => [
+
+                    'candidate_id' => $item->candidate_id,
+
+                    'external_candidate_id' => $item->external_candidate_id,
+
+                    'candidate_source' => $item->candidate_source,
+
+                    'full_name' => $snapshot['full_name']
+                        ?? $profile?->full_name,
+
+                    'email' => $snapshot['email']
+                        ?? $profile?->email,
+
+                    'mobile_country_code' => $profile?->mobile_country_code,
+
+                    'mobile_number' => $profile?->mobile_number
+                        ?? $snapshot['mobile_number']
+                        ?? null,
+
+                    'resume_url' => $item->resume_url,
+
+                    'tracker_data' => $snapshot,
+                ],
+
+                'sourced_by' => $person($item->sourced_by),
+
+                'batch_created_by' => $person($batch->created_by),
+
+                'email_sent_by' => $latestSent['sent_by'] ?? null,
+
+                'email_subject' => $batch->email_subject,
+
+                'email_message' => $fullAccess
+                    ? $batch->email_message
+                    : null,
+
+                'approval_condition_note' => $fullAccess
+                    ? $batch->approval_condition_note
+                    : null,
+
+                'email_sent' => $sentRecipients->isNotEmpty(),
+
+                'email_status' => $emailStatus,
+
+                'email_sent_at' => $latestSent['email_sent_at'] ?? null,
+
+                'submitted_at' => $item->created_at,
+
+                'batch_status' => $batch->status,
+
+                'email_approval_status' => $approvalStatus,
+
+                'required_approval_count' => (int) $batch->required_approval_count,
+
+                'approved_count' => (int) $item->approved_count,
+
+                'rejected_count' => (int) $item->rejected_count,
+
+                'pending_count' => (int) $item->pending_count,
+
+                'remarks' => $item->remarks,
+
+                'completed_at' => $item->completed_at,
+
+                'completed_by' => $person($item->completed_by),
+
+                'can_manual_respond' => $recipients->contains(
+                    fn ($recipient) => $recipient['can_manual_respond'] === true
+                ),
+
+                'recipients' => $recipients->values()->all(),
+            ];
+
+        })->filter()->values()->all();
+    }
+
     public function summary(Request $request)
     {
-        $validator = $this->batchListingFilterValidator($request);
+        // Same location alias and sorting values as Work Manage.
+        if (! $request->filled('location') && $request->filled('name')) {
+            $request->merge(['location' => $request->input('name')]);
+        }
+
+        if ($request->input('sort_by') === 'new_to_old') {
+            $request->merge(['sort_by' => 'latest']);
+        } elseif ($request->input('sort_by') === 'old_to_new') {
+            $request->merge(['sort_by' => 'oldest']);
+        }
+
+        if (
+            $request->filled('date')
+            && ! $request->filled('from_date')
+            && ! $request->filled('to_date')
+        ) {
+            $request->merge([
+                'from_date' => $request->input('date'),
+                'to_date' => $request->input('date'),
+            ]);
+        }
+
+        $validator = $this->batchListingFilterValidator($request, true);
 
         if ($validator->fails()) {
-            return $this->responseData(422, $validator->errors()->first(), $validator->errors());
+            return $this->responseData(
+                422,
+                $validator->errors()->first(),
+                $validator->errors()
+            );
         }
 
         $user = $request->user();
+
+        if (
+            $request->filled('user_id')
+            && ! $user->hasRole('super-admin')
+            && (int) $request->input('user_id') !== (int) $user->id
+        ) {
+            return $this->responseData(
+                403,
+                'You cannot access another recruiter’s sourcing summary.'
+            );
+        }
+
         $creatorIds = $this->batchListingCreatorIds($user);
 
-        $query = $this->batchListingQuery($user, $creatorIds);
+        $query = $this->batchListingQuery(
+            $user,
+            $creatorIds,
+            true
+        );
 
-        $this->applyBatchListingFilters($query, $request, $user, $creatorIds);
+        $this->applyBatchListingFilters(
+            $query,
+            $request,
+            $user,
+            $creatorIds,
+            true,
+            true
+        );
 
+        // Keep the existing batch counters.
         $counts = (clone $query)
             ->selectRaw('status, COUNT(*) as total')
             ->groupBy('status')
@@ -1755,29 +2716,139 @@ class BulkEmailApprovalController extends Controller
         $visibleItems = AtsEmailApprovalBatchItem::query()
             ->whereIn('batch_id', (clone $query)->select('id'));
 
-        $this->scopeMatchingBatchListingItems($visibleItems, $request, $user, $creatorIds);
+        $this->scopeMatchingBatchListingItems(
+            $visibleItems,
+            $request,
+            $user,
+            $creatorIds,
+            true
+        );
 
         $itemCounts = (clone $visibleItems)
             ->selectRaw('status, COUNT(*) as total')
             ->groupBy('status')
             ->pluck('total', 'status');
 
+        /*
+        |--------------------------------------------------------------------------
+        | Job-wise Counts Across All Matching Candidate Records
+        |--------------------------------------------------------------------------
+        */
+
+        $jobSummary = DB::query()
+            ->fromSub(
+                (clone $visibleItems)->select('batch_id', 'status'),
+                'visible_cv'
+            )
+            ->join(
+                'ats_email_approval_batches as b',
+                'b.id',
+                '=',
+                'visible_cv.batch_id'
+            )
+            ->select(['b.job_id', 'b.company_id'])
+            ->selectRaw("MAX(JSON_UNQUOTE(JSON_EXTRACT(b.job_snapshot, '$.job_title'))) AS job_title")
+            ->selectRaw("MAX(JSON_UNQUOTE(JSON_EXTRACT(b.job_snapshot, '$.company_name'))) AS company_name")
+            ->selectRaw('COUNT(*) AS total_candidates')
+            ->selectRaw("SUM(CASE WHEN visible_cv.status = 'completed' THEN 1 ELSE 0 END) AS approved")
+            ->selectRaw("SUM(CASE WHEN visible_cv.status = 'rejected' THEN 1 ELSE 0 END) AS rejected")
+            ->selectRaw("SUM(CASE WHEN visible_cv.status IN ('pending', 'in_progress') THEN 1 ELSE 0 END) AS pending")
+            ->selectRaw("SUM(CASE WHEN visible_cv.status = 'skipped' THEN 1 ELSE 0 END) AS skipped")
+            ->selectRaw("SUM(CASE WHEN visible_cv.status = 'expired' THEN 1 ELSE 0 END) AS expired")
+            ->groupBy('b.job_id', 'b.company_id')
+            ->orderBy('job_title')
+            ->get()
+            ->map(fn ($job) => [
+                'job_id' => (int) $job->job_id,
+                'company_id' => (int) $job->company_id,
+                'job_title' => $job->job_title,
+                'company_name' => $job->company_name,
+                'total_candidates' => (int) $job->total_candidates,
+                'approved' => (int) $job->approved,
+                'rejected' => (int) $job->rejected,
+                'pending' => (int) $job->pending,
+                'skipped' => (int) $job->skipped,
+                'expired' => (int) $job->expired,
+            ])->values();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Candidate-wise Pagination
+        |--------------------------------------------------------------------------
+        */
+
+        $candidateQuery = (clone $visibleItems)
+            ->with(['batch.recipients', 'responses']);
+
+        $paginator = $this->applySummaryCandidateSort(
+            $candidateQuery,
+            $request
+        )->paginate(
+            (int) ($request->input('per_page') ?: 10)
+        )->withQueryString();
+
+        $records = $this->buildSummaryCandidateRows(
+            $paginator->getCollection(),
+            $user
+        );
+
+        /*
+        |--------------------------------------------------------------------------
+        | Existing Filter Master Data
+        |--------------------------------------------------------------------------
+        */
+
+        $masterData = $this->buildBatchListingMasterData(
+            $request,
+            null,
+            true
+        );
+
+        $masterData['approval_status_options'] = [
+            ['value' => 'approved', 'label' => 'Approved'],
+            ['value' => 'pending', 'label' => 'Pending'],
+            ['value' => 'rejected', 'label' => 'Rejected'],
+            ['value' => 'skipped', 'label' => 'Skipped'],
+            ['value' => 'expired', 'label' => 'Expired'],
+        ];
+
+        $masterData['sort_options'][0]['value'] = 'new_to_old';
+        $masterData['sort_options'][1]['value'] = 'old_to_new';
+
+        // Work Manage-style recruiter dropdown, only for Super Admin.
+        if ($user->hasRole('super-admin')) {
+            $sourcingUserIds = AtsEmailApprovalBatchItem::query()
+                ->whereIn(
+                    'batch_id',
+                    AtsEmailApprovalBatch::query()
+                        ->where('organization_id', $user->organization_id)
+                        ->select('id')
+                )
+                ->whereNotNull('sourced_by')
+                ->select('sourced_by');
+
+            $masterData['users'] = User::query()
+                ->where('organization_id', $user->organization_id)
+                ->whereIn('id', $sourcingUserIds)
+                ->get()
+                ->map(fn ($recruiter) => [
+                    'id' => (int) $recruiter->id,
+                    'name' => $recruiter->full_name,
+                ])
+                ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+                ->values();
+        }
+
         return $this->responseData(
             200,
             'Bulk email approval summary fetched successfully.',
             [
                 'total' => (clone $query)->count(),
-
                 'pending' => (int) ($counts['pending'] ?? 0),
-
                 'in_progress' => (int) ($counts['in_progress'] ?? 0),
-
                 'completed' => (int) ($counts['completed'] ?? 0),
-
                 'skipped' => (int) ($counts['skipped'] ?? 0),
-
                 'expired' => (int) ($counts['expired'] ?? 0),
-
                 'candidate_summary' => [
                     'total' => (int) $itemCounts->sum(),
                     'approved' => (int) ($itemCounts['completed'] ?? 0),
@@ -1787,7 +2858,20 @@ class BulkEmailApprovalController extends Controller
                     'skipped' => (int) ($itemCounts['skipped'] ?? 0),
                     'expired' => (int) ($itemCounts['expired'] ?? 0),
                 ],
-                'master_data' => $this->buildBatchListingMasterData($request),
+                'master_data' => $masterData,
+                'job_summary' => $jobSummary,
+                'records' => $records,
+                'pagination' => [
+                    'current_page' => $paginator->currentPage(),
+                    'last_page' => $paginator->lastPage(),
+                    'per_page' => $paginator->perPage(),
+                    'total' => $paginator->total(),
+                    'from' => $paginator->firstItem(),
+                    'to' => $paginator->lastItem(),
+                    'next_page_url' => $paginator->nextPageUrl(),
+                    'prev_page_url' => $paginator->previousPageUrl(),
+                    'links' => $paginator->linkCollection(),
+                ],
             ]
         );
     }
@@ -2446,15 +3530,15 @@ class BulkEmailApprovalController extends Controller
         )
     )
 
-    && $prefillItems->every(function ($item) use ($user) {
+   && $prefillItems->unique('request_id')->every(function ($item) use ($user) {
 
-        return $this->canSubmitPrefillRequest(
-            $user,
-            $item->request
-        );
-    });
+       return $this->canSubmitPrefillRequest(
+           $user,
+           $item->request
+       );
+   });
 
-            if ($prefillItems->isNotEmpty() && ! $canSubmitPreparation) {
+            if (! $canSubmitPreparation) {
                 $candidates = $candidates->map(function ($candidate) {
                     $candidate['can_submit'] = false;
 
@@ -2709,12 +3793,12 @@ class BulkEmailApprovalController extends Controller
                     'filtered_candidates_count' => $filteredCandidates->count(),
                     'candidates' => $filteredCandidates,
                     'recipients' => [
-                          'internal_owners' => $internalOwners,
-                          'external_hr' => $externalHr,
-                          'total_recipients' => $internalOwners->count()
-                              + $externalHr->count(),
-                          'selected_recipients_count' => $selectedRecipientCount,
-                      ],
+                        'internal_owners' => $internalOwners,
+                        'external_hr' => $externalHr,
+                        'total_recipients' => $internalOwners->count()
+                            + $externalHr->count(),
+                        'selected_recipients_count' => $selectedRecipientCount,
+                    ],
                     'email_config' => $emailConfig,
                 ]
             )->header('Cache-Control', 'private, no-store');
@@ -2855,9 +3939,30 @@ class BulkEmailApprovalController extends Controller
         $user,
         ?AtsEmailPrefillRequest $prefill
     ): bool {
+
         return $prefill !== null
-            && (int) $prefill->organization_id === (int) $user->organization_id
+            && (int) $prefill->organization_id
+                === (int) $user->organization_id
+
             && $prefill->status === 'open'
+
+            && AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                $user,
+                (int) $prefill->job_id
+            );
+    }
+
+    protected function canRemindPrefillRequest(
+        $user,
+        ?AtsEmailPrefillRequest $prefill
+    ): bool {
+
+        return $prefill !== null
+            && (int) $prefill->organization_id
+                === (int) $user->organization_id
+
+            && $prefill->status === 'open'
+
             && (
                 $user->hasRole('super-admin')
                 || (int) $prefill->requested_by === (int) $user->id
@@ -3016,6 +4121,7 @@ class BulkEmailApprovalController extends Controller
         $summary['can_submit'] = $summary['can_submit']
             && $canSubmitPreparation;
         $summary['can_remind'] = $canSubmitPreparation
+    && $this->canRemindPrefillRequest($user, $prefill)
     && $summary['pending_candidates_count'] > 0;
 
         $job = $items->first()?->mapping;
@@ -3059,355 +4165,347 @@ class BulkEmailApprovalController extends Controller
         return $this->responseData(200, 'Email prefill requests fetched.', $page);
     }
 
-   public function emailPrefillDetails(Request $request, int $id)
-{
-    $user = $request->user();
+    public function emailPrefillDetails(Request $request, int $id)
+    {
+        $user = $request->user();
 
-    $prefill = $this->visiblePrefillQuery($user)
-        ->findOrFail($id);
+        $prefill = $this->visiblePrefillQuery($user)
+            ->findOrFail($id);
 
-    // Preserve existing prefill response and permissions.
-    $data = $this->prefillDetailsData($prefill, $user);
+        // Preserve existing prefill response and permissions.
+        $data = $this->prefillDetailsData($prefill, $user);
 
-    $items = collect();
-    $recipients = collect();
-    $deliveriesByItem = [];
+        $items = collect();
+        $recipients = collect();
+        $deliveriesByItem = [];
 
-    $batch = null;
-    $isPartialBatch = false;
+        $batch = null;
+        $isPartialBatch = false;
 
-    if ($prefill->email_approval_batch_id) {
+        if ($prefill->email_approval_batch_id) {
 
-        $batch = AtsEmailApprovalBatch::query()
-            ->where('organization_id', $user->organization_id)
-            ->where('job_id', $prefill->job_id)
-            ->where(
-                'pipeline_stage_id',
-                $prefill->pipeline_stage_id
-            )
-            ->find($prefill->email_approval_batch_id);
-    }
+            $batch = AtsEmailApprovalBatch::query()
+                ->where('organization_id', $user->organization_id)
+                ->where('job_id', $prefill->job_id)
+                ->where(
+                    'pipeline_stage_id',
+                    $prefill->pipeline_stage_id
+                )
+                ->find($prefill->email_approval_batch_id);
+        }
 
-    if ($batch) {
+        if ($batch) {
 
-        $mappingIds = collect($data['candidates'])
-            ->pluck('candidate_pipeline_mapping_id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
+            $mappingIds = collect($data['candidates'])
+                ->pluck('candidate_pipeline_mapping_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
 
-        // Load only candidates visible in this prefill response.
-        $items = AtsEmailApprovalBatchItem::query()
-            ->where('batch_id', $batch->id)
-            ->whereIn(
-                'candidate_pipeline_mapping_id',
-                $mappingIds
-            )
-            ->with('responses')
-            ->get()
-            ->keyBy('candidate_pipeline_mapping_id');
+            // Load only candidates visible in this prefill response.
+            $items = AtsEmailApprovalBatchItem::query()
+                ->where('batch_id', $batch->id)
+                ->whereIn(
+                    'candidate_pipeline_mapping_id',
+                    $mappingIds
+                )
+                ->with('responses')
+                ->get()
+                ->keyBy('candidate_pipeline_mapping_id');
 
-        $recipients = $batch->recipients()
-            ->orderBy('id')
-            ->get([
-                'id',
-                'batch_id',
-                'recipient_type',
-                'recipient_id',
-                'name',
-                'email',
-                'email_status',
-                'email_sent_at',
-                'send_count',
-            ]);
+            $recipients = $batch->recipients()
+                ->orderBy('id')
+                ->get([
+                    'id',
+                    'batch_id',
+                    'recipient_type',
+                    'recipient_id',
+                    'name',
+                    'email',
+                    'email_status',
+                    'email_sent_at',
+                    'send_count',
+                ]);
 
-        // Candidate-wise delivery records for partial batches.
-        $deliveries = AtsEmailApprovalBatchDelivery::query()
-            ->where('batch_id', $batch->id)
-            ->orderByDesc('id')
-            ->get([
-                'id',
-                'batch_id',
-                'batch_recipient_id',
-                'delivery_type',
-                'batch_item_ids',
-                'email_status',
-                'email_sent_at',
-            ]);
+            // Candidate-wise delivery records for partial batches.
+            $deliveries = AtsEmailApprovalBatchDelivery::query()
+                ->where('batch_id', $batch->id)
+                ->orderByDesc('id')
+                ->get([
+                    'id',
+                    'batch_id',
+                    'batch_recipient_id',
+                    'delivery_type',
+                    'batch_item_ids',
+                    'email_status',
+                    'email_sent_at',
+                ]);
 
-        $isPartialBatch = $deliveries->isNotEmpty();
+            $isPartialBatch = $deliveries->isNotEmpty();
 
-        foreach ($deliveries as $delivery) {
+            foreach ($deliveries as $delivery) {
 
-            foreach ($delivery->batch_item_ids ?? [] as $itemId) {
+                foreach ($delivery->batch_item_ids ?? [] as $itemId) {
 
-                $deliveriesByItem[(int) $itemId][] =
-                    $delivery;
+                    $deliveriesByItem[(int) $itemId][] =
+                        $delivery;
+                }
             }
         }
-    }
 
-    $canSendPreparation =
-        (bool) ($data['summary']['can_submit'] ?? false)
-        && (
-            ! $prefill->email_approval_batch_id
-            || (
-                $batch
-                && $isPartialBatch
-                && config(
-                    'bulk_email_approval.partial_prefill_enabled',
-                    false
+        $canSendPreparation =
+            (bool) ($data['summary']['can_submit'] ?? false)
+            && (
+                ! $prefill->email_approval_batch_id
+                || (
+                    $batch
+                    && $isPartialBatch
+                    && config(
+                        'bulk_email_approval.partial_prefill_enabled',
+                        false
+                    )
                 )
-            )
-        );
-
-    $data['candidates'] = collect($data['candidates'])
-        ->map(function ($row) use (
-            $batch,
-            $items,
-            $recipients,
-            $deliveriesByItem,
-            $isPartialBatch,
-            $canSendPreparation
-        ) {
-
-            $mappingId = (int)
-                $row['candidate_pipeline_mapping_id'];
-
-            $item = $items->get($mappingId);
-
-            $isSubmitted = $item !== null
-                || (bool) ($row['is_submitted'] ?? false);
-
-            $row['is_submitted'] = $isSubmitted;
-
-            $row['can_send_email'] =
-                $canSendPreparation
-                && ! $isSubmitted
-                && (bool) ($row['can_submit'] ?? false);
-
-            $row['email_sent'] = false;
-            $row['email_status'] = 'not_sent';
-            $row['email_sent_at'] = null;
-            $row['email_approval_status'] = 'not_sent';
-            $row['email_approval_details'] = null;
-
-            if (! $item || ! $batch) {
-                return $row;
-            }
-
-            $row['email_approval_batch_id'] =
-                (int) $batch->id;
-
-            $responses = $item->responses
-                ->keyBy('batch_recipient_id');
-
-            $itemDeliveries = collect(
-                $deliveriesByItem[(int) $item->id] ?? []
             );
 
-            $recipientDetails = $recipients
-                ->map(function ($recipient) use (
-                    $responses,
-                    $itemDeliveries,
-                    $isPartialBatch
-                ) {
+        $data['candidates'] = collect($data['candidates'])
+            ->map(function ($row) use (
+                $batch,
+                $items,
+                $recipients,
+                $deliveriesByItem,
+                $isPartialBatch,
+                $canSendPreparation
+            ) {
 
-                    $external =
-                        $recipient->recipient_type
-                        === 'external_hr';
+                $mappingId = (int)
+                    $row['candidate_pipeline_mapping_id'];
 
-                    $response = $external
-                        ? $responses->get($recipient->id)
-                        : null;
+                $item = $items->get($mappingId);
 
-                    if ($isPartialBatch) {
+                $isSubmitted = $item !== null
+                    || (bool) ($row['is_submitted'] ?? false);
 
-                        $attempts = $itemDeliveries
-                            ->where(
-                                'delivery_type',
-                                $external
-                                    ? 'external_approval'
-                                    : 'read_only_copy'
-                            );
+                $row['is_submitted'] = $isSubmitted;
 
-                        if ($external) {
+                $row['can_send_email'] =
+                    $canSendPreparation
+                    && ! $isSubmitted
+                    && (bool) ($row['can_submit'] ?? false);
 
-                            $attempts = $attempts->where(
-                                'batch_recipient_id',
-                                $recipient->id
-                            );
+                $row['email_sent'] = false;
+                $row['email_status'] = 'not_sent';
+                $row['email_sent_at'] = null;
+                $row['email_approval_status'] = 'not_sent';
+                $row['email_approval_details'] = null;
+
+                if (! $item || ! $batch) {
+                    return $row;
+                }
+
+                $row['email_approval_batch_id'] =
+                    (int) $batch->id;
+
+                $responses = $item->responses
+                    ->keyBy('batch_recipient_id');
+
+                $itemDeliveries = collect(
+                    $deliveriesByItem[(int) $item->id] ?? []
+                );
+
+                $recipientDetails = $recipients
+                    ->map(function ($recipient) use (
+                        $responses,
+                        $itemDeliveries,
+                        $isPartialBatch
+                    ) {
+
+                        $external =
+                            $recipient->recipient_type
+                            === 'external_hr';
+
+                        $response = $external
+                            ? $responses->get($recipient->id)
+                            : null;
+
+                        if ($isPartialBatch) {
+
+                            $attempts = $itemDeliveries
+                                ->where(
+                                    'delivery_type',
+                                    $external
+                                        ? 'external_approval'
+                                        : 'read_only_copy'
+                                );
+
+                            if ($external) {
+
+                                $attempts = $attempts->where(
+                                    'batch_recipient_id',
+                                    $recipient->id
+                                );
+                            }
+
+                            $latest = $attempts->first();
+
+                            $sent = $attempts
+                                ->where('email_status', 'sent');
+
+                            $lastSent = $sent
+                                ->sortByDesc('email_sent_at')
+                                ->first();
+
+                            $emailStatus = $lastSent
+                                ? 'sent'
+                                : (
+                                    $latest?->email_status
+                                    ?? 'not_sent'
+                                );
+
+                            $emailSentAt =
+                                $lastSent?->email_sent_at;
+
+                            $sendCount = $sent->count();
+
+                            $latestStatus =
+                                $latest?->email_status
+                                ?? 'not_sent';
+
+                        } else {
+
+                            // Preserve legacy full-batch email logic.
+                            $sendCount = (int)
+                                $recipient->send_count;
+
+                            $emailStatus = $sendCount > 0
+                                ? 'sent'
+                                : $recipient->email_status;
+
+                            $emailSentAt =
+                                $recipient->email_sent_at;
+
+                            $latestStatus =
+                                $recipient->email_status;
                         }
 
-                        $latest = $attempts->first();
+                        return [
+                            'batch_recipient_id' => (int) $recipient->id,
 
-                        $sent = $attempts
-                            ->where('email_status', 'sent');
+                            'recipient_type' => $recipient->recipient_type,
 
-                        $lastSent = $sent
-                            ->sortByDesc('email_sent_at')
-                            ->first();
+                            'recipient_id' => (int) $recipient->recipient_id,
 
-                        $emailStatus = $lastSent
-                            ? 'sent'
-                            : (
-                                $latest?->email_status
-                                ?? 'not_sent'
-                            );
+                            'name' => $recipient->name,
 
-                        $emailSentAt =
-                            $lastSent?->email_sent_at;
+                            'email' => $recipient->email,
 
-                        $sendCount = $sent->count();
+                            'read_only' => ! $external,
 
-                        $latestStatus =
-                            $latest?->email_status
-                            ?? 'not_sent';
+                            'email_sent' => $sendCount > 0,
 
-                    } else {
+                            'email_status' => $emailStatus,
 
-                        // Preserve legacy full-batch email logic.
-                        $sendCount = (int)
-                            $recipient->send_count;
+                            'latest_delivery_status' => $latestStatus,
 
-                        $emailStatus = $sendCount > 0
-                            ? 'sent'
-                            : $recipient->email_status;
+                            'email_sent_at' => $emailSentAt,
 
-                        $emailSentAt =
-                            $recipient->email_sent_at;
+                            'send_count' => $sendCount,
 
-                        $latestStatus =
-                            $recipient->email_status;
-                    }
+                            'response_status' => $response?->status,
+                        ];
+                    })
+                    ->values();
 
-                    return [
-                        'batch_recipient_id' =>
-                            (int) $recipient->id,
+                // Only personal external approval emails count here.
+                $externalRecipients = $recipientDetails
+                    ->where('recipient_type', 'external_hr');
 
-                        'recipient_type' =>
-                            $recipient->recipient_type,
+                $sentRecipients = $externalRecipients
+                    ->where('email_sent', true);
 
-                        'recipient_id' =>
-                            (int) $recipient->recipient_id,
+                $totalExternal = $externalRecipients->count();
 
-                        'name' => $recipient->name,
+                $totalSent = $sentRecipients->count();
 
-                        'email' => $recipient->email,
+                if (
+                    $totalExternal > 0
+                    && $totalSent === $totalExternal
+                ) {
 
-                        'read_only' => ! $external,
+                    $row['email_status'] = 'sent';
 
-                        'email_sent' => $sendCount > 0,
+                } elseif ($totalSent > 0) {
 
-                        'email_status' => $emailStatus,
+                    $row['email_status'] = 'partially_sent';
 
-                        'latest_delivery_status' =>
-                            $latestStatus,
+                } elseif (
+                    $externalRecipients
+                        ->where('email_status', 'pending')
+                        ->isNotEmpty()
+                ) {
 
-                        'email_sent_at' => $emailSentAt,
+                    $row['email_status'] = 'pending';
 
-                        'send_count' => $sendCount,
+                } elseif (
+                    $externalRecipients
+                        ->where('email_status', 'failed')
+                        ->isNotEmpty()
+                ) {
 
-                        'response_status' =>
-                            $response?->status,
-                    ];
-                })
-                ->values();
+                    $row['email_status'] = 'failed';
+                }
 
-            // Only personal external approval emails count here.
-            $externalRecipients = $recipientDetails
-                ->where('recipient_type', 'external_hr');
+                $row['email_sent'] = $totalSent > 0;
 
-            $sentRecipients = $externalRecipients
-                ->where('email_sent', true);
+                $row['email_sent_at'] = $sentRecipients
+                    ->max('email_sent_at');
 
-            $totalExternal = $externalRecipients->count();
+                $row['email_approval_status'] =
+                    match ($item->status) {
+                        'completed' => 'approved',
+                        'in_progress' => 'pending',
+                        default => $item->status,
+                    };
 
-            $totalSent = $sentRecipients->count();
+                $row['email_approval_details'] = [
 
-            if (
-                $totalExternal > 0
-                && $totalSent === $totalExternal
-            ) {
+                    'batch_id' => (int) $batch->id,
 
-                $row['email_status'] = 'sent';
+                    'batch_item_id' => (int) $item->id,
 
-            } elseif ($totalSent > 0) {
+                    'batch_status' => $batch->status,
 
-                $row['email_status'] = 'partially_sent';
+                    'item_status' => $item->status,
 
-            } elseif (
-                $externalRecipients
-                    ->where('email_status', 'pending')
-                    ->isNotEmpty()
-            ) {
+                    'email_subject' => $batch->email_subject,
 
-                $row['email_status'] = 'pending';
+                    'validity_days' => (int)
+                        $batch->validity_days,
 
-            } elseif (
-                $externalRecipients
-                    ->where('email_status', 'failed')
-                    ->isNotEmpty()
-            ) {
+                    'required_approval_count' => (int)
+                        $batch->required_approval_count,
 
-                $row['email_status'] = 'failed';
-            }
+                    'approved_count' => (int) $item->approved_count,
 
-            $row['email_sent'] = $totalSent > 0;
+                    'rejected_count' => (int) $item->rejected_count,
 
-            $row['email_sent_at'] = $sentRecipients
-                ->max('email_sent_at');
+                    'pending_count' => (int) $item->pending_count,
 
-            $row['email_approval_status'] =
-                match ($item->status) {
-                    'completed' => 'approved',
-                    'in_progress' => 'pending',
-                    default => $item->status,
-                };
+                    'submitted_at' => $item->created_at,
 
-            $row['email_approval_details'] = [
+                    'completed_at' => $item->completed_at,
 
-                'batch_id' => (int) $batch->id,
+                    'recipients' => $recipientDetails,
+                ];
 
-                'batch_item_id' => (int) $item->id,
+                return $row;
+            })
+            ->values();
 
-                'batch_status' => $batch->status,
-
-                'item_status' => $item->status,
-
-                'email_subject' => $batch->email_subject,
-
-                'validity_days' => (int)
-                    $batch->validity_days,
-
-                'required_approval_count' => (int)
-                    $batch->required_approval_count,
-
-                'approved_count' =>
-                    (int) $item->approved_count,
-
-                'rejected_count' =>
-                    (int) $item->rejected_count,
-
-                'pending_count' =>
-                    (int) $item->pending_count,
-
-                'submitted_at' => $item->created_at,
-
-                'completed_at' => $item->completed_at,
-
-                'recipients' => $recipientDetails,
-            ];
-
-            return $row;
-        })
-        ->values();
-
-    return $this->responseData(
-        200,
-        'Email prefill details fetched.',
-        $data
-    );
-}
+        return $this->responseData(
+            200,
+            'Email prefill details fetched.',
+            $data
+        );
+    }
 
     public function remindEmailPrefill(Request $request, int $id)
     {
@@ -3465,7 +4563,7 @@ class BulkEmailApprovalController extends Controller
                 */
 
                 if (
-                    ! $this->canSubmitPrefillRequest($user, $prefill)
+                    ! $this->canRemindPrefillRequest($user, $prefill)
                     || ! AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
                         $user,
                         (int) $prefill->job_id
@@ -3794,7 +4892,7 @@ class BulkEmailApprovalController extends Controller
             if (! $this->canSubmitPrefillRequest($user, $prefill)) {
                 return $this->responseData(
                     403,
-                    'Only the prefill requester or super admin can send email approval for this preparation.'
+                    'Only the super admin, job creator or email approval tagged recruiter can send email approval for this preparation.'
                 );
             }
 
@@ -4964,7 +6062,7 @@ class BulkEmailApprovalController extends Controller
                 ) {
                     return [
                         'status' => 403,
-                        'message' => 'Only the job creator, email approval sender or super admin can resend approval emails.',
+                        'message' => 'Only the super admin, job creator or email approval tagged recruiter can resend approval emails.',
                         'data' => null,
                     ];
                 }

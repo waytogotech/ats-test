@@ -17,18 +17,24 @@ use App\Services\Pipeline\CandidateRecruitmentStatusService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 
 class BulkEmailApprovalManualResponseService extends BulkEmailApprovalService
 {
-    public static function canAct(User $actor, AtsEmailApprovalBatch $batch, ?int $jobCreatorId): bool
-    {
-        return (int) $actor->organization_id === (int) $batch->organization_id
-            && (
-                $actor->hasRole('super-admin')
-                || (int) $batch->created_by === (int) $actor->id
-                || $jobCreatorId === (int) $actor->id
-            );
-    }
+   public static function canAct(
+    User $actor,
+    AtsEmailApprovalBatch $batch,
+    ?int $jobCreatorId
+): bool {
+
+    return (int) $actor->organization_id
+        === (int) $batch->organization_id
+
+        && AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+            $actor,
+            (int) $batch->job_id
+        );
+}
 
     public function submitManualResponse(
         User $actor,
@@ -59,7 +65,9 @@ class BulkEmailApprovalManualResponseService extends BulkEmailApprovalService
                 ->value('recruiter_id');
 
             if (! self::canAct($actor, $batch, $jobCreatorId === null ? null : (int) $jobCreatorId)) {
-                throw new AuthorizationException('Only the job creator, batch creator or super admin can respond on behalf of HR.');
+               throw new AuthorizationException(
+    'Only the super admin, job creator or email approval tagged recruiter can respond on behalf of HR.'
+);
             }
 
             if (! in_array($batch->status, ['pending', 'in_progress'], true)) {
