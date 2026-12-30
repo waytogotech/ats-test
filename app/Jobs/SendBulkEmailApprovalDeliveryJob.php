@@ -245,10 +245,13 @@ class SendBulkEmailApprovalDeliveryJob implements ShouldBeEncrypted, ShouldQueue
 
         // Preserve existing local testing email.
 
-        if (app()->environment('local')) {
-            $to = ['shashank.mor@workassist.in'];
-            $cc = [];
-        }
+       if (
+    app()->environment('local')
+    || config('bulk_email_approval.test_email_only', false)
+) {
+    $to = ['shashank.mor@workassist.in'];
+    $cc = [];
+}
 
         try {
 

@@ -148,9 +148,12 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
         [$batch, $recipient] = $prepared;
 
         // Local testing: never send to actual recipients.
-        $recipientEmail = app()->environment('local')
-            ? 'shashank.mor@workassist.in'
-            : $recipient->email;
+       $recipientEmail = (
+    app()->environment('local')
+    || config('bulk_email_approval.test_email_only', false)
+)
+    ? 'shashank.mor@workassist.in'
+    : $recipient->email;
 
         try {
 
@@ -270,11 +273,13 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
             ->pluck('id')
             ->all();
 
-        // Preserve existing local testing behaviour.
-        if (app()->environment('local')) {
-            $toEmails = ['shashank.mor@workassist.in'];
-            $ccEmails = [];
-        }
+        if (
+    app()->environment('local')
+    || config('bulk_email_approval.test_email_only', false)
+) {
+    $toEmails = ['shashank.mor@workassist.in'];
+    $ccEmails = [];
+}
 
         try {
 
