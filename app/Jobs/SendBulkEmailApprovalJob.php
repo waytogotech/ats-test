@@ -28,18 +28,27 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
 
     public $backoff = [30, 60, 120];
 
+    public bool $readOnlyCopy = false;
+
     public function __construct(
         public int $batchId,
         public int $recipientId,
-        public bool $resend = false
+        public bool $resend = false,
+        bool $readOnlyCopy = false
     ) {
+        $this->readOnlyCopy = $readOnlyCopy;
+
         $this->onQueue('default');
     }
 
     public function middleware(): array
     {
+        $lockKey = $this->readOnlyCopy
+            ? 'bulk-email-approval-copy-'.$this->batchId
+            : 'bulk-email-approval-recipient-'.$this->recipientId;
+
         return [
-            (new WithoutOverlapping('bulk-email-approval-recipient-'.$this->recipientId))
+            (new WithoutOverlapping($lockKey))
                 ->releaseAfter(30)
                 ->expireAfter(180),
         ];
@@ -47,6 +56,12 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
 
     public function handle(): void
     {
+        if ($this->readOnlyCopy) {
+            $this->sendReadOnlyCopy();
+
+            return;
+        }
+
         $token = Str::random(64);
         $tokenHash = hash('sha256', $token);
 
@@ -76,6 +91,15 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
             if (
                 ! $recipient ||
                 (! $this->resend && $recipient->email_status === 'sent')
+            ) {
+                return null;
+            }
+            if (
+                $this->resend
+                && (
+                    $recipient->recipient_type !== 'external_hr'
+                    || (int) $recipient->send_count < 1
+                )
             ) {
                 return null;
             }
@@ -196,6 +220,101 @@ class SendBulkEmailApprovalJob implements ShouldBeEncrypted, ShouldQueue
             if (! $batch->sent_at) {
                 $batch->update([
                     'sent_at' => now(),
+                ]);
+            }
+
+        }, 3);
+    }
+
+    private function sendReadOnlyCopy(): void
+    {
+        $batch = AtsEmailApprovalBatch::with([
+            'items',
+            'recipients',
+        ])->find($this->batchId);
+
+        if (
+            ! $batch
+            || in_array($batch->status, ['skipped', 'expired'], true)
+        ) {
+            return;
+        }
+
+        $toEmails = $batch->recipients
+            ->where('recipient_type', 'external_hr')
+            ->pluck('email')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        $internalRecipients = AtsEmailApprovalBatchRecipient::query()
+            ->where('batch_id', $batch->id)
+            ->where('recipient_type', 'internal_owner')
+            ->whereDoesntHave('responses')
+            ->where('email_status', '!=', 'sent')
+            ->get();
+
+        $ccEmails = $internalRecipients
+            ->pluck('email')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if (empty($toEmails) || empty($ccEmails)) {
+            return;
+        }
+
+        $internalRecipientIds = $internalRecipients
+            ->pluck('id')
+            ->all();
+
+        // Preserve existing local testing behaviour.
+        if (app()->environment('local')) {
+            $toEmails = ['shashank.mor@workassist.in'];
+            $ccEmails = [];
+        }
+
+        try {
+
+            Mail::to($toEmails)
+                ->cc($ccEmails)
+                ->send(
+                    new BulkEmailApprovalMail(
+                        $batch,
+                        null,
+                        null,
+                        true
+                    )
+                );
+
+        } catch (Throwable $e) {
+
+            AtsEmailApprovalBatchRecipient::query()
+                ->where('batch_id', $batch->id)
+                ->whereIn('id', $internalRecipientIds)
+                ->update([
+                    'email_status' => 'failed',
+                    'failure_reason' => Str::limit(
+                        $e->getMessage(),
+                        1000
+                    ),
+                ]);
+
+            throw $e;
+        }
+
+        DB::transaction(function () use ($internalRecipients) {
+
+            foreach ($internalRecipients as $recipient) {
+
+                $recipient->update([
+                    'email_status' => 'sent',
+                    'email_sent_at' => $recipient->email_sent_at ?? now(),
+                    'last_sent_at' => now(),
+                    'send_count' => (int) $recipient->send_count + 1,
+                    'failure_reason' => null,
                 ]);
             }
 

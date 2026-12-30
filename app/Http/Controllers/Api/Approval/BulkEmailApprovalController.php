@@ -19,6 +19,7 @@ use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
+use App\Services\Approval\BulkEmailApprovalDeliveryService;
 use App\Services\Approval\BulkEmailApprovalManualResponseService;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
 use App\Services\Approval\BulkEmailPrefillService;
@@ -26,6 +27,7 @@ use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateActivityLogger;
 use App\Services\CandidateApplicationService;
+use App\Services\Candidates\CandidateJobTrackerService;
 use App\Services\Pipeline\CandidateRecruitmentStatusService;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -1113,14 +1115,22 @@ class BulkEmailApprovalController extends Controller
         $batch->makeHidden('email_approval_job_id');
         $batch->setAttribute('can_send_email_approval', $canSendEmailApproval);
 
+        foreach ($batch->recipients as $recipient) {
+
+            $recipient->setAttribute(
+                'can_resend',
+                $canManualRespond
+                    && $recipient->recipient_type === 'external_hr'
+                    && (int) $recipient->send_count > 0
+                    && (int) $recipient->actionable_pending_count > 0
+            );
+        }
+
         $batch->setAttribute(
             'can_resend',
-            $canManageBatch
-                && $canSendEmailApproval
-                && in_array($batch->status, ['pending', 'in_progress'], true)
-                && $batch->recipients->contains(
-                    fn ($recipient) => (int) $recipient->actionable_pending_count > 0
-                )
+            $batch->recipients->contains(
+                fn ($recipient) => (bool) $recipient->can_resend
+            )
         );
 
         // Keep the saved batch status unchanged. This new field represents
@@ -1511,6 +1521,13 @@ class BulkEmailApprovalController extends Controller
                 'id' => (int) $row->company_id,
                 'name' => $row->company_name,
             ])
+            ->whereNotIn(
+                'id',
+                DB::table('ats_companies')
+                    ->where('company_code', 'WTG-DEFAULT')
+                    ->pluck('id')
+                    ->all()
+            )
             ->sortBy(fn ($company) => trim((string) $company['name']) === '' ? 1 : 0)
             ->unique('id')
             ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)->values();
@@ -1879,6 +1896,13 @@ class BulkEmailApprovalController extends Controller
                 ];
             })
             ->filter()
+            ->whereNotIn(
+                'id',
+                DB::table('ats_companies')
+                    ->where('company_code', 'WTG-DEFAULT')
+                    ->pluck('id')
+                    ->all()
+            )
             ->unique('id')
             ->sortBy('name')
             ->values();
@@ -2335,16 +2359,94 @@ class BulkEmailApprovalController extends Controller
             $jobSnapshot = $tracker->buildJobSnapshot($first);
             $manualValues = $request->input('manual_values', []) ?? [];
             $prefillItems = $this->openPrefillItems($user, $mappings->pluck('id'), (int) $request->pipeline_stage_id);
+            $partialPreparation = config(
+                'bulk_email_approval.partial_prefill_enabled',
+                false
+            )
+
+    && $prefillItems->count() === $mappings->count()
+
+    && $prefillItems->pluck('request_id')
+        ->unique()
+        ->count() === 1;
+
+            $previewPrefill = $partialPreparation
+                ? $prefillItems->first()->request
+                : null;
+
+            $lockedPreviewBatch = null;
+
+            if ($previewPrefill) {
+
+                $selectedFields =
+                    $tracker->normalizeSelectedFields(
+                        $previewPrefill->selected_fields
+                    );
+
+                $manualValues = [];
+
+                if (
+                    $previewPrefill->email_approval_batch_id
+
+                    && $canSendEmailApproval
+
+                    && $this->canSubmitPrefillRequest(
+                        $user,
+                        $previewPrefill
+                    )
+                ) {
+
+                    $lockedPreviewBatch =
+                        AtsEmailApprovalBatch::query()
+                            ->where(
+                                'organization_id',
+                                $user->organization_id
+                            )
+                            ->with('recipients')
+                            ->find(
+                                $previewPrefill->email_approval_batch_id
+                            );
+                }
+            }
             $manualValues = $this->mergePrefillValues($prefillItems, $manualValues, $selectedFields);
-            $candidates = $mappings->map(function ($mapping) use ($selectedFields, $manualValues, $prefillItems) {
+            $candidates = $mappings->map(function ($mapping) use (
+                $selectedFields,
+                $manualValues,
+                $prefillItems,
+                $user,
+                $canSendEmailApproval
+            ) {
+
                 $item = $prefillItems->get($mapping->id);
-                $row = $this->prefillCandidateRow($mapping, $selectedFields, $manualValues[$mapping->id] ?? [], $item);
+
+                $row = $this->prefillCandidateRow(
+                    $mapping,
+                    $selectedFields,
+                    $manualValues[$mapping->id] ?? [],
+                    $item,
+                    $user,
+                    $canSendEmailApproval,
+                    $item?->request?->selected_fields
+                );
 
                 return $row;
+
             })->values();
 
             $canSubmitPreparation = $canSendEmailApproval
+
+    && (
+        ! $lockedPreviewBatch
+
+        || in_array(
+            $lockedPreviewBatch->status,
+            ['pending', 'in_progress', 'completed'],
+            true
+        )
+    )
+
     && $prefillItems->every(function ($item) use ($user) {
+
         return $this->canSubmitPrefillRequest(
             $user,
             $item->request
@@ -2360,10 +2462,11 @@ class BulkEmailApprovalController extends Controller
             }
 
             $preparationSummary =
-                $prefillService->getPreparationSummary(
-                    $candidates,
-                    $canSendEmailApproval
-                );
+    $prefillService->getPreparationSummary(
+        $candidates,
+        $canSendEmailApproval,
+        $partialPreparation
+    );
 
             $preparationSummary['can_submit'] =
                 $preparationSummary['can_submit']
@@ -2425,17 +2528,40 @@ class BulkEmailApprovalController extends Controller
                 $request->input('required_approval_count') ?? 1
             );
             $selectedRecipients = [];
+            $selectedExternalRecipientCount = 0;
 
-            if (! empty($request->input('recipients'))) {
+            if ($lockedPreviewBatch) {
+                $requiredApprovalCount = (int) $lockedPreviewBatch->required_approval_count;
+
+                $selectedRecipients = $lockedPreviewBatch->recipients
+                    ->map(fn ($r) => [
+                        'recipient_type' => $r->recipient_type,
+                        'recipient_id' => (int) $r->recipient_id,
+                        'name' => $r->name,
+                        'email' => $r->email,
+                    ])
+                    ->all();
+
+                $selectedExternalRecipientCount = collect($selectedRecipients)
+                    ->where('recipient_type', 'external_hr')
+                    ->count();
+            } elseif (! empty($request->input('recipients'))) {
                 $selectedRecipients = $this->resolveSelectedRecipients(
                     $company,
                     $user,
                     $request->input('recipients')
                 );
 
-                if ($requiredApprovalCount > count($selectedRecipients)) {
+                $selectedExternalRecipientCount = collect($selectedRecipients)
+                    ->where('recipient_type', 'external_hr')
+                    ->count();
+
+                if (
+                    $selectedExternalRecipientCount > 0
+                    && $requiredApprovalCount > $selectedExternalRecipientCount
+                ) {
                     throw ValidationException::withMessages([
-                        'required_approval_count' => 'Required approval count cannot exceed total recipients.',
+                        'required_approval_count' => 'Required approval count cannot exceed selected External HR count.',
                     ]);
                 }
             }
@@ -2489,13 +2615,37 @@ class BulkEmailApprovalController extends Controller
                 })->unique('id')->sortBy('name')->values();
 
             $selectedRecipientCount = count($selectedRecipients);
+            if ($lockedPreviewBatch) {
+
+                $savedContacts = $lockedPreviewBatch->recipients
+                    ->map(fn ($r) => [
+
+                        'id' => (int) $r->recipient_id,
+
+                        'recipient_type' => $r->recipient_type,
+
+                        'name' => $r->name,
+
+                        'email' => $r->email,
+
+                        'is_selected' => true,
+                    ]);
+
+                $internalOwners = $savedContacts
+                    ->where('recipient_type', 'internal_owner')
+                    ->values();
+
+                $externalHr = $savedContacts
+                    ->where('recipient_type', 'external_hr')
+                    ->values();
+            }
 
             $emailConfig = [
                 'validity_days' => (int) ($request->input('validity_days') ?? 7),
                 'validity_options' => [1, 3, 7, 15, 30],
                 'required_approval_count' => $requiredApprovalCount,
                 'min_required_approval_count' => 1,
-                'max_required_approval_count' => $selectedRecipientCount,
+                'max_required_approval_count' => $selectedExternalRecipientCount,
                 'email_subject' => $request->input('email_subject')
                     ?? 'CV approval request | '.$jobSnapshot['job_title'],
                 'email_message' => $request->input('email_message')
@@ -2504,6 +2654,19 @@ class BulkEmailApprovalController extends Controller
                     .' role and confirm your decision for each candidate.',
                 'approval_condition_note' => $request->input('approval_condition_note'),
             ];
+            if ($lockedPreviewBatch) {
+
+                $emailConfig = array_replace($emailConfig, [
+
+                    'validity_days' => (int) $lockedPreviewBatch->validity_days,
+
+                    'email_subject' => $lockedPreviewBatch->email_subject,
+
+                    'email_message' => $lockedPreviewBatch->email_message,
+
+                    'approval_condition_note' => $lockedPreviewBatch->approval_condition_note,
+                ]);
+            }
 
             return $this->responseData(
                 200,
@@ -2513,6 +2676,9 @@ class BulkEmailApprovalController extends Controller
                     'pipeline_id' => (int) $first->pipeline_id,
                     'pipeline_stage_id' => (int) $request->pipeline_stage_id,
                     'can_send_email_approval' => $canSendEmailApproval,
+                    'prefill_request_id' => $previewPrefill?->id,
+                    'email_approval_batch_id' => $lockedPreviewBatch?->id,
+                    'email_config_locked' => $lockedPreviewBatch !== null,
                     'preparation_summary' => $preparationSummary,
                     'total_candidates' => $candidates->count(),
                     'resume_available_count' => $candidates->where(
@@ -2520,11 +2686,19 @@ class BulkEmailApprovalController extends Controller
                         true
                     )->count(),
                     'can_submit' => $canSubmitPreparation
-    && $candidates->every(
-        fn ($candidate) => $candidate['can_submit']
-    )
-    && $selectedRecipientCount > 0
-    && $requiredApprovalCount <= $selectedRecipientCount
+  && (
+      $partialPreparation
+
+      ? $candidates->contains(
+          fn ($candidate) => $candidate['can_submit']
+      )
+
+      : $candidates->every(
+          fn ($candidate) => $candidate['can_submit']
+      )
+  )
+    && $selectedExternalRecipientCount > 0
+    && $requiredApprovalCount <= $selectedExternalRecipientCount
     && filled($emailConfig['email_subject'])
     && filled($emailConfig['email_message']),
                     'fields' => $fields,
@@ -2534,12 +2708,12 @@ class BulkEmailApprovalController extends Controller
                     'filtered_candidates_count' => $filteredCandidates->count(),
                     'candidates' => $filteredCandidates,
                     'recipients' => [
-                        'internal_owners' => $internalOwners,
-                        'external_hr' => $externalHr,
-                        'total_recipients' => $internalOwners->count()
-                            + $externalHr->count(),
-                        'selected_recipients_count' => $selectedRecipientCount,
-                    ],
+                          'internal_owners' => $internalOwners,
+                          'external_hr' => $externalHr,
+                          'total_recipients' => $internalOwners->count()
+                              + $externalHr->count(),
+                          'selected_recipients_count' => $selectedRecipientCount,
+                      ],
                     'email_config' => $emailConfig,
                 ]
             )->header('Cache-Control', 'private, no-store');
@@ -2570,15 +2744,68 @@ class BulkEmailApprovalController extends Controller
         return $values;
     }
 
-    protected function prefillCandidateRow($mapping, array $fields, array $values, $item = null): array
-    {
-        $row = app(BulkEmailPrefillService::class)->getCandidateReadiness($mapping, $fields, $values, fn ($m) => $this->resolveBulkResume($m));
+    protected function prefillCandidateRow(
+        $mapping,
+        array $fields,
+        array $values,
+        $item = null,
+        ?User $actor = null,
+        bool $canManagePrefill = false,
+        ?array $openRequestFields = null
+    ): array {
+
+        $row = app(BulkEmailPrefillService::class)
+            ->getCandidateReadiness(
+                $mapping,
+                $fields,
+                $values,
+                fn ($m) => $this->resolveBulkResume($m)
+            );
+
         unset($row['resume_url']);
+
         $row['field_errors'] = (object) $row['field_errors'];
+
         $row['candidate_id'] = (int) $mapping->candidate_id;
-        $row['recruiter'] = $this->resolveSourcingRecruiter($mapping);
+
+        $row['recruiter'] =
+            $this->resolveSourcingRecruiter($mapping);
+
         $row['prefill_request_id'] = $item?->request_id;
-        $row['prefill_status'] = $item ? ($row['is_ready'] ? 'ready' : 'pending') : 'not_requested';
+
+        $row['prefill_status'] = $item
+            ? ($row['is_ready'] ? 'ready' : 'pending')
+            : 'not_requested';
+
+        $row['editable_system_fields'] = [];
+
+        if (
+            $actor !== null
+            && $item !== null
+            && $openRequestFields !== null
+            && (
+                $canManagePrefill
+                || (
+                    (int) $item->sourced_by === (int) $actor->id
+                    && $item->requested_at !== null
+                )
+            )
+            && app(CandidateJobTrackerService::class)
+                ->canFillMissingEmailPrefillProfile(
+                    $actor,
+                    $mapping
+                )
+        ) {
+
+            $row['editable_system_fields'] =
+                collect($row['missing_fields'])
+                    ->where('source', 'database')
+                    ->pluck('key')
+                    ->diff(['job_title'])
+                    ->intersect($openRequestFields)
+                    ->values()
+                    ->all();
+        }
 
         return $row;
     }
@@ -2666,12 +2893,109 @@ class BulkEmailApprovalController extends Controller
                     $i->manual_values ?? [],
                     array_flip($prefill->selected_fields)
                 ),
-                $i
+                $i,
+                $user,
+                $manager,
+                $prefill->status === 'open'
+                    ? $prefill->selected_fields
+                    : null
             ))
             ->values();
 
+        $deliveryService =
+    app(BulkEmailApprovalDeliveryService::class);
+
+        $partialBatch =
+            $prefill->email_approval_batch_id
+
+            && $deliveryService->isPartialBatch(
+                (int) $prefill->email_approval_batch_id
+            );
+
+        $partialPreparation = $partialBatch
+
+            || (
+                $prefill->status === 'open'
+
+                && config(
+                    'bulk_email_approval.partial_prefill_enabled',
+                    false
+                )
+            );
+
+        $partialBatchStatus = $partialBatch
+
+            ? AtsEmailApprovalBatch::query()
+                ->whereKey($prefill->email_approval_batch_id)
+                ->value('status')
+
+            : null;
+
+        if ($partialPreparation) {
+
+            $submittedIds =
+                app(BulkEmailPrefillService::class)
+                    ->submittedMappingIds($prefill);
+
+            $rows = $rows->map(function ($row) use (
+                $submittedIds,
+                $prefill
+            ) {
+
+                $submitted = in_array(
+                    (int) $row['candidate_pipeline_mapping_id'],
+                    $submittedIds,
+                    true
+                );
+
+                $row['is_submitted'] = $submitted;
+
+                $row['email_approval_batch_id'] = $submitted
+                    ? (int) $prefill->email_approval_batch_id
+                    : null;
+
+                if ($submitted) {
+
+                    $row['prefill_status'] = 'submitted';
+
+                    $row['cv_status'] = 'Submitted';
+
+                    $row['can_submit'] = false;
+
+                    $row['editable_system_fields'] = [];
+                }
+
+                $row['can_edit'] =
+                    $prefill->status === 'open'
+                    && ! $submitted;
+
+                return $row;
+            });
+        }
+
         $canSubmitPreparation = $manager
-            && $this->canSubmitPrefillRequest($user, $prefill);
+
+            && $this->canSubmitPrefillRequest(
+                $user,
+                $prefill
+            )
+
+            && (
+                ! $partialBatch
+
+                || (
+                    config(
+                        'bulk_email_approval.partial_prefill_enabled',
+                        false
+                    )
+
+                    && in_array(
+                        $partialBatchStatus,
+                        ['pending', 'in_progress', 'completed'],
+                        true
+                    )
+                )
+            );
 
         if (! $canSubmitPreparation) {
             $rows = $rows->map(function ($row) {
@@ -2684,7 +3008,8 @@ class BulkEmailApprovalController extends Controller
         $summary = app(BulkEmailPrefillService::class)
             ->getPreparationSummary(
                 $rows,
-                $manager && $prefill->status === 'open'
+                $manager && $prefill->status === 'open',
+                $partialPreparation
             );
 
         $summary['can_submit'] = $summary['can_submit']
@@ -2696,6 +3021,7 @@ class BulkEmailApprovalController extends Controller
 
         return [
             'prefill_request_id' => $prefill->id,
+            'email_approval_batch_id' => $prefill->email_approval_batch_id,
             'job_id' => $prefill->job_id,
             'job_details' => $job
                 ? app(BulkEmailApprovalTrackerService::class)
@@ -2816,12 +3142,13 @@ class BulkEmailApprovalController extends Controller
 
                 $pending = collect($details['candidates'])
                     ->filter(function ($candidate) use ($recruiterId) {
-                        return ! $candidate['is_ready']
-                            && (
-                                $recruiterId === null
-                                || (int) ($candidate['recruiter']['id'] ?? 0)
-                                    === $recruiterId
-                            );
+                        return ! ($candidate['is_submitted'] ?? false)
+    && ! $candidate['is_ready']
+                                && (
+                                    $recruiterId === null
+                                    || (int) ($candidate['recruiter']['id'] ?? 0)
+                                        === $recruiterId
+                                );
                     })
                     ->values();
 
@@ -3013,22 +3340,70 @@ class BulkEmailApprovalController extends Controller
         }
     }
 
-    public function saveEmailPrefill(Request $request, int $id, int $mappingId)
-    {
-        $data = $request->validate(['manual_values' => 'required|array', 'manual_values.*' => 'nullable|string|max:5000']);
+    public function saveEmailPrefill(
+        Request $request,
+        int $id,
+        int $mappingId
+    ) {
+        $data = $request->validate([
+            'manual_values' => 'required_without:tracker_values|array',
+            'manual_values.*' => 'nullable|string|max:5000',
+            'tracker_values' => 'required_without:manual_values|array|max:32',
+        ]);
+
         $user = $request->user();
+
         try {
-            DB::transaction(function () use ($user, $id, $mappingId, $data) {
-                $prefill = $this->visiblePrefillQuery($user)->where('status', 'open')->findOrFail($id);
-                $this->validateSelectedMappings($user, [$mappingId], (int) $prefill->pipeline_stage_id, false, true);
-                app(BulkEmailPrefillService::class)->updateManualValues($user, $id, $mappingId, $data['manual_values']);
+
+            DB::transaction(function () use (
+                $user,
+                $id,
+                $mappingId,
+                $data
+            ) {
+
+                $prefill = $this->visiblePrefillQuery($user)
+                    ->where('status', 'open')
+                    ->findOrFail($id);
+
+                $this->validateSelectedMappings(
+                    $user,
+                    [$mappingId],
+                    (int) $prefill->pipeline_stage_id,
+                    false,
+                    true
+                );
+
+                app(BulkEmailPrefillService::class)
+                    ->updateManualValues(
+                        $user,
+                        $id,
+                        $mappingId,
+                        $data['manual_values'] ?? [],
+                        $data['tracker_values'] ?? []
+                    );
+
             }, 3);
 
-            return $this->emailPrefillDetails($request, $id);
+            return $this->emailPrefillDetails(
+                $request,
+                $id
+            );
+
         } catch (ValidationException $e) {
-            return $this->responseData(422, collect($e->errors())->flatten()->first(), $e->errors());
+
+            return $this->responseData(
+                422,
+                collect($e->errors())->flatten()->first(),
+                $e->errors()
+            );
+
         } catch (AuthorizationException $e) {
-            return $this->responseData(403, $e->getMessage());
+
+            return $this->responseData(
+                403,
+                $e->getMessage()
+            );
         }
     }
 
@@ -3079,12 +3454,47 @@ class BulkEmailApprovalController extends Controller
                 );
             }
 
+            $partialEnabled = config(
+                'bulk_email_approval.partial_prefill_enabled',
+                false
+            );
+
+            if (
+                $prefill->email_approval_batch_id
+                && ! $partialEnabled
+            ) {
+
+                return $this->responseData(
+                    422,
+                    'Partial prefill submission is temporarily disabled.'
+                );
+            }
+
+            $mappingIds = $prefill->items()
+                ->pluck('candidate_pipeline_mapping_id')
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            if ($partialEnabled) {
+
+                $mappingIds = array_values(
+                    array_diff(
+                        $mappingIds,
+
+                        app(BulkEmailPrefillService::class)
+                            ->submittedMappingIds($prefill)
+                    )
+                );
+            }
+
             $request->merge([
-                'candidate_pipeline_mapping_ids' => $prefill->items()
-                    ->pluck('candidate_pipeline_mapping_id')
-                    ->map(fn ($id) => (int) $id)
-                    ->values()
-                    ->all(),
+
+                'candidate_pipeline_mapping_ids' => $partialEnabled
+                    && $request->has('candidate_pipeline_mapping_ids')
+
+                    ? $request->input('candidate_pipeline_mapping_ids')
+                    : $mappingIds,
 
                 'pipeline_stage_id' => (int) $prefill->pipeline_stage_id,
 
@@ -3092,6 +3502,52 @@ class BulkEmailApprovalController extends Controller
 
                 'manual_values' => [],
             ]);
+
+            if (
+                $partialEnabled
+                && $prefill->email_approval_batch_id
+            ) {
+
+                $existingBatch = AtsEmailApprovalBatch::query()
+                    ->where(
+                        'organization_id',
+                        $user->organization_id
+                    )
+                    ->with('recipients')
+                    ->find($prefill->email_approval_batch_id);
+
+                if (! $existingBatch) {
+
+                    return $this->responseData(
+                        422,
+                        'Saved approval batch is no longer available.'
+                    );
+                }
+
+                $request->merge([
+
+                    'required_approval_count' => $existingBatch->required_approval_count,
+
+                    'validity_days' => $existingBatch->validity_days,
+
+                    'approval_condition_note' => $existingBatch->approval_condition_note,
+
+                    'email_subject' => $existingBatch->email_subject,
+
+                    'email_message' => $existingBatch->email_message,
+
+                    'recipients' => $existingBatch->recipients
+                        ->map(fn ($r) => [
+
+                            'recipient_type' => $r->recipient_type,
+
+                            'recipient_id' => (int) $r->recipient_id,
+
+                        ])
+                        ->values()
+                        ->all(),
+                ]);
+            }
         }
         // END: PREFILL REQUEST PAYLOAD
 
@@ -3192,6 +3648,14 @@ class BulkEmailApprovalController extends Controller
 
                 $prefillItems = $this->openPrefillItems($user, $mappings->pluck('id'), (int) $request->pipeline_stage_id);
                 $prefillIds = $prefillItems->pluck('request_id')->unique()->values();
+                $partial = config(
+                    'bulk_email_approval.partial_prefill_enabled',
+                    false
+                ) && $request->filled('prefill_request_id');
+
+                $partialPrefill = null;
+
+                $existingBatch = null;
                 // START: VALIDATE SELECTED PREFILL REQUEST
                 if ($request->filled('prefill_request_id')) {
 
@@ -3214,26 +3678,188 @@ class BulkEmailApprovalController extends Controller
                             'Only the prefill requester or super admin can send email approval for this preparation.'
                         );
                     }
-                    if ($preparation->items()->pluck('candidate_pipeline_mapping_id')->map(fn ($id) => (int) $id)->sort()->values()->all() !== $mappings->pluck('id')->map(fn ($id) => (int) $id)->sort()->values()->all() || collect($preparation->selected_fields)->sort()->values()->all() !== collect($selectedFields)->sort()->values()->all()) {
-                        throw ValidationException::withMessages(['prefill_request_id' => 'Use the complete saved preparation and its selected fields.']);
+                    $savedIds = $preparation->items()
+                        ->pluck('candidate_pipeline_mapping_id')
+                        ->map(fn ($id) => (int) $id)
+                        ->sort()
+                        ->values()
+                        ->all();
+
+                    $chosenIds = $mappings->pluck('id')
+                        ->map(fn ($id) => (int) $id)
+                        ->sort()
+                        ->values()
+                        ->all();
+
+                    if (
+                        collect($preparation->selected_fields)
+                            ->sort()->values()->all()
+
+                        !== collect($selectedFields)
+                            ->sort()->values()->all()
+                    ) {
+                        throw ValidationException::withMessages([
+                            'prefill_request_id' => 'Use the complete saved preparation and its selected fields.',
+                        ]);
+                    }
+
+                    if (! $partial) {
+
+                        if (
+                            $preparation->email_approval_batch_id
+                            || $savedIds !== $chosenIds
+                        ) {
+
+                            throw ValidationException::withMessages([
+                                'prefill_request_id' => 'Use the complete saved preparation and its selected fields.',
+                            ]);
+                        }
+
+                    } else {
+
+                        if (
+                            array_diff($chosenIds, $savedIds)
+                            || $prefillItems->count() !== count($chosenIds)
+                        ) {
+                            throw ValidationException::withMessages([
+                                'candidate_pipeline_mapping_ids' => 'Select candidates from this preparation only.',
+                            ]);
+                        }
+
+                        $partialPrefill = $preparation;
+
+                        if ($preparation->email_approval_batch_id) {
+
+                            $existingBatch = AtsEmailApprovalBatch::query()
+                                ->where(
+                                    'organization_id',
+                                    $user->organization_id
+                                )
+                                ->lockForUpdate()
+                                ->findOrFail(
+                                    $preparation->email_approval_batch_id
+                                );
+
+                            if (
+                                ! app(BulkEmailApprovalDeliveryService::class)
+                                    ->isPartialBatch((int) $existingBatch->id)
+
+                                || ! in_array(
+                                    $existingBatch->status,
+                                    ['pending', 'in_progress', 'completed'],
+                                    true
+                                )
+
+                                || (int) $existingBatch->job_id
+                                    !== (int) $first->job_id
+
+                                || (int) $existingBatch->company_id
+                                    !== (int) $company->id
+
+                                || (int) $existingBatch->pipeline_id
+                                    !== (int) $first->pipeline_id
+
+                                || (int) $existingBatch->pipeline_stage_id
+                                    !== (int) $preparation->pipeline_stage_id
+                            ) {
+
+                                throw ValidationException::withMessages([
+                                    'prefill_request_id' => 'Saved approval batch cannot be extended.',
+                                ]);
+                            }
+
+                            if (
+                                array_intersect(
+                                    $chosenIds,
+                                    app(BulkEmailPrefillService::class)
+                                        ->submittedMappingIds($preparation)
+                                )
+                            ) {
+                                throw ValidationException::withMessages([
+                                    'candidate_pipeline_mapping_ids' => 'One or more selected candidates have already been submitted.',
+                                ]);
+                            }
+                        }
+
+                        $prefillItems = $preparation->items()
+                            ->whereIn(
+                                'candidate_pipeline_mapping_id',
+                                $chosenIds
+                            )
+                            ->lockForUpdate()
+                            ->get()
+                            ->keyBy('candidate_pipeline_mapping_id');
                     }
                 }
                 $manualValues = $this->mergePrefillValues($prefillItems, $manualValues, $selectedFields);
 
                 // END: BULK CANDIDATE TRACKER
 
-                $recipients = $this->resolveSelectedRecipients(
-                    $company,
-                    $user,
-                    $request->recipients
+                $recipients = $existingBatch
+
+    ? $existingBatch->recipients()
+        ->get()
+        ->map(fn ($recipient) => [
+            'recipient_type' => $recipient->recipient_type,
+            'recipient_id' => $recipient->recipient_id,
+            'name' => $recipient->name,
+            'email' => $recipient->email,
+        ])
+        ->all()
+
+    : $this->resolveSelectedRecipients(
+        $company,
+        $user,
+        $request->recipients
+    );
+
+                if ($existingBatch) {
+
+                    $currentRecipients =
+                        $this->resolveSelectedRecipients(
+                            $company,
+                            $user,
+                            array_map(fn ($r) => [
+                                'recipient_type' => $r['recipient_type'],
+                                'recipient_id' => $r['recipient_id'],
+                            ], $recipients)
+                        );
+
+                    foreach ($currentRecipients as $index => $current) {
+
+                        if (
+                            strcasecmp(
+                                $current['email'],
+                                $recipients[$index]['email']
+                            ) !== 0
+                        ) {
+
+                            throw ValidationException::withMessages([
+                                'recipients' => 'A saved approval recipient email has changed. The existing batch cannot be extended safely.',
+                            ]);
+                        }
+                    }
+                }
+
+                $requiredCount = (int) (
+                    $existingBatch
+                        ? $existingBatch->required_approval_count
+                        : $request->required_approval_count
                 );
 
-                $requiredCount = (int) $request->required_approval_count;
+                $externalRecipientCount = collect($recipients)
+                    ->where('recipient_type', 'external_hr')
+                    ->count();
 
-                if ($requiredCount > count($recipients)) {
-
+                if ($externalRecipientCount === 0) {
                     throw ValidationException::withMessages([
-                        'required_approval_count' => 'Required approval count cannot exceed total recipients.',
+                        'recipients' => 'Please select at least one External HR.',
+                    ]);
+                }
+
+                if ($requiredCount > $externalRecipientCount) {
+                    throw ValidationException::withMessages([
+                        'required_approval_count' => 'Required approval count cannot exceed selected External HR count.',
                     ]);
                 }
 
@@ -3278,7 +3904,7 @@ class BulkEmailApprovalController extends Controller
                     throw ValidationException::withMessages($validationErrors);
                 }
 
-                $batch = AtsEmailApprovalBatch::create([
+                $batch = $existingBatch ?? AtsEmailApprovalBatch::create([
 
                     'organization_id' => $user->organization_id,
                     'company_id' => $company->id,
@@ -3304,9 +3930,13 @@ class BulkEmailApprovalController extends Controller
                     'created_by' => $user->id,
                 ]);
 
-                $batchRecipients = collect();
+                $batchRecipients = $existingBatch
+    ? $existingBatch->recipients()->get()
+    : collect();
 
-                foreach ($recipients as $recipient) {
+                foreach (
+                    $existingBatch ? [] : $recipients as $recipient
+                ) {
 
                     $batchRecipients->push(
                         AtsEmailApprovalBatchRecipient::create([
@@ -3321,6 +3951,10 @@ class BulkEmailApprovalController extends Controller
                     );
                 }
 
+                $approvalRecipients = $batchRecipients
+                    ->where('recipient_type', 'external_hr')
+                    ->values();
+                $newItemIds = [];
                 foreach ($mappings as $mapping) {
 
                     $resumeUrl = $validatedResumeUrls[(int) $mapping->id];
@@ -3349,12 +3983,12 @@ class BulkEmailApprovalController extends Controller
 
                         'approved_count' => 0,
                         'rejected_count' => 0,
-                        'pending_count' => $batchRecipients->count(),
+                        'pending_count' => $approvalRecipients->count(),
 
                         'status' => 'pending',
                     ]);
-
-                    foreach ($batchRecipients as $recipient) {
+                    $newItemIds[] = (int) $item->id;
+                    foreach ($approvalRecipients as $recipient) {
 
                         AtsEmailApprovalBatchResponse::create([
                             'batch_item_id' => $item->id,
@@ -3376,14 +4010,104 @@ class BulkEmailApprovalController extends Controller
                         $user
                     );
                 }
+                if ($partial && $partialPrefill) {
+
+                    $deliveryService =
+                        app(BulkEmailApprovalDeliveryService::class);
+
+                    if ($existingBatch) {
+
+                        $batch->update([
+                            'status' => 'in_progress',
+                            'completed_at' => null,
+                        ]);
+                    }
+
+                    $remaining = array_diff(
+
+                        $partialPrefill->items()
+                            ->pluck('candidate_pipeline_mapping_id')
+                            ->map(fn ($id) => (int) $id)
+                            ->all(),
+
+                        $batch->items()
+                            ->pluck('candidate_pipeline_mapping_id')
+                            ->map(fn ($id) => (int) $id)
+                            ->all()
+                    );
+
+                    $partialPrefill->update([
+                        'email_approval_batch_id' => $batch->id,
+
+                        'status' => empty($remaining)
+                            ? 'submitted'
+                            : 'open',
+
+                        'submitted_by' => empty($remaining)
+                            ? $user->id
+                            : null,
+
+                        'submitted_at' => empty($remaining)
+                            ? now()
+                            : null,
+                    ]);
+
+                    if (
+                        $batchRecipients->contains(
+                            fn ($r) => $r->recipient_type === 'internal_owner'
+                        )
+                    ) {
+
+                        $deliveryService->queue(
+                            $batch,
+                            null,
+                            $newItemIds,
+                            (int) $user->id
+                        );
+                    }
+
+                    foreach ($approvalRecipients as $recipient) {
+
+                        $deliveryService->queue(
+                            $batch,
+                            $recipient,
+                            $newItemIds,
+                            (int) $user->id
+                        );
+                    }
+
+                    return $batch->fresh([
+                        'items',
+                        'recipients',
+                    ]);
+                }
 
                 /*
-|--------------------------------------------------------------------------
-| Dispatch Recipient-Wise Email Jobs
-|--------------------------------------------------------------------------
-*/
+                |--------------------------------------------------------------------------
+                | Common Read-Only Email: External TO / Internal CC
+                |--------------------------------------------------------------------------
+                */
 
-                foreach ($batchRecipients as $recipient) {
+                if (
+                    $batchRecipients->contains(
+                        fn ($recipient) => $recipient->recipient_type === 'internal_owner'
+                    )
+                ) {
+                    SendBulkEmailApprovalJob::dispatch(
+                        (int) $batch->id,
+                        0,
+                        false,
+                        true
+                    )->afterCommit();
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | Personal Approval Emails - External HR Only
+                |--------------------------------------------------------------------------
+                */
+
+                foreach ($approvalRecipients as $recipient) {
 
                     SendBulkEmailApprovalJob::dispatch(
                         (int) $batch->id,
@@ -3569,6 +4293,35 @@ class BulkEmailApprovalController extends Controller
                 );
 
                 $first = $mappings->first();
+                $openPrefill = $this->openPrefillItems(
+                    $user,
+                    $mappings->pluck('id'),
+                    (int) $request->pipeline_stage_id
+                );
+
+                foreach (
+                    $openPrefill->pluck('request_id')->unique()->sort() as $prefillId
+                ) {
+
+                    $preparation = AtsEmailPrefillRequest::query()
+                        ->where('organization_id', $user->organization_id)
+                        ->where('status', 'open')
+                        ->lockForUpdate()
+                        ->find($prefillId);
+
+                    if (
+                        $preparation?->email_approval_batch_id
+
+                        && app(BulkEmailApprovalDeliveryService::class)
+                            ->isPartialBatch(
+                                (int) $preparation->email_approval_batch_id
+                            )
+                    ) {
+                        throw ValidationException::withMessages([
+                            'prefill_request_id' => 'This preparation is partially submitted. Send remaining candidates using the existing preparation.',
+                        ]);
+                    }
+                }
 
                 $stage = PipelineStage::query()
                     ->where('pipeline_id', $first->pipeline_id)
@@ -3836,7 +4589,10 @@ class BulkEmailApprovalController extends Controller
                 $id
             ) {
 
-                $batch = $this->batchQuery($user)
+                $batch = $this->batchListingQuery(
+                    $user,
+                    $this->batchListingCreatorIds($user)
+                )
                     ->lockForUpdate()
                     ->find($id);
 
@@ -3849,10 +4605,22 @@ class BulkEmailApprovalController extends Controller
                     ];
                 }
 
-                if (! AtsJobInternalRecruiterResponsibility::canSendEmailApproval($user, (int) $batch->job_id)) {
+                $jobCreatorId = JobBasicDetail::query()
+                    ->whereKey($batch->job_id)
+                    ->value('recruiter_id');
+
+                if (
+                    ! BulkEmailApprovalManualResponseService::canAct(
+                        $user,
+                        $batch,
+                        $jobCreatorId === null
+                            ? null
+                            : (int) $jobCreatorId
+                    )
+                ) {
                     return [
                         'status' => 403,
-                        'message' => 'You do not have email approval permission for this job.',
+                        'message' => 'Only the job creator, email approval sender or super admin can resend approval emails.',
                         'data' => null,
                     ];
                 }
@@ -3913,6 +4681,23 @@ class BulkEmailApprovalController extends Controller
                 $skippedRecipients = [];
 
                 foreach ($recipients as $recipient) {
+                    if (
+                        $recipient->recipient_type !== 'external_hr'
+                        || (int) $recipient->send_count < 1
+                    ) {
+
+                        $skippedRecipients[] = [
+                            'id' => (int) $recipient->id,
+                            'name' => $recipient->name,
+                            'email' => $recipient->email,
+
+                            'reason' => $recipient->recipient_type !== 'external_hr'
+                                ? 'Resend is allowed only for External HR.'
+                                : 'The first approval email has not been sent successfully.',
+                        ];
+
+                        continue;
+                    }
 
                     $pendingCount = $recipient->responses()
                         ->where('status', 'pending')
@@ -3955,11 +4740,39 @@ class BulkEmailApprovalController extends Controller
                     |--------------------------------------------------------------------------
                     */
 
-                    SendBulkEmailApprovalJob::dispatch(
-                        (int) $batch->id,
-                        (int) $recipient->id,
-                        true
-                    )->afterCommit();
+                    $deliveryService =
+    app(BulkEmailApprovalDeliveryService::class);
+
+                    if ($deliveryService->isPartialBatch((int) $batch->id)) {
+
+                        $itemIds = $recipient->responses()
+                            ->where('status', 'pending')
+                            ->whereHas('item', fn ($items) => $items
+                                ->where('batch_id', $batch->id)
+                                ->whereIn('status', [
+                                    'pending',
+                                    'in_progress',
+                                ])
+                            )
+                            ->pluck('batch_item_id')
+                            ->map(fn ($itemId) => (int) $itemId)
+                            ->all();
+
+                        $deliveryService->queue(
+                            $batch,
+                            $recipient,
+                            $itemIds,
+                            (int) $user->id
+                        );
+
+                    } else {
+
+                        SendBulkEmailApprovalJob::dispatch(
+                            (int) $batch->id,
+                            (int) $recipient->id,
+                            true
+                        )->afterCommit();
+                    }
 
                     $queuedRecipients[] = [
 

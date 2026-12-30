@@ -36,24 +36,12 @@ class BulkEmailApprovalService
         }
 
         return DB::transaction(function () use ($token, $itemId, $status, $remarks) {
-            $tokenHash = hash('sha256', $token);
-            $recipientReference = AtsEmailApprovalBatchRecipient::query()
-                ->where('approval_token_hash', $tokenHash)
-                ->firstOrFail();
+           $link = app(BulkEmailApprovalDeliveryService::class)
+    ->resolveToken($token, true);
 
-            $batch = AtsEmailApprovalBatch::query()
-                ->lockForUpdate()->findOrFail($recipientReference->batch_id);
+$batch = $link['batch'];
 
-            $recipient = AtsEmailApprovalBatchRecipient::query()
-                ->where('batch_id', $batch->id)
-                ->where('approval_token_hash', $tokenHash)
-                ->lockForUpdate()->firstOrFail();
-
-            if (! $recipient->token_expires_at || now()->greaterThanOrEqualTo($recipient->token_expires_at)) {
-                throw ValidationException::withMessages([
-                    'token' => 'Email approval link has expired.',
-                ]);
-            }
+$recipient = $link['recipient'];
 
             if (in_array($batch->status, ['skipped', 'expired'], true)) {
                 throw ValidationException::withMessages([
@@ -61,9 +49,21 @@ class BulkEmailApprovalService
                 ]);
             }
 
-            $item = AtsEmailApprovalBatchItem::query()
-                ->where('batch_id', $batch->id)->whereKey($itemId)
-                ->lockForUpdate()->firstOrFail();
+    $itemQuery = AtsEmailApprovalBatchItem::query()
+    ->where('batch_id', $batch->id)
+    ->whereKey($itemId);
+
+if ($link['batch_item_ids'] !== null) {
+
+    $itemQuery->whereIn(
+        'id',
+        $link['batch_item_ids']
+    );
+}
+
+$item = $itemQuery
+    ->lockForUpdate()
+    ->firstOrFail();
 
             if (in_array($item->status, ['skipped', 'expired'], true)) {
                 throw ValidationException::withMessages([
@@ -241,7 +241,20 @@ class BulkEmailApprovalService
         $hasUnresolvedItems = $batch->items()
             ->whereIn('status', ['pending', 'in_progress'])->exists();
 
-        if (! $hasUnresolvedItems && $batch->items()->exists()) {
+        $hasOpenPreparation =
+    app(BulkEmailApprovalDeliveryService::class)
+        ->isPartialBatch((int) $batch->id)
+
+    && \App\Models\Approval\AtsEmailPrefillRequest::query()
+        ->where('email_approval_batch_id', $batch->id)
+        ->where('status', 'open')
+        ->exists();
+
+if (
+    ! $hasUnresolvedItems
+    && ! $hasOpenPreparation
+    && $batch->items()->exists()
+) {
             $batch->update([
                 'status' => 'completed',
                 'completed_at' => $batch->completed_at ?? now(),

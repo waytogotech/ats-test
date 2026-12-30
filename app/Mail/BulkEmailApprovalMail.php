@@ -15,11 +15,17 @@ class BulkEmailApprovalMail extends Mailable
 {
     use Queueable, SerializesModels;
 
-    public function __construct(
-        public AtsEmailApprovalBatch $batch,
-        public AtsEmailApprovalBatchRecipient $recipient,
-        public string $approvalUrl
-    ) {}
+  public ?array $batchItemIds = null;
+
+public function __construct(
+    public AtsEmailApprovalBatch $batch,
+    public ?AtsEmailApprovalBatchRecipient $recipient,
+    public ?string $approvalUrl,
+    public bool $readOnly = false,
+    ?array $batchItemIds = null
+) {
+    $this->batchItemIds = $batchItemIds;
+}
 
     public function build()
     {
@@ -39,23 +45,55 @@ class BulkEmailApprovalMail extends Mailable
             ->values()
             ->all();
 
-        $items = $this->batch->items;
+       $items = $this->batch->items;
+
+if ($this->batchItemIds !== null) {
+
+    $selectedItemIds = collect($this->batchItemIds)
+        ->map(fn ($id) => (int) $id)
+        ->unique()
+        ->values();
+
+    $items = $items
+        ->whereIn('id', $selectedItemIds->all())
+        ->values();
+
+    if (
+        $selectedItemIds->isEmpty()
+        || $items->count() !== $selectedItemIds->count()
+    ) {
+        throw new RuntimeException(
+            'Invalid selected batch items for email delivery.'
+        );
+    }
+}
 
         $jobDetails = $this->batch->job_snapshot ?? [];
 
         $resumeLinks = [];
 
-        $token = basename(
-            (string) parse_url(
-                $this->approvalUrl,
-                PHP_URL_PATH
-            )
-        );
+        $token = null;
 
-        if (! preg_match('/^[a-zA-Z0-9]{64}$/D', $token)) {
-            throw new RuntimeException(
-                'Invalid approval link token.'
+        if (! $this->readOnly) {
+
+            if (! $this->recipient || ! $this->approvalUrl) {
+                throw new RuntimeException(
+                    'Invalid approval recipient or URL.'
+                );
+            }
+
+            $token = basename(
+                (string) parse_url(
+                    $this->approvalUrl,
+                    PHP_URL_PATH
+                )
             );
+
+            if (! preg_match('/^[a-zA-Z0-9]{64}$/D', $token)) {
+                throw new RuntimeException(
+                    'Invalid approval link token.'
+                );
+            }
         }
 
         $mail = $this
@@ -115,13 +153,16 @@ class BulkEmailApprovalMail extends Mailable
                 );
             }
 
-            $resumeLinks[$item->id] = route(
-                'bulk-email-approvals.resume',
-                [
-                    'token' => $token,
-                    'itemId' => $item->id,
-                ]
-            );
+            if (! $this->readOnly) {
+
+                $resumeLinks[$item->id] = route(
+                    'bulk-email-approvals.resume',
+                    [
+                        'token' => $token,
+                        'itemId' => $item->id,
+                    ]
+                );
+            }
 
             $mail->attachFromStorageDisk(
                 'public',
@@ -139,6 +180,7 @@ class BulkEmailApprovalMail extends Mailable
             'columns' => $columns,
             'jobDetails' => $jobDetails,
             'resumeLinks' => $resumeLinks,
+            'readOnly' => $this->readOnly,
         ]);
     }
 }

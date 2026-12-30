@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use App\Models\Candidates\CandidatePipelineMapping;
 
 class CandidateJobTrackerService
 {
@@ -713,6 +714,129 @@ class CandidateJobTrackerService
             'candidate_key' => $candidateKey,
         ];
     }
+    public function canFillMissingEmailPrefillProfile(
+    User $actor,
+    CandidatePipelineMapping $mapping
+): bool {
+    $candidate = $mapping->candidate;
+
+    return $mapping->candidate_source === 'ats_candidate'
+        && $candidate !== null
+        && (int) $actor->organization_id > 0
+        && (int) $candidate->organization_id === (int) $actor->organization_id
+        && (
+            (int) $candidate->created_by === (int) $actor->id
+            || (int) $actor->id === 1
+            || $actor->hasRole('super-admin')
+        );
+}
+
+public function fillMissingEmailPrefillProfile(
+    User $actor,
+    CandidatePipelineMapping $mapping,
+    array $selectedFields,
+    array $trackerValues
+): void {
+    if ($trackerValues === []) {
+        return;
+    }
+
+    if (
+        $mapping->candidate_source !== 'ats_candidate'
+        || ! $mapping->candidate_id
+    ) {
+        throw ValidationException::withMessages([
+            'tracker_values' => [
+                'Only ATS candidate profiles can be updated from email prefill.',
+            ],
+        ]);
+    }
+
+    DB::transaction(function () use (
+        $actor,
+        $mapping,
+        $selectedFields,
+        $trackerValues
+    ) {
+        $candidate = Candidate::query()
+            ->where('organization_id', $actor->organization_id)
+            ->whereKey($mapping->candidate_id)
+            ->lockForUpdate()
+            ->firstOrFail();
+
+        $mapping->setRelation(
+            'candidate',
+            $candidate->load([
+                'professionalDetail',
+                'skills',
+            ])
+        );
+
+        if (
+            ! $this->canFillMissingEmailPrefillProfile(
+                $actor,
+                $mapping
+            )
+        ) {
+            throw ValidationException::withMessages([
+                'tracker_values' => [
+                    'You are not authorized to edit this candidate profile.',
+                ],
+            ]);
+        }
+
+        $tracker = app(
+            BulkEmailApprovalTrackerService::class
+        );
+
+        $review = $tracker->buildCandidateReview(
+            $mapping,
+            $selectedFields,
+            []
+        );
+
+        $allowedMissingFields = collect($tracker->fieldMaster())
+            ->where('source', 'database')
+            ->pluck('key')
+            ->diff(['job_title'])
+            ->intersect($selectedFields)
+            ->intersect($review['missing_fields'])
+            ->values()
+            ->all();
+
+        foreach ($trackerValues as $key => $value) {
+
+            if (! in_array($key, $allowedMissingFields, true)) {
+                throw ValidationException::withMessages([
+                    'tracker_values.'.$key => [
+                        'This field is not selected, is not a candidate profile field, or is already filled. Please refresh the prefill details.',
+                    ],
+                ]);
+            }
+
+            if (! $this->hasValue($value)) {
+                throw ValidationException::withMessages([
+                    'tracker_values.'.$key => [
+                        'Please enter a valid value for this missing field.',
+                    ],
+                ]);
+            }
+        }
+
+        $this->updateCandidateProfile(
+            [
+                'organization_id' => (int) $actor->organization_id,
+                'candidate_source' => 'ats_candidate',
+                'candidate_id' => (int) $candidate->id,
+                'job_id' => (int) $mapping->job_id,
+            ],
+            $actor,
+            $allowedMissingFields,
+            $trackerValues
+        );
+
+    }, 3);
+}
 
     /*
     |--------------------------------------------------------------------------

@@ -2,12 +2,14 @@
 
 namespace App\Services\Approval;
 
+use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Approval\AtsEmailPrefillRequest;
 use App\Models\Approval\AtsEmailPrefillRequestItem;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\User;
 use App\Services\AtsNotificationService;
+use App\Services\Candidates\CandidateJobTrackerService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -123,8 +125,51 @@ class BulkEmailPrefillService
 
     public function getPreparationSummary(
         Collection $candidates,
-        bool $canSendEmailApproval
+        bool $canSendEmailApproval,
+        bool $partialPreparation = false
     ): array {
+
+        if ($partialPreparation) {
+
+            $submitted = $candidates->filter(
+                fn ($row) => $row['is_submitted'] ?? false
+            );
+
+            $remaining = $candidates->reject(
+                fn ($row) => $row['is_submitted'] ?? false
+            )->values();
+
+            $summary = $this->getPreparationSummary(
+                $remaining,
+                $canSendEmailApproval
+            );
+
+            $summary['total_candidates'] =
+                $candidates->count();
+
+            $summary['submitted_candidates_count'] =
+                $submitted->count();
+
+            $summary['remaining_candidates_count'] =
+                $remaining->count();
+
+            $summary['ready_to_send_count'] =
+                $summary['ready_candidates_count'];
+
+            $summary['all_candidates_submitted'] =
+                $candidates->isNotEmpty()
+                && $remaining->isEmpty();
+
+            $summary['all_candidates_ready'] =
+                $candidates->isNotEmpty()
+                && $summary['pending_candidates_count'] === 0;
+
+            $summary['can_submit'] =
+                $canSendEmailApproval
+                && $summary['ready_to_send_count'] > 0;
+
+            return $summary;
+        }
 
         $totalCandidates = $candidates->count();
 
@@ -594,19 +639,38 @@ class BulkEmailPrefillService
     | Save Recruiter Manual Values
     |--------------------------------------------------------------------------
     */
+    public function submittedMappingIds(
+        AtsEmailPrefillRequest $prefill
+    ): array {
+
+        if (! $prefill->email_approval_batch_id) {
+            return [];
+        }
+
+        return AtsEmailApprovalBatchItem::query()
+            ->where(
+                'batch_id',
+                $prefill->email_approval_batch_id
+            )
+            ->pluck('candidate_pipeline_mapping_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
 
     public function updateManualValues(
         User $user,
         int $requestId,
         int $mappingId,
-        array $manualValues
+        array $manualValues,
+        array $trackerValues = []
     ): AtsEmailPrefillRequestItem {
 
         return DB::transaction(function () use (
             $user,
             $requestId,
             $mappingId,
-            $manualValues
+            $manualValues,
+            $trackerValues
         ) {
 
             $prefill = AtsEmailPrefillRequest::query()
@@ -643,11 +707,34 @@ class BulkEmailPrefillService
                 );
             }
 
+            if (in_array(
+                $mappingId,
+                $this->submittedMappingIds($prefill),
+                true
+            )) {
+                throw ValidationException::withMessages([
+                    'candidate_pipeline_mapping_id' => 'This candidate has already been submitted for email approval.',
+                ]);
+            }
             $manualValues =
                 $this->validateManualValues(
                     $manualValues,
                     $prefill->selected_fields
                 );
+            if ($trackerValues !== []) {
+
+                $mapping = $item->mapping()
+                    ->where('job_id', $prefill->job_id)
+                    ->firstOrFail();
+
+                app(CandidateJobTrackerService::class)
+                    ->fillMissingEmailPrefillProfile(
+                        $user,
+                        $mapping,
+                        $prefill->selected_fields,
+                        $trackerValues
+                    );
+            }
 
             $item->update([
                 'manual_values' => array_replace(

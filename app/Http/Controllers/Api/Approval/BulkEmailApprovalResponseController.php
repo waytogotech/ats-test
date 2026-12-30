@@ -11,6 +11,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
+use App\Services\Approval\BulkEmailApprovalDeliveryService;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Throwable;
 
 class BulkEmailApprovalResponseController extends Controller
@@ -29,47 +31,62 @@ class BulkEmailApprovalResponseController extends Controller
     |--------------------------------------------------------------------------
     */
 
-    protected function resolveRecipient(
-        string $token
-    ): AtsEmailApprovalBatchRecipient {
+  protected function resolveApprovalLink(
+    string $token
+): array {
 
-        if (! preg_match('/^[A-Za-z0-9]{64}$/D', $token)) {
-            abort(404, 'Invalid email approval link.');
-        }
+    if (! preg_match('/^[A-Za-z0-9]{64}$/D', $token)) {
+        abort(404, 'Invalid email approval link.');
+    }
 
-        $recipient = AtsEmailApprovalBatchRecipient::query()
-            ->with('batch')
-            ->where(
-                'approval_token_hash',
-                hash('sha256', $token)
-            )
+    try {
+
+        $link = app(
+            BulkEmailApprovalDeliveryService::class
+        )->resolveToken($token);
+
+    } catch (ModelNotFoundException $e) {
+
+        abort(404, 'Invalid email approval link.');
+
+    } catch (ValidationException $e) {
+
+        $message = collect($e->errors())
+            ->flatten()
             ->first();
 
-        if (! $recipient || ! $recipient->batch) {
-            abort(404, 'Invalid email approval link.');
-        }
-
-        if (
-            ! $recipient->token_expires_at
-            || now()->greaterThanOrEqualTo(
-                $recipient->token_expires_at
-            )
-        ) {
+        if ($message === 'Email approval link has expired.') {
             abort(410, 'Email approval link has expired.');
         }
 
-        if (
-            ! in_array(
-                $recipient->batch->status,
-                ['in_progress', 'completed'],
-                true
-            )
-        ) {
-            abort(403, 'This approval is no longer available.');
-        }
-
-        return $recipient;
+        abort(404, 'Invalid email approval link.');
     }
+
+    $batch = $link['batch'];
+
+    $recipient = $link['recipient'];
+
+    if (
+        ! in_array(
+            $batch->status,
+            ['in_progress', 'completed'],
+            true
+        )
+    ) {
+        abort(403, 'This approval is no longer available.');
+    }
+
+    $recipient->setRelation('batch', $batch);
+
+    // Use the expiry of the current email link.
+    // This does not update the recipient in the database.
+    $recipient->setAttribute(
+        'token_expires_at',
+        $link['token_expires_at']
+    );
+
+    return $link;
+}
 
     /*
     |--------------------------------------------------------------------------
@@ -77,39 +94,46 @@ class BulkEmailApprovalResponseController extends Controller
     |--------------------------------------------------------------------------
     */
 
-    protected function resolveItem(
-        AtsEmailApprovalBatchRecipient $recipient,
-        int $itemId
-    ): AtsEmailApprovalBatchItem {
+  protected function resolveItem(
+    AtsEmailApprovalBatchRecipient $recipient,
+    int $itemId,
+    ?array $batchItemIds = null
+): AtsEmailApprovalBatchItem {
 
-        $item = AtsEmailApprovalBatchItem::query()
-            ->where('batch_id', $recipient->batch_id)
-            ->whereHas('responses', function ($query) use (
-                $recipient
-            ) {
-                $query->where(
-                    'batch_recipient_id',
-                    $recipient->id
-                );
-            })
-            ->find($itemId);
-
-        if (! $item) {
-            abort(404, 'Candidate approval not found.');
-        }
-
-        if (
-            in_array(
-                $item->status,
-                ['skipped', 'expired'],
-                true
-            )
+    $item = AtsEmailApprovalBatchItem::query()
+        ->where('batch_id', $recipient->batch_id)
+        ->when(
+            $batchItemIds !== null,
+            function ($query) use ($batchItemIds) {
+                $query->whereIn('id', $batchItemIds);
+            }
+        )
+        ->whereHas('responses', function ($query) use (
+            $recipient
         ) {
-            abort(403, 'Candidate approval is no longer available.');
-        }
+            $query->where(
+                'batch_recipient_id',
+                $recipient->id
+            );
+        })
+        ->find($itemId);
 
-        return $item;
+    if (! $item) {
+        abort(404, 'Candidate approval not found.');
     }
+
+    if (
+        in_array(
+            $item->status,
+            ['skipped', 'expired'],
+            true
+        )
+    ) {
+        abort(403, 'Candidate approval is no longer available.');
+    }
+
+    return $item;
+}
 
     /*
     |--------------------------------------------------------------------------
@@ -137,12 +161,22 @@ class BulkEmailApprovalResponseController extends Controller
 
     public function showResponsePage(string $token)
     {
-        $recipient = $this->resolveRecipient($token);
+       $link = $this->resolveApprovalLink($token);
 
-        $batch = $recipient->batch;
+$recipient = $link['recipient'];
 
-        $items = AtsEmailApprovalBatchItem::query()
-            ->where('batch_id', $batch->id)
+$batch = $link['batch'];
+
+$batchItemIds = $link['batch_item_ids'];
+
+$items = AtsEmailApprovalBatchItem::query()
+    ->where('batch_id', $batch->id)
+    ->when(
+        $batchItemIds !== null,
+        function ($query) use ($batchItemIds) {
+            $query->whereIn('id', $batchItemIds);
+        }
+    )
             ->whereHas('responses', function ($query) use (
                 $recipient
             ) {
@@ -163,6 +197,7 @@ class BulkEmailApprovalResponseController extends Controller
             ])
             ->orderBy('id')
             ->get();
+            $batch->setRelation('items', $items);
 
         $items->each(function ($item) {
 
@@ -235,9 +270,15 @@ class BulkEmailApprovalResponseController extends Controller
         string $token,
         int $itemId
     ) {
-        $recipient = $this->resolveRecipient($token);
+       $link = $this->resolveApprovalLink($token);
 
-        $this->resolveItem($recipient, $itemId);
+$recipient = $link['recipient'];
+
+$this->resolveItem(
+    $recipient,
+    $itemId,
+    $link['batch_item_ids']
+);
 
         $validated = $request->validate([
             'status' => 'required|in:approved,rejected',
@@ -338,12 +379,15 @@ class BulkEmailApprovalResponseController extends Controller
         string $token,
         int $itemId
     ) {
-        $recipient = $this->resolveRecipient($token);
+       $link = $this->resolveApprovalLink($token);
 
-        $item = $this->resolveItem(
-            $recipient,
-            $itemId
-        );
+$recipient = $link['recipient'];
+
+$item = $this->resolveItem(
+    $recipient,
+    $itemId,
+    $link['batch_item_ids']
+);
 
         if (
             ! $item->resume_url
