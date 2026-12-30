@@ -7,6 +7,7 @@ use App\Models\Approval\AtsEmailApprovalBatchItem;
 use App\Models\Approval\AtsEmailApprovalBatchRecipient;
 use App\Models\Approval\AtsEmailApprovalBatchResponse;
 use App\Models\Candidates\CandidatePipelineMapping;
+use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\PipelineStage;
 use App\Models\User;
@@ -17,24 +18,39 @@ use App\Services\Pipeline\CandidateRecruitmentStatusService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use App\Models\Job\AtsJobInternalRecruiterResponsibility;
 
 class BulkEmailApprovalManualResponseService extends BulkEmailApprovalService
 {
-   public static function canAct(
-    User $actor,
-    AtsEmailApprovalBatch $batch,
-    ?int $jobCreatorId
-): bool {
+    public static function canAct(
+        User $actor,
+        AtsEmailApprovalBatch $batch,
+        ?int $jobCreatorId
+    ): bool {
 
-    return (int) $actor->organization_id
-        === (int) $batch->organization_id
+        return (int) $actor->organization_id
+            === (int) $batch->organization_id
 
-        && AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
-            $actor,
-            (int) $batch->job_id
-        );
-}
+            && AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
+                $actor,
+                (int) $batch->job_id
+            );
+    }
+
+    public static function canManualAct(
+        User $actor,
+        AtsEmailApprovalBatch $batch,
+        ?int $jobCreatorId
+    ): bool {
+        return (int) $actor->organization_id === (int) $batch->organization_id
+            && (
+                $actor->hasRole('super-admin')
+                || (
+                    $jobCreatorId !== null
+                    && $jobCreatorId === (int) $actor->id
+                )
+                || (int) $batch->created_by === (int) $actor->id
+            );
+    }
 
     public function submitManualResponse(
         User $actor,
@@ -64,10 +80,14 @@ class BulkEmailApprovalManualResponseService extends BulkEmailApprovalService
                 ->whereKey($batch->job_id)
                 ->value('recruiter_id');
 
-            if (! self::canAct($actor, $batch, $jobCreatorId === null ? null : (int) $jobCreatorId)) {
-               throw new AuthorizationException(
-    'Only the super admin, job creator or email approval tagged recruiter can respond on behalf of HR.'
-);
+            if (! self::canManualAct(
+                $actor,
+                $batch,
+                $jobCreatorId === null ? null : (int) $jobCreatorId
+            )) {
+                throw new AuthorizationException(
+                    'Only the super admin, job creator or email batch creator can respond on behalf of HR.'
+                );
             }
 
             if (! in_array($batch->status, ['pending', 'in_progress'], true)) {
