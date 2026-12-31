@@ -2,8 +2,10 @@
 
 namespace App\Services\Approval;
 
+use App\Models\Candidates\AtsCandidateJobTracker;
 use App\Models\Candidates\CandidatePipelineMapping;
 use App\Services\Candidates\CandidateJobTrackerService;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class BulkEmailApprovalTrackerService
@@ -232,11 +234,129 @@ class BulkEmailApprovalTrackerService
             : implode(' ', $parts);
     }
 
+    protected function getSavedCvManualValues(
+        CandidatePipelineMapping $mapping,
+        array $selectedFields
+    ): array {
+
+        $selectedManualFields = array_intersect_key(
+            self::MANUAL_FIELDS,
+            array_flip($selectedFields)
+        );
+
+        if (empty($selectedManualFields)) {
+            return [];
+        }
+
+        $mapping->loadMissing([
+            'job.companyDetail.company',
+            'pipeline',
+        ]);
+
+        $company = $mapping->job?->companyDetail?->company;
+
+        $organizationId = (int) $mapping->pipeline?->organization_id;
+
+        if (
+            ! $company
+            || $organizationId < 1
+            || (int) $mapping->job_id < 1
+        ) {
+            return [];
+        }
+
+        if ($mapping->candidate_source === 'ats_candidate') {
+
+            if ((int) $mapping->candidate_id < 1) {
+                return [];
+            }
+
+            $candidateKey = 'ats:'.$mapping->candidate_id;
+
+        } elseif (
+            $mapping->candidate_source === 'workassist_candidate'
+        ) {
+
+            if ((int) $mapping->external_candidate_id < 1) {
+                return [];
+            }
+
+            $candidateKey = 'wa:'.$mapping->external_candidate_id;
+
+        } else {
+            return [];
+        }
+
+        $record = AtsCandidateJobTracker::query()
+            ->where('organization_id', $organizationId)
+            ->where('company_id', $company->id)
+            ->where('job_id', $mapping->job_id)
+            ->where('candidate_source', $mapping->candidate_source)
+            ->where('candidate_key', $candidateKey)
+            ->first();
+
+        if (! $record) {
+            return [];
+        }
+
+        $savedValues = $record->manual_values ?? [];
+
+        $normalizedValues = [];
+
+        foreach ($savedValues as $savedKey => $value) {
+
+            $normalizedKey = Str::slug(
+                (string) $savedKey,
+                '_'
+            );
+
+            foreach ($selectedManualFields as $fieldKey => $label) {
+
+                if (
+                    $normalizedKey === $fieldKey
+                    || $normalizedKey === Str::slug($label, '_')
+                ) {
+
+                    // Prefer an existing canonical key if both
+                    // the field label and canonical key are saved.
+                    if (
+                        ! array_key_exists(
+                            $fieldKey,
+                            $normalizedValues
+                        )
+                        || $savedKey === $fieldKey
+                    ) {
+                        $normalizedValues[$fieldKey] = $value;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        return $normalizedValues;
+    }
+
     public function buildCandidateSnapshot(
         CandidatePipelineMapping $mapping,
         array $selectedFields,
         array $manualValues = []
     ): array {
+        /*
+    |--------------------------------------------------------------------------
+    | Reuse Saved CV Approval Manual Tracker Values
+    |--------------------------------------------------------------------------
+    */
+
+        $savedManualValues = $this->getSavedCvManualValues(
+            $mapping,
+            $selectedFields
+        );
+
+        $manualValues = array_replace(
+            $savedManualValues,
+            $manualValues
+        );
 
         if ($mapping->candidate_source === 'workassist_candidate') {
             return $this->buildWorkassistCandidateSnapshot(
