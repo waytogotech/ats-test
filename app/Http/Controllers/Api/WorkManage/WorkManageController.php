@@ -36,14 +36,14 @@ class WorkManageController extends Controller
         return response()->json(data_res($code, $message, $data), $code);
     }
 
- private function invalid(array $errors, bool $showActualMessage = true)
-{
-    if (
-        isset($errors['date_of_birth'])
-        || isset($errors['tracker_fields'])
-    ) {
-        $showActualMessage = true;
-    }
+    private function invalid(array $errors, bool $showActualMessage = true)
+    {
+        if (
+            isset($errors['date_of_birth'])
+            || isset($errors['tracker_fields'])
+        ) {
+            $showActualMessage = true;
+        }
 
         $defaultMessage = Config::get(
             'api_messages.invalid',
@@ -51,7 +51,7 @@ class WorkManageController extends Controller
         );
 
         return $this->reply(
-            422,
+            201,
             $showActualMessage
                 ? (collect($errors)->flatten()->first() ?? $defaultMessage)
                 : $defaultMessage,
@@ -548,7 +548,6 @@ class WorkManageController extends Controller
                 ],
             ]);
         }
-      
 
         $approvalRequest = Request::create(
             '/api/cv-approval/request',
@@ -589,35 +588,35 @@ class WorkManageController extends Controller
 
         if ($response->getStatusCode() !== 200 || ! $createdId) {
 
-    $message = (string) (
-        $body['message']
-            ?? 'CV approval request failed.'
-    );
+            $message = (string) (
+                $body['message']
+                    ?? 'CV approval request failed.'
+            );
 
-    /*
-    |--------------------------------------------------------------------------
-    | Forward Candidate Tracker Validation Errors
-    |--------------------------------------------------------------------------
-    */
+            /*
+            |--------------------------------------------------------------------------
+            | Forward Candidate Tracker Validation Errors
+            |--------------------------------------------------------------------------
+            */
 
- if (
-    $response->getStatusCode() === 422
-    && is_array($body['data'] ?? null)
-    && (
-        isset($body['data']['tracker_fields'])
-        || isset($body['data']['date_of_birth'])
-    )
-) {
-    throw ValidationException::withMessages(
-        $body['data']
-    );
-}
+            if (
+                $response->getStatusCode() === 422
+                && is_array($body['data'] ?? null)
+                && (
+                    isset($body['data']['tracker_fields'])
+                    || isset($body['data']['date_of_birth'])
+                )
+            ) {
+                throw ValidationException::withMessages(
+                    $body['data']
+                );
+            }
 
-    // Preserve all other existing CV approval errors.
-    throw ValidationException::withMessages([
-        'cv_approval_id' => [$message],
-    ]);
-}
+            // Preserve all other existing CV approval errors.
+            throw ValidationException::withMessages([
+                'cv_approval_id' => [$message],
+            ]);
+        }
 
         return $createdId;
     }
@@ -1075,171 +1074,6 @@ class WorkManageController extends Controller
         return $this->resolveInterestedApproval($task, 'workassist_candidate', $externalCandidateId, $status, $approvalId, $actor);
     }
 
-    // public function candidateSearch(Request $request)
-    // {
-    //     return $this->run(function () use ($request) {
-    //         $data = $this->validateInput($request, [
-    //             'email' => ['required', 'email', 'max:255'],
-    //             'mobile_number' => ['required', 'regex:/^[0-9]{10}$/'],
-    //         ]);
-
-    //         $email = strtolower(trim($data['email']));
-    //         $mobile = trim($data['mobile_number']);
-
-    //         // Search both fields independently: an email/mobile mismatch must not be hidden.
-    //         $atsCandidates = Candidate::query()
-    //             /* ->where('organization_id', $request->user()->organization_id) // Future organization scope */
-    //             ->where(function ($query) use ($email, $mobile) {
-    //                 $query->whereRaw('LOWER(TRIM(email)) = ?', [$email])
-    //                     ->orWhere('mobile_number', $mobile);
-    //             })
-    //             ->with('professionalDetail')
-    //             ->get()
-    //             ->map(function ($candidate) {
-    //                 $item = $candidate->toArray();
-    //                 $item['candidate_source'] = 'ats_candidate';
-    //                 $item['external_candidate_id'] = null;
-    //                 return $item;
-    //             });
-
-    //             $remoteCandidates = collect();
-
-    //         // $url = rtrim((string) env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/job-seekers';
-    //         // if (! filter_var($url, FILTER_VALIDATE_URL)) {
-    //         //     throw new \RuntimeException('WORKASSIST_API_URL is not configured correctly.');
-    //         // }
-
-    //         // $remoteCandidates = collect();
-    //         // foreach ([$email, $mobile] as $term) {
-    //         //     $page = 1;
-    //         //     do {
-    //         //         $response = Http::connectTimeout(8)->timeout(30)
-    //         //             ->withHeaders([
-    //         //                 'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
-    //         //                 'Accept' => 'application/json',
-    //         //             ])->post($url, [
-    //         //                 'search' => $term,
-    //         //                 'per_page' => 100,
-    //         //                 'page' => $page,
-    //         //             ]);
-
-    //         //         if (! $response->successful()) {
-    //         //             throw new \RuntimeException('Workassist candidate search failed with HTTP ' . $response->status());
-    //         //         }
-
-    //         //         $json = $response->json();
-    //         //         $items = data_get($json, 'data.job_seekers.data')
-    //         //             ?? data_get($json, 'data.candidates.data')
-    //         //             ?? data_get($json, 'data.data')
-    //         //             ?? data_get($json, 'data.job_seekers')
-    //         //             ?? data_get($json, 'data');
-    //         //         if (! is_array($items)) {
-    //         //             throw new \RuntimeException('Unexpected Workassist candidate search response format.');
-    //         //         }
-    //         //         if (isset($items['data']) && is_array($items['data'])) {
-    //         //             $items = $items['data'];
-    //         //         }
-    //         //         $remoteCandidates = $remoteCandidates->concat($items);
-    //         //         $lastPage = (int) (data_get($json, 'data.job_seekers.last_page')
-    //         //             ?? data_get($json, 'data.candidates.last_page')
-    //         //             ?? data_get($json, 'data.last_page') ?? 1);
-    //         //         $page++;
-    //         //         if ($page > 1000 && $page <= $lastPage) {
-    //         //             throw new \RuntimeException('Workassist candidate search pagination safety limit exceeded.');
-    //         //         }
-    //         //     } while ($page <= $lastPage);
-    //         // }
-
-    //         // $remoteCandidates = $remoteCandidates
-    //         //     ->filter(fn ($candidate) => is_array($candidate) && ! empty($candidate['id']))
-    //         //     ->unique(fn ($candidate) => (string) $candidate['id'])
-    //         //     ->map(function ($candidate) {
-    //         //         $candidate['candidate_source'] = 'workassist_candidate';
-    //         //         $candidate['external_candidate_id'] = $candidate['id'];
-    //         //         return $candidate;
-    //         //     });
-
-    //         $all = $atsCandidates->concat($remoteCandidates)->values();
-    //         $emailMatches = $all->filter(fn ($candidate) =>
-    //             strtolower(trim((string) data_get($candidate, 'email'))) === $email
-    //         );
-    //         $mobileMatches = $all->filter(function ($candidate) use ($mobile) {
-    //             $number = preg_replace('/\D+/', '', (string) data_get($candidate, 'mobile_number'));
-    //             return strlen($number) >= 10 && substr($number, -10) === $mobile;
-    //         });
-    //         $matched = $emailMatches->filter(function ($candidate) use ($mobile) {
-    //             $number = preg_replace('/\D+/', '', (string) data_get($candidate, 'mobile_number'));
-    //             return strlen($number) >= 10 && substr($number, -10) === $mobile;
-    //         })->values();
-
-    //         // A conflict anywhere across either platform takes precedence over success.
-    //         $emailMismatch = $emailMatches->count() > $matched->count();
-    //         $mobileMismatch = $mobileMatches->count() > $matched->count();
-    //         if ($emailMismatch || $mobileMismatch) {
-    //             $message = $emailMismatch && $mobileMismatch
-    //                 ? 'Email and mobile number belong to different candidates.'
-    //                 : ($emailMismatch
-    //                     ? 'Email is registered with another mobile number.'
-    //                     : 'Mobile number is registered with another email address.');
-    //             return $this->invalid([
-    //                 $emailMismatch ? 'email' : 'mobile_number' => [$message],
-    //             ]);
-    //         }
-
-    //         if ($matched->isEmpty()) {
-    //             if ($emailMatches->isNotEmpty()) {
-    //                 return $this->invalid(['mobile_number' => ['Email is registered with another mobile number.']]);
-    //             }
-    //             if ($mobileMatches->isNotEmpty()) {
-    //                 return $this->invalid(['email' => ['Mobile number is registered with another email address.']]);
-    //             }
-    //             return $this->reply(200, 'Candidate not found.', [
-    //                 'found' => false,
-    //                 'candidates' => [],
-    //             ]);
-    //         }
-
-    //         $candidates = $matched->map(function ($candidate) {
-    //             $source = data_get($candidate, 'candidate_source');
-    //             $isWorkassist = $source === 'workassist_candidate';
-    //             $id = (int) data_get($candidate, 'id', 0);
-    //             $name = data_get($candidate, 'full_name')
-    //                 ?: data_get($candidate, 'name')
-    //                 ?: trim(implode(' ', array_filter([
-    //                     data_get($candidate, 'first_name'),
-    //                     data_get($candidate, 'middle_name'),
-    //                     data_get($candidate, 'last_name'),
-    //                 ], fn ($part) => filled($part))));
-    //             $organization = data_get($candidate, 'professional_detail.current_organization')
-    //                 ?: data_get($candidate, 'professional_detail.current_company')
-    //                 ?: data_get($candidate, 'professional_detail.current_company_name')
-    //                 ?: data_get($candidate, 'current_organization')
-    //                 ?: data_get($candidate, 'current_company')
-    //                 ?: data_get($candidate, 'current_company_name');
-    //             $ctc = data_get($candidate, 'professional_detail.current_ctc')
-    //                 ?? data_get($candidate, 'professional_detail.ctc')
-    //                 ?? data_get($candidate, 'current_ctc')
-    //                 ?? data_get($candidate, 'ctc');
-
-    //             return [
-    //                 'candidate_id' => $isWorkassist ? null : $id,
-    //                 'candidate_source' => $source,
-    //                 'external_candidate_id' => $isWorkassist ? $id : null,
-    //                 'name' => $name ?: null,
-    //                 'email' => data_get($candidate, 'email'),
-    //                 'mobile_number' => data_get($candidate, 'mobile_number'),
-    //                 'current_organization' => $organization ?: null,
-    //                 'ctc' => $ctc,
-    //             ];
-    //         })->values();
-
-    //         return $this->reply(200, 'Candidate search completed.', [
-    //             'found' => true,
-    //             'candidates' => $candidates,
-    //         ]);
-    //     });
-    // }
-
     public function candidateSearch(Request $request)
     {
         return $this->run(function () use ($request) {
@@ -1252,7 +1086,7 @@ class WorkManageController extends Controller
             ]);
 
             $candidateStatusOwner = null;
-$trackerJob = null;
+            $trackerJob = null;
 
             if (! empty($data['job_id']) || ! empty($data['job_source'])) {
                 if (empty($data['job_id']) || empty($data['job_source'])) {
@@ -1266,12 +1100,12 @@ $trackerJob = null;
                     isset($data['user_id']) ? (int) $data['user_id'] : null
                 );
 
-            // Reuse existing job visibility and active-job verification.
-$trackerJob = $this->jobForOwner(
-    $candidateStatusOwner,
-    $data['job_source'],
-    (int) $data['job_id']
-);
+                // Reuse existing job visibility and active-job verification.
+                $trackerJob = $this->jobForOwner(
+                    $candidateStatusOwner,
+                    $data['job_source'],
+                    (int) $data['job_id']
+                );
             }
 
             $email = strtolower(trim($data['email']));
@@ -1398,71 +1232,70 @@ $trackerJob = $this->jobForOwner(
                     )
                     ->values();
 
-           $candidates = $resultCandidates->map(function ($candidate) use (
-    $data,
-    $candidateStatusOwner,
-    $trackerJob,
-    $searchErrors,
-    $request
-) {
-    $source = data_get($candidate, 'candidate_source');
-    $isWorkassist = $source === 'workassist_candidate';
-    $id = (int) data_get($candidate, 'id', 0);
+            $candidates = $resultCandidates->map(function ($candidate) use (
+                $data,
+                $candidateStatusOwner,
+                $trackerJob,
+                $searchErrors,
+                $request
+            ) {
+                $source = data_get($candidate, 'candidate_source');
+                $isWorkassist = $source === 'workassist_candidate';
+                $id = (int) data_get($candidate, 'id', 0);
 
-    /*
-    |--------------------------------------------------------------------------
-    | Company Wise Candidate Tracker Completion
-    |--------------------------------------------------------------------------
-    */
+                /*
+                |--------------------------------------------------------------------------
+                | Company Wise Candidate Tracker Completion
+                |--------------------------------------------------------------------------
+                */
 
-    $canSubmit = null;
+                $canSubmit = null;
 
-    if (
-        $candidateStatusOwner
-        && $trackerJob
-        && empty($searchErrors)
-        && $id > 0
-    ) {
-        try {
+                if (
+                    $candidateStatusOwner
+                    && $trackerJob
+                    && empty($searchErrors)
+                    && $id > 0
+                ) {
+                    try {
 
-            $tracker = app(
-                CandidateJobTrackerService::class
-            )->preview(
-                $trackerJob['job'],
-                $request->user(),
-                [
-                    'job_source' => $data['job_source'],
+                        $tracker = app(
+                            CandidateJobTrackerService::class
+                        )->preview(
+                            $trackerJob['job'],
+                            $request->user(),
+                            [
+                                'job_source' => $data['job_source'],
 
-                    'external_job_id' =>
-                        $trackerJob['external_job_id'] ?? null,
+                                'external_job_id' => $trackerJob['external_job_id'] ?? null,
 
-                    'candidate_source' => $source,
+                                'candidate_source' => $source,
 
-                    'candidate_id' => $isWorkassist
-                        ? null
-                        : $id,
+                                'candidate_id' => $isWorkassist
+                                    ? null
+                                    : $id,
 
-                    'external_candidate_id' => $isWorkassist
-                        ? $id
-                        : null,
-                ]
-            );
+                                'external_candidate_id' => $isWorkassist
+                                    ? $id
+                                    : null,
+                            ]
+                        );
 
-            $canSubmit = $tracker['can_submit'] ?? null;
+                        $canSubmit = $tracker['can_submit'] ?? null;
 
-        } catch (Throwable $e) {
+                    } catch (Throwable $e) {
 
-            Log::warning(
-                'WorkManage candidate tracker preview failed.',
-                [
-                    'job_id' => $data['job_id'],
-                    'candidate_source' => $source,
-                    'candidate_id' => $id,
-                    'error_type' => get_class($e),
-                ]
-            );
-        }
-    }
+                        Log::warning(
+                            'WorkManage candidate tracker preview failed.',
+                            [
+                                'job_id' => $data['job_id'],
+                                'candidate_source' => $source,
+                                'candidate_id' => $id,
+                                'error_type' => get_class($e),
+                            ]
+                        );
+                    }
+                }
                 $name = data_get($candidate, 'full_name')
                     ?: data_get($candidate, 'name')
                     ?: trim(implode(' ', array_filter([
@@ -1491,17 +1324,17 @@ $trackerJob = $this->jobForOwner(
                     'current_organization' => $organization ?: null,
                     'ctc' => $ctc,
 
-'can_submit' => $canSubmit,
+                    'can_submit' => $canSubmit,
 
-'calling_statuses' => $candidateStatusOwner
-                        ? $this->newCandidateCallingStatuses(
-                            (int) $candidateStatusOwner->organization_id,
-                            (int) $data['job_id'],
-                            $data['job_source'],
-                            $source,
-                            $id
-                        )
-                        : [],
+                    'calling_statuses' => $candidateStatusOwner
+                                            ? $this->newCandidateCallingStatuses(
+                                                (int) $candidateStatusOwner->organization_id,
+                                                (int) $data['job_id'],
+                                                $data['job_source'],
+                                                $source,
+                                                $id
+                                            )
+                                            : [],
                 ];
             })->values();
             if (! empty($searchErrors)) {
@@ -2510,6 +2343,13 @@ $trackerJob = $this->jobForOwner(
                     'id' => (int) $job['company_id'],
                     'name' => $job['company_name'],
                 ])
+                ->whereNotIn(
+                    'id',
+                    DB::table('ats_companies')
+                        ->where('company_code', 'WTG-DEFAULT')
+                        ->pluck('id')
+                        ->all()
+                )
                 ->unique('id')
                 ->sort(fn ($a, $b) => strnatcasecmp($a['name'], $b['name'])
                 )
