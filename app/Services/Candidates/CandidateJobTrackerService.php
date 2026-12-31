@@ -22,6 +22,14 @@ use Illuminate\Validation\ValidationException;
 
 class CandidateJobTrackerService
 {
+    // Only candidate-level fields can be reused across jobs.
+    private const WORKASSIST_COMMON_FIELDS = [
+        'full_name', 'email', 'mobile_number', 'gender', 'date_of_birth',
+        'current_company', 'current_job_title', 'current_ctc',
+        'total_experience', 'highest_education', 'skills',
+        'current_location', 'notice_period',
+    ];
+
     /*
     |--------------------------------------------------------------------------
     | Preview Candidate Tracker
@@ -228,6 +236,17 @@ class CandidateJobTrackerService
                 ]);
             }
 
+            if ($isWorkassist) {
+                $this->saveWorkassistCommonProfile(
+                    $state['identity'],
+                    array_intersect_key(
+                        $response['tracker_values'],
+                        $trackerValues
+                    ),
+                    (int) $actor->id
+                );
+            }
+
             $response['tracker_id'] = $record->id;
 
             return $response;
@@ -359,9 +378,23 @@ class CandidateJobTrackerService
 
         // The approval check reads the saved tracker only. The preview and
         // save still use the existing Workassist read API for prefilling.
+        $commonProfile = $isWorkassist && ! $checkingWorkassistApproval
+            ? $this->getWorkassistCommonProfile(
+                (int) $identity['organization_id'],
+                (int) $identity['external_candidate_id']
+            )
+            : [];
+
         $profileValues = $isWorkassist && $checkingWorkassistApproval
             ? []
             : $this->resolveCandidateValues($identity, $job);
+
+        if ($isWorkassist && ! $checkingWorkassistApproval) {
+            $profileValues = $this->fillWorkassistCommonFields(
+                $profileValues,
+                $commonProfile
+            );
+        }
 
         $savedSystemValues = [];
 
@@ -795,6 +828,14 @@ class CandidateJobTrackerService
             );
         }
 
+        $values = $this->fillWorkassistCommonFields(
+            $values,
+            $this->getWorkassistCommonProfile(
+                (int) $mapping->pipeline->organization_id,
+                (int) $mapping->external_candidate_id
+            )
+        );
+
         $record = AtsCandidateJobTracker::query()
             ->where('organization_id', $mapping->pipeline->organization_id)
             ->where('job_id', $mapping->job_id)
@@ -937,7 +978,109 @@ class CandidateJobTrackerService
                     'tracker_values' => 'Unable to save Workassist email tracker.',
                 ]);
             }
+
+            $this->saveWorkassistCommonProfile(
+                $identity,
+                $validated,
+                (int) $actor->id
+            );
         }, 3);
+    }
+
+    private function getWorkassistCommonProfile(
+        int $organizationId,
+        int $externalCandidateId
+    ): array {
+        $saved = DB::table('ats_workassist_candidate_profiles')
+            ->where('organization_id', $organizationId)
+            ->where('external_candidate_id', $externalCandidateId)
+            ->value('profile_values');
+
+        return $this->filterWorkassistCommonFields(
+            $saved === null ? [] : json_decode($saved, true, 512, JSON_THROW_ON_ERROR)
+        );
+    }
+
+    private function filterWorkassistCommonFields(array $values): array
+    {
+        return array_filter(
+            array_intersect_key(
+                $values,
+                array_flip(self::WORKASSIST_COMMON_FIELDS)
+            ),
+            fn ($value) => $this->hasValue($value)
+        );
+    }
+
+    private function fillWorkassistCommonFields(
+        array $profileValues,
+        array $commonValues
+    ): array {
+        foreach ($commonValues as $key => $value) {
+            // Live Workassist values remain authoritative when available.
+            if (! $this->hasValue($profileValues[$key] ?? null)) {
+                $profileValues[$key] = $value;
+            }
+        }
+
+        return $profileValues;
+    }
+
+    // Called inside the existing tracker save transaction, never on preview
+    // or CV approval validation. Only explicitly validated input is stored.
+    private function saveWorkassistCommonProfile(
+        array $identity,
+        array $validatedValues,
+        int $actorId
+    ): void {
+        if ($identity['candidate_source'] !== 'workassist_candidate') {
+            return;
+        }
+
+        $values = $this->filterWorkassistCommonFields($validatedValues);
+
+        if ($values === []) {
+            return;
+        }
+
+        $key = [
+            'organization_id' => (int) $identity['organization_id'],
+            'external_candidate_id' => (int) $identity['external_candidate_id'],
+        ];
+
+        // The unique organization/candidate key also serializes first writes
+        // from different jobs. Never replace another job's saved fields.
+        DB::table('ats_workassist_candidate_profiles')->insertOrIgnore(
+            array_merge($key, [
+                'profile_values' => '{}',
+                'created_by' => $actorId,
+                'updated_by' => $actorId,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ])
+        );
+
+        $query = DB::table('ats_workassist_candidate_profiles')->where($key);
+        $record = $query->lockForUpdate()->first();
+
+        if (! $record) {
+            throw ValidationException::withMessages([
+                'tracker_values' => 'Unable to save Workassist common profile.',
+            ]);
+        }
+
+        $existing = $this->filterWorkassistCommonFields(
+            json_decode($record->profile_values, true, 512, JSON_THROW_ON_ERROR)
+        );
+
+        $query->update([
+            'profile_values' => json_encode(
+                array_replace($existing, $values),
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
+            ),
+            'updated_by' => $actorId,
+            'updated_at' => now(),
+        ]);
     }
 
     public function canFillMissingEmailPrefillProfile(
@@ -1857,8 +2000,8 @@ class CandidateJobTrackerService
     | Validate Workassist Job-Specific System Values
     |--------------------------------------------------------------------------
     |
-    | These values are only persisted in ats_candidate_job_trackers.
-    | Do not apply ATS candidate uniqueness rules or update candidate profiles.
+    | These values are persisted only in ATS-local job/common trackers.
+    | Do not apply ATS candidate uniqueness rules or update Workassist profiles.
     |
     */
 
