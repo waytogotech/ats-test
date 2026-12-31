@@ -1249,7 +1249,7 @@ class WorkManageController extends Controller
                 |--------------------------------------------------------------------------
                 */
 
-                $canSubmit = null;
+                $canSubmit = false;
 
                 if (
                     $candidateStatusOwner
@@ -1281,7 +1281,7 @@ class WorkManageController extends Controller
                             ]
                         );
 
-                        $canSubmit = $tracker['can_submit'] ?? null;
+                        $canSubmit = ($tracker['can_submit'] ?? false) === true;
 
                     } catch (Throwable $e) {
 

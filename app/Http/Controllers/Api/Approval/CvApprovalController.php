@@ -9,7 +9,6 @@ use App\Models\AtsCommon\AtsUserRecruiterMapping;
 use App\Models\Candidates\Candidate;
 use App\Models\Common\City;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
-use App\Services\Candidates\CandidateJobTrackerService;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\JobPipelineMapping;
 use App\Models\User;
@@ -17,6 +16,7 @@ use App\Services\Approvals\ApprovalQueryService;
 use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\CandidateApplicationService;
+use App\Services\Candidates\CandidateJobTrackerService;
 use App\Services\Candidates\CandidateOwnershipService;
 use App\Services\Pipeline\CvApprovalPipelineService;
 use App\Services\UserAvatarService;
@@ -150,6 +150,13 @@ class CvApprovalController extends Controller
                 ];
             })
             ->filter(fn ($company) => ! empty($company['id']))
+            ->whereNotIn(
+                'id',
+                DB::table('ats_companies')
+                    ->where('company_code', 'WTG-DEFAULT')
+                    ->pluck('id')
+                    ->all()
+            )
             ->unique('id')
             ->sortBy(
                 'name',
@@ -1618,18 +1625,18 @@ class CvApprovalController extends Controller
 
             $responsibilityRows =
     AtsJobInternalRecruiterResponsibility::query()
-             ->when(! $isTracking, function ($query) {
-                 $query->with([
-                     'user:id,first_name,last_name,email,avatar,status',
-                 ]);
-             })
-             ->whereIn(
-                 'job_basic_detail_id',
-                 $pageJobIds->all()
-             )
-             ->where('cv_approval', true)
-             ->get()
-             ->groupBy('job_basic_detail_id');
+        ->when(! $isTracking, function ($query) {
+            $query->with([
+                'user:id,first_name,last_name,email,avatar,status',
+            ]);
+        })
+        ->whereIn(
+            'job_basic_detail_id',
+            $pageJobIds->all()
+        )
+        ->where('cv_approval', true)
+        ->get()
+        ->groupBy('job_basic_detail_id');
 
             /*
             |--------------------------------------------------------------------------
@@ -3520,8 +3527,11 @@ class CvApprovalController extends Controller
                                 ]
                                 : null,
 
-                        'reviewed_at' => $cvApproval
-                            ->reviewed_at,
+                        'reviewed_at' => $cvApproval->reviewed_at
+    ? Carbon::parse($cvApproval->reviewed_at)
+        ->setTimezone('Asia/Kolkata')
+        ->toIso8601String()
+    : null,
 
                         'remarks' => $cvApproval
                             ->remarks,
@@ -3565,417 +3575,413 @@ class CvApprovalController extends Controller
             );
         }
     }
-/*
-|--------------------------------------------------------------------------
-| Candidate Job Tracker Preview
-|--------------------------------------------------------------------------
-*/
-public function previewTracker(Request $request)
-{
-    return $this->handleCandidateTracker($request, false);
-}
 
-public function saveTracker(Request $request)
-{
-    return $this->handleCandidateTracker($request, true);
-}
+    /*
+    |--------------------------------------------------------------------------
+    | Candidate Job Tracker Preview
+    |--------------------------------------------------------------------------
+    */
+    public function previewTracker(Request $request)
+    {
+        return $this->handleCandidateTracker($request, false);
+    }
 
-private function handleCandidateTracker(
-    Request $request,
-    bool $save
-) {
-    try {
+    public function saveTracker(Request $request)
+    {
+        return $this->handleCandidateTracker($request, true);
+    }
 
-        $user = $request->user();
+    private function handleCandidateTracker(
+        Request $request,
+        bool $save
+    ) {
+        try {
 
-        $organizationId = (int) ($user->organization_id ?? 1);
+            $user = $request->user();
 
-        /*
-        |--------------------------------------------------------------------------
-        | Payload Validation
-        |--------------------------------------------------------------------------
-        */
+            $organizationId = (int) ($user->organization_id ?? 1);
 
-        $data = Validator::make(
-            $request->all(),
-            [
-                'job_source' => [
-                    'required',
-                    'in:ats_jobs_only,ats_posted_workassist_job',
-                ],
+            /*
+            |--------------------------------------------------------------------------
+            | Payload Validation
+            |--------------------------------------------------------------------------
+            */
 
-                'job_id' => [
-                    'required',
-                    'integer',
-                    'exists:ats_job_basic_details,id',
-                ],
+            $data = Validator::make(
+                $request->all(),
+                [
+                    'job_source' => [
+                        'required',
+                        'in:ats_jobs_only,ats_posted_workassist_job',
+                    ],
 
-                'candidate_source' => [
-                    'required',
-                    'in:ats_candidate,workassist_candidate',
-                ],
+                    'job_id' => [
+                        'required',
+                        'integer',
+                        'exists:ats_job_basic_details,id',
+                    ],
 
-                'candidate_id' => [
-                    'nullable',
-                    'integer',
-                    'min:1',
-                    'required_if:candidate_source,ats_candidate',
-                    'prohibited_unless:candidate_source,ats_candidate',
-                ],
+                    'candidate_source' => [
+                        'required',
+                        'in:ats_candidate,workassist_candidate',
+                    ],
 
-                'external_candidate_id' => [
-                    'nullable',
-                    'integer',
-                    'min:1',
-                    'required_if:candidate_source,workassist_candidate',
-                    'prohibited_unless:candidate_source,workassist_candidate',
-                ],
+                    'candidate_id' => [
+                        'nullable',
+                        'integer',
+                        'min:1',
+                        'required_if:candidate_source,ats_candidate',
+                        'prohibited_unless:candidate_source,ats_candidate',
+                    ],
 
-                'tracker_values' => [
-                    'sometimes',
-                    'array',
-                ],
+                    'external_candidate_id' => [
+                        'nullable',
+                        'integer',
+                        'min:1',
+                        'required_if:candidate_source,workassist_candidate',
+                        'prohibited_unless:candidate_source,workassist_candidate',
+                    ],
 
-                'manual_values' => [
-                    'sometimes',
-                    'array',
-                ],
-            ]
-        )->validate();
+                    'tracker_values' => [
+                        'sometimes',
+                        'array',
+                    ],
 
-        /*
-        |--------------------------------------------------------------------------
-        | Get ATS Job
-        |--------------------------------------------------------------------------
-        */
+                    'manual_values' => [
+                        'sometimes',
+                        'array',
+                    ],
+                ]
+            )->validate();
 
-        $job = JobBasicDetail::query()
-            ->find($data['job_id']);
+            /*
+            |--------------------------------------------------------------------------
+            | Get ATS Job
+            |--------------------------------------------------------------------------
+            */
 
-        if (! $job) {
-            return response()->json(
-                data_res(404, 'ATS job not found.', null),
-                404
-            );
-        }
+            $job = JobBasicDetail::query()
+                ->find($data['job_id']);
 
-        /*
-        |--------------------------------------------------------------------------
-        | Existing Job Sourcing Permission
-        |--------------------------------------------------------------------------
-        */
-
-        $isSuperAdmin =
-            (int) $user->id === 1
-            || $user->hasRole('super-admin');
-
-        $isJobCreator =
-            (int) $job->recruiter_id === (int) $user->id;
-
-        $hasSourcingPermission =
-            AtsJobInternalRecruiterResponsibility::query()
-                ->where('job_basic_detail_id', $job->id)
-                ->where('user_id', $user->id)
-                ->where('sourcing', true)
-                ->exists();
-
-        if (
-            ! $isSuperAdmin
-            && ! $isJobCreator
-            && ! $hasSourcingPermission
-        ) {
-            return response()->json(
-                data_res(
-                    403,
-                    'You are not authorized to manage candidate tracker details for this job.',
-                    null
-                ),
-                403
-            );
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Active Job Validation
-        |--------------------------------------------------------------------------
-        */
-
-        if ((int) $job->status_id !== 26) {
-            throw ValidationException::withMessages([
-                'job_id' => [
-                    'Candidate tracker can only be managed for an active job.',
-                ],
-            ]);
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | Resolve Existing Workassist Job Mapping
-        |--------------------------------------------------------------------------
-        */
-
-        $jobMapping = AtsJobMapping::query()
-            ->where('ats_job_id', $job->id)
-            ->where('external_platform', 'workassist')
-            ->where('sync_status', 'published')
-            ->whereNotNull('external_job_id')
-            ->first();
-
-        if (
-            $data['job_source'] === 'ats_posted_workassist_job'
-            && ! $jobMapping
-        ) {
-            throw ValidationException::withMessages([
-                'job_source' => [
-                    'The selected job is not an ATS posted Workassist job.',
-                ],
-            ]);
-        }
-
-        if (
-            $data['job_source'] === 'ats_jobs_only'
-            && $jobMapping
-        ) {
-            throw ValidationException::withMessages([
-                'job_source' => [
-                    'Please use ats_posted_workassist_job as job source.',
-                ],
-            ]);
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | ATS Candidate Validation
-        |--------------------------------------------------------------------------
-        */
-
-        if ($data['candidate_source'] === 'ats_candidate') {
-
-            $candidateExists = Candidate::query()
-                ->where('organization_id', $organizationId)
-                ->whereKey($data['candidate_id'])
-                ->exists();
-
-            if (! $candidateExists) {
+            if (! $job) {
                 return response()->json(
-                    data_res(
-                        404,
-                        'ATS candidate not found.',
-                        null
-                    ),
+                    data_res(404, 'ATS job not found.', null),
                     404
                 );
             }
-        }
 
-        /*
-        |--------------------------------------------------------------------------
-        | Workassist Candidate Access Validation
-        |--------------------------------------------------------------------------
-        */
+            /*
+            |--------------------------------------------------------------------------
+            | Existing Job Sourcing Permission
+            |--------------------------------------------------------------------------
+            */
 
-        if (
-            $data['candidate_source'] === 'workassist_candidate'
-        ) {
+            $isSuperAdmin =
+                (int) $user->id === 1
+                || $user->hasRole('super-admin');
 
-            $visibleUserIds = method_exists(
-                $user,
-                'visibleUserIds'
-            )
-                ? $user->visibleUserIds()
-                : [$user->id];
+            $isJobCreator =
+                (int) $job->recruiter_id === (int) $user->id;
 
-            $externalRecruiterIds =
-                AtsUserRecruiterMapping::query()
-                    ->whereIn('ats_user_id', $visibleUserIds)
-                    ->where('external_platform', 'workassist')
-                    ->where('is_active', true)
-                    ->whereNotNull('external_recruiter_id')
-                    ->pluck('external_recruiter_id')
-                    ->filter()
-                    ->map(fn ($id) => (int) $id)
-                    ->unique()
-                    ->values()
-                    ->all();
-
-            if (empty($externalRecruiterIds)) {
-                return response()->json(
-                    data_res(
-                        403,
-                        'Workassist recruiter mapping not found for this ATS user.',
-                        null
-                    ),
-                    403
-                );
-            }
-
-            $candidateCheckResponse = Http::connectTimeout(5)
-                ->timeout(15)
-                ->withHeaders([
-                    'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
-                    'Accept' => 'application/json',
-                ])
-                ->post(
-                    rtrim(
-                        env('WORKASSIST_API_URL'),
-                        '/'
-                    ).'/api/v1/ats/check-job-candidate-access',
-                    [
-                        'external_candidate_id' =>
-                            $data['external_candidate_id'],
-
-                        'external_recruiter_ids' =>
-                            $externalRecruiterIds,
-
-                        'check_job' => false,
-
-                        'check_candidate' => true,
-                    ]
-                );
-
-            if (! $candidateCheckResponse->successful()) {
-                $status = in_array(
-                    $candidateCheckResponse->status(),
-                    [401, 403],
-                    true
-                ) ? 403 : 502;
-
-                return response()->json(
-                    data_res(
-                        $status,
-                        'Unable to verify Workassist candidate access.',
-                        null
-                    ),
-                    $status
-                );
-            }
+            $hasSourcingPermission =
+                AtsJobInternalRecruiterResponsibility::query()
+                    ->where('job_basic_detail_id', $job->id)
+                    ->where('user_id', $user->id)
+                    ->where('sourcing', true)
+                    ->exists();
 
             if (
-                (int) $candidateCheckResponse->json('status')
-                !== 200
+                ! $isSuperAdmin
+                && ! $isJobCreator
+                && ! $hasSourcingPermission
             ) {
                 return response()->json(
                     data_res(
                         403,
-                        'You are not authorized to manage this Workassist candidate.',
+                        'You are not authorized to manage candidate tracker details for this job.',
                         null
                     ),
                     403
                 );
             }
-        }
 
-        /*
-        |--------------------------------------------------------------------------
-        | Candidate And Job Identity
-        |--------------------------------------------------------------------------
-        */
+            /*
+            |--------------------------------------------------------------------------
+            | Active Job Validation
+            |--------------------------------------------------------------------------
+            */
 
-        $identity = [
-
-            'job_source' => $data['job_source'],
-
-            'external_job_id' =>
-                $jobMapping?->external_job_id,
-
-            'candidate_source' => $data['candidate_source'],
-
-            'candidate_id' =>
-                $data['candidate_id'] ?? null,
-
-            'external_candidate_id' =>
-                $data['external_candidate_id'] ?? null,
-        ];
-
-        /*
-        |--------------------------------------------------------------------------
-        | Preview Or Save Candidate Tracker
-        |--------------------------------------------------------------------------
-        */
-
-        $result = DB::transaction(function () use (
-            $job,
-            $user,
-            $organizationId,
-            $identity,
-            $data,
-            $save
-        ) {
-
-            app(CandidateOwnershipService::class)->resolve(
-                $organizationId,
-                (int) $job->id,
-                $identity['candidate_source'],
-                (int) (
-                    $identity['candidate_source'] === 'ats_candidate'
-                        ? $identity['candidate_id']
-                        : $identity['external_candidate_id']
-                ),
-                (int) $user->id
-            );
-
-            $service = app(CandidateJobTrackerService::class);
-
-            if ($save) {
-                return $service->save(
-                    $job,
-                    $user,
-                    $identity,
-                    $data['manual_values'] ?? [],
-                    $data['tracker_values'] ?? []
-                );
+            if ((int) $job->status_id !== 26) {
+                throw ValidationException::withMessages([
+                    'job_id' => [
+                        'Candidate tracker can only be managed for an active job.',
+                    ],
+                ]);
             }
 
-            return $service->preview(
+            /*
+            |--------------------------------------------------------------------------
+            | Resolve Existing Workassist Job Mapping
+            |--------------------------------------------------------------------------
+            */
+
+            $jobMapping = AtsJobMapping::query()
+                ->where('ats_job_id', $job->id)
+                ->where('external_platform', 'workassist')
+                ->where('sync_status', 'published')
+                ->whereNotNull('external_job_id')
+                ->first();
+
+            if (
+                $data['job_source'] === 'ats_posted_workassist_job'
+                && ! $jobMapping
+            ) {
+                throw ValidationException::withMessages([
+                    'job_source' => [
+                        'The selected job is not an ATS posted Workassist job.',
+                    ],
+                ]);
+            }
+
+            if (
+                $data['job_source'] === 'ats_jobs_only'
+                && $jobMapping
+            ) {
+                throw ValidationException::withMessages([
+                    'job_source' => [
+                        'Please use ats_posted_workassist_job as job source.',
+                    ],
+                ]);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | ATS Candidate Validation
+            |--------------------------------------------------------------------------
+            */
+
+            if ($data['candidate_source'] === 'ats_candidate') {
+
+                $candidateExists = Candidate::query()
+                    ->where('organization_id', $organizationId)
+                    ->whereKey($data['candidate_id'])
+                    ->exists();
+
+                if (! $candidateExists) {
+                    return response()->json(
+                        data_res(
+                            404,
+                            'ATS candidate not found.',
+                            null
+                        ),
+                        404
+                    );
+                }
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Workassist Candidate Access Validation
+            |--------------------------------------------------------------------------
+            */
+
+            if (
+                $data['candidate_source'] === 'workassist_candidate'
+            ) {
+
+                $visibleUserIds = method_exists(
+                    $user,
+                    'visibleUserIds'
+                )
+                    ? $user->visibleUserIds()
+                    : [$user->id];
+
+                $externalRecruiterIds =
+                    AtsUserRecruiterMapping::query()
+                        ->whereIn('ats_user_id', $visibleUserIds)
+                        ->where('external_platform', 'workassist')
+                        ->where('is_active', true)
+                        ->whereNotNull('external_recruiter_id')
+                        ->pluck('external_recruiter_id')
+                        ->filter()
+                        ->map(fn ($id) => (int) $id)
+                        ->unique()
+                        ->values()
+                        ->all();
+
+                if (empty($externalRecruiterIds)) {
+                    return response()->json(
+                        data_res(
+                            403,
+                            'Workassist recruiter mapping not found for this ATS user.',
+                            null
+                        ),
+                        403
+                    );
+                }
+
+                $candidateCheckResponse = Http::connectTimeout(5)
+                    ->timeout(15)
+                    ->withHeaders([
+                        'authkey' => env('WORKASSIST_ATS_AUTH_KEY'),
+                        'Accept' => 'application/json',
+                    ])
+                    ->post(
+                        rtrim(
+                            env('WORKASSIST_API_URL'),
+                            '/'
+                        ).'/api/v1/ats/check-job-candidate-access',
+                        [
+                            'external_candidate_id' => $data['external_candidate_id'],
+
+                            'external_recruiter_ids' => $externalRecruiterIds,
+
+                            'check_job' => false,
+
+                            'check_candidate' => true,
+                        ]
+                    );
+
+                if (! $candidateCheckResponse->successful()) {
+                    $status = in_array(
+                        $candidateCheckResponse->status(),
+                        [401, 403],
+                        true
+                    ) ? 403 : 502;
+
+                    return response()->json(
+                        data_res(
+                            $status,
+                            'Unable to verify Workassist candidate access.',
+                            null
+                        ),
+                        $status
+                    );
+                }
+
+                if (
+                    (int) $candidateCheckResponse->json('status')
+                    !== 200
+                ) {
+                    return response()->json(
+                        data_res(
+                            403,
+                            'You are not authorized to manage this Workassist candidate.',
+                            null
+                        ),
+                        403
+                    );
+                }
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Candidate And Job Identity
+            |--------------------------------------------------------------------------
+            */
+
+            $identity = [
+
+                'job_source' => $data['job_source'],
+
+                'external_job_id' => $jobMapping?->external_job_id,
+
+                'candidate_source' => $data['candidate_source'],
+
+                'candidate_id' => $data['candidate_id'] ?? null,
+
+                'external_candidate_id' => $data['external_candidate_id'] ?? null,
+            ];
+
+            /*
+            |--------------------------------------------------------------------------
+            | Preview Or Save Candidate Tracker
+            |--------------------------------------------------------------------------
+            */
+
+            $result = DB::transaction(function () use (
                 $job,
                 $user,
-                $identity
+                $organizationId,
+                $identity,
+                $data,
+                $save
+            ) {
+
+                app(CandidateOwnershipService::class)->resolve(
+                    $organizationId,
+                    (int) $job->id,
+                    $identity['candidate_source'],
+                    (int) (
+                        $identity['candidate_source'] === 'ats_candidate'
+                            ? $identity['candidate_id']
+                            : $identity['external_candidate_id']
+                    ),
+                    (int) $user->id
+                );
+
+                $service = app(CandidateJobTrackerService::class);
+
+                if ($save) {
+                    return $service->save(
+                        $job,
+                        $user,
+                        $identity,
+                        $data['manual_values'] ?? [],
+                        $data['tracker_values'] ?? []
+                    );
+                }
+
+                return $service->preview(
+                    $job,
+                    $user,
+                    $identity
+                );
+
+            }, 3);
+
+            return response()->json(
+                data_res(
+                    200,
+                    $save
+                        ? 'Candidate tracker saved successfully.'
+                        : 'Candidate tracker fetched successfully.',
+                    $result
+                ),
+                200
             );
 
-        }, 3);
+        } catch (ValidationException $e) {
 
-        return response()->json(
-            data_res(
-                200,
-                $save
-                    ? 'Candidate tracker saved successfully.'
-                    : 'Candidate tracker fetched successfully.',
-                $result
-            ),
-            200
-        );
+            return response()->json(
+                data_res(
+                    422,
+                    collect($e->errors())->flatten()->first(),
+                    $e->errors()
+                ),
+                422
+            );
 
-    } catch (ValidationException $e) {
+        } catch (\Throwable $e) {
 
-        return response()->json(
-            data_res(
-                422,
-                collect($e->errors())->flatten()->first(),
-                $e->errors()
-            ),
-            422
-        );
+            Log::error('Candidate job tracker error.', [
+                'job_id' => $request->job_id,
+                'candidate_id' => $request->candidate_id,
+                'external_candidate_id' => $request->external_candidate_id,
+                'error' => $e->getMessage(),
+            ]);
 
-    } catch (\Throwable $e) {
-
-        Log::error('Candidate job tracker error.', [
-            'job_id' => $request->job_id,
-            'candidate_id' => $request->candidate_id,
-            'external_candidate_id' =>
-                $request->external_candidate_id,
-            'error' => $e->getMessage(),
-        ]);
-
-        return response()->json(
-            data_res(
-                500,
-                'Unable to process candidate tracker details.',
-                null
-            ),
-            500
-        );
+            return response()->json(
+                data_res(
+                    500,
+                    'Unable to process candidate tracker details.',
+                    null
+                ),
+                500
+            );
+        }
     }
-}
+
     public function requestApproval(Request $request)
     {
         DB::beginTransaction();
@@ -4131,7 +4137,7 @@ private function handleCandidateTracker(
             |--------------------------------------------------------------------------
             */
 
-          $job =
+            $job =
     JobBasicDetail::query()
         ->where(
             'id',
@@ -4404,7 +4410,6 @@ private function handleCandidateTracker(
                     );
                 }
 
-              
             }
 
             /*
@@ -4690,10 +4695,10 @@ private function handleCandidateTracker(
                     : 'Interested';
             $existingApproval =
     $existingQuery
-             ->where('status', '!=', 'Rejected')
-             ->orderByDesc('id')
-             ->lockForUpdate()
-             ->first();
+        ->where('status', '!=', 'Rejected')
+        ->orderByDesc('id')
+        ->lockForUpdate()
+        ->first();
 
             /*
             |--------------------------------------------------------------------------
@@ -4796,13 +4801,11 @@ private function handleCandidateTracker(
 
                             'candidate_source' => $request->candidate_source,
 
-                            'candidate_id' =>
-                                $request->candidate_source === 'ats_candidate'
+                            'candidate_id' => $request->candidate_source === 'ats_candidate'
                                     ? (int) $request->candidate_id
                                     : null,
 
-                            'external_candidate_id' =>
-                                $request->candidate_source === 'workassist_candidate'
+                            'external_candidate_id' => $request->candidate_source === 'workassist_candidate'
                                     ? (int) $request->external_candidate_id
                                     : null,
                         ]
@@ -4823,14 +4826,14 @@ private function handleCandidateTracker(
                     'tracker_fields' => [$message],
                 ] + $errors;
 
-               return response()->json(
-    ['can_submit' => false] + (array) data_res(
-        422,
-        $message,
-        $errors
-    ),
-    422
-);
+                return response()->json(
+                    ['can_submit' => false] + (array) data_res(
+                        422,
+                        $message,
+                        $errors
+                    ),
+                    422
+                );
             }
 
             /*
@@ -4846,18 +4849,18 @@ private function handleCandidateTracker(
 
                 DB::rollBack();
 
-               return response()->json(
-    ['can_submit' => true] + (array) data_res(
-        422,
-        'DOB is required before sending approval.',
-        [
-            'date_of_birth' => [
-                'DOB is required before sending approval.',
-            ],
-        ]
-    ),
-    422
-);
+                return response()->json(
+                    ['can_submit' => false] + (array) data_res(
+                        422,
+                        'DOB is required before sending approval.',
+                        [
+                            'date_of_birth' => [
+                                'DOB is required before sending approval.',
+                            ],
+                        ]
+                    ),
+                    422
+                );
             }
 
             /*
@@ -4889,92 +4892,92 @@ private function handleCandidateTracker(
 
             $cvApproval =
     AtsCandidateCvApproval::create([
-              'organization_id' => $organizationId,
+        'organization_id' => $organizationId,
 
-              'approval_source' => $request->attributes->get(
-                  'internal_work_manage_cv_approval',
-                  false
-              )
-                      ? 'work_manage'
-                      : 'candidate_list',
+        'approval_source' => $request->attributes->get(
+            'internal_work_manage_cv_approval',
+            false
+        )
+                ? 'work_manage'
+                : 'candidate_list',
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Candidate
                   |--------------------------------------------------------------------------
                   */
 
-              'candidate_source' => $request
-                  ->candidate_source,
+        'candidate_source' => $request
+            ->candidate_source,
 
-              'candidate_id' => $request
-                  ->candidate_source ===
-                      'ats_candidate'
-                          ? $request
-                              ->candidate_id
-                          : null,
+        'candidate_id' => $request
+            ->candidate_source ===
+                'ats_candidate'
+                    ? $request
+                        ->candidate_id
+                    : null,
 
-              'external_candidate_id' => $request
-                  ->candidate_source ===
-                      'workassist_candidate'
-                          ? $request
-                              ->external_candidate_id
-                          : null,
+        'external_candidate_id' => $request
+            ->candidate_source ===
+                'workassist_candidate'
+                    ? $request
+                        ->external_candidate_id
+                    : null,
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Job
                   |--------------------------------------------------------------------------
                   */
 
-              'job_source' => $request
-                  ->job_source,
+        'job_source' => $request
+            ->job_source,
 
-              'job_id' => $job->id,
+        'job_id' => $job->id,
 
-              'external_job_id' => $externalJobId,
+        'external_job_id' => $externalJobId,
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Status
                   |--------------------------------------------------------------------------
                   */
 
-              'status' => 'Pending',
+        'status' => 'Pending',
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Requested By
                   |--------------------------------------------------------------------------
                   */
 
-              'requested_by' => $user->id,
+        'requested_by' => $user->id,
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Exact India Request Time
                   |--------------------------------------------------------------------------
                   */
 
-              'requested_at' => $requestedAt,
-              'candidate_ownership_days' => $ownership['candidate_ownership_days'],
+        'requested_at' => $requestedAt,
+        'candidate_ownership_days' => $ownership['candidate_ownership_days'],
 
-              'ownership_expires_at' => $ownership['ownership_expires_at']
-                  ->format('Y-m-d H:i:s'),
+        'ownership_expires_at' => $ownership['ownership_expires_at']
+            ->format('Y-m-d H:i:s'),
 
-              /*
+        /*
                   |--------------------------------------------------------------------------
                   | Review
                   |--------------------------------------------------------------------------
                   */
 
-              'reviewed_by' => null,
+        'reviewed_by' => null,
 
-              'reviewed_at' => null,
+        'reviewed_at' => null,
 
-              'remarks' => null,
+        'remarks' => null,
 
-              'rejection_reason' => null,
+        'rejection_reason' => null,
     ]);
             // Create or update ATS application with Under Review status.
 
@@ -5187,28 +5190,28 @@ private function handleCandidateTracker(
             |--------------------------------------------------------------------------
             */
 
-          return response()->json(
-    ['can_submit' => true] + (array) data_res(
-        200,
-        'Candidate CV sent for approval successfully.',
-        [
-            'cv_approval_id' => $cvApproval->id,
+            return response()->json(
+                ['can_submit' => true] + (array) data_res(
+                    200,
+                    'Candidate CV sent for approval successfully.',
+                    [
+                        'cv_approval_id' => $cvApproval->id,
 
                         'status' => $cvApproval->status,
 
                         /*
-                        |--------------------------------------------------------------------------
-                        | Candidate cannot be assigned until Approved
-                        |--------------------------------------------------------------------------
-                        */
+                                    |--------------------------------------------------------------------------
+                                    | Candidate cannot be assigned until Approved
+                                    |--------------------------------------------------------------------------
+                                    */
 
                         'can_assign_to_pipeline' => false,
 
                         /*
-                        |--------------------------------------------------------------------------
-                        | Candidate
-                        |--------------------------------------------------------------------------
-                        */
+                                    |--------------------------------------------------------------------------
+                                    | Candidate
+                                    |--------------------------------------------------------------------------
+                                    */
 
                         'candidate' => [
                             'candidate_source' => $cvApproval
@@ -5226,10 +5229,10 @@ private function handleCandidateTracker(
                         ],
 
                         /*
-                        |--------------------------------------------------------------------------
-                        | Job
-                        |--------------------------------------------------------------------------
-                        */
+                                    |--------------------------------------------------------------------------
+                                    | Job
+                                    |--------------------------------------------------------------------------
+                                    */
 
                         'job' => [
                             'job_id' => $cvApproval
@@ -5247,10 +5250,10 @@ private function handleCandidateTracker(
                         ],
 
                         /*
-                        |--------------------------------------------------------------------------
-                        | Requested By
-                        |--------------------------------------------------------------------------
-                        */
+                                    |--------------------------------------------------------------------------
+                                    | Requested By
+                                    |--------------------------------------------------------------------------
+                                    */
 
                         'requested_by' => $cvApproval->requester
                                 ? [
