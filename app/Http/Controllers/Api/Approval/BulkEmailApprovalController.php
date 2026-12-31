@@ -3540,6 +3540,75 @@ class BulkEmailApprovalController extends Controller
             }, 3);
 
             $first = $mappings->first();
+            /*
+|--------------------------------------------------------------------------
+| Company Wise Default Tracker Selection
+|--------------------------------------------------------------------------
+*/
+
+$company = $first->job->companyDetail->company;
+
+$unsupportedCompanyManualFields = [];
+
+if ($request->input('selected_fields') === null) {
+
+    $fieldMaster = collect($tracker->fieldMaster());
+
+    // Company configured database tracker fields.
+    $companyTrackerFields = collect(
+        $company->tracker_fields ?? []
+    )
+        ->intersect(
+            $fieldMaster
+                ->where('source', 'database')
+                ->pluck('key')
+        )
+        ->values()
+        ->all();
+
+    // Company configured manual tracker fields.
+    $manualFieldMaster = $fieldMaster
+        ->where('source', 'manual');
+
+    $companyManualFields = [];
+
+    foreach ($company->manual_tracker_fields ?? [] as $manualField) {
+
+        $normalizedName = \Illuminate\Support\Str::slug(
+            $manualField,
+            '_'
+        );
+
+        $matchedField = $manualFieldMaster->first(
+            fn ($field) =>
+                $field['key'] === $normalizedName
+                || \Illuminate\Support\Str::slug(
+                    $field['label'],
+                    '_'
+                ) === $normalizedName
+        );
+
+        if ($matchedField) {
+
+            $companyManualFields[] = $matchedField['key'];
+
+        } else {
+
+            $unsupportedCompanyManualFields[] = $manualField;
+        }
+    }
+
+    $selectedFields = $tracker->normalizeSelectedFields(
+        array_values(
+            array_unique(
+                array_merge(
+                    $companyTrackerFields,
+                    $companyManualFields
+                )
+            )
+        )
+    );
+}
 
             $canSendEmailApproval =
     AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
@@ -3912,6 +3981,10 @@ class BulkEmailApprovalController extends Controller
     && filled($emailConfig['email_message']),
                     'fields' => $fields,
                     'selected_fields' => $selectedFields,
+                    'unsupported_company_manual_fields' =>
+    $previewPrefill
+        ? []
+        : $unsupportedCompanyManualFields,
                     'selected_recruiter_id' => $selectedRecruiterId,
                     'recruiters' => $recruiters,
                     'filtered_candidates_count' => $filteredCandidates->count(),
