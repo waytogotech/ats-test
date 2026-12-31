@@ -4377,12 +4377,19 @@ $this->normalizePipelineCompanyId($request);
             |--------------------------------------------------------------------------
             */
 
-            $masterCompanies = $eligibleJobOptions
-                ->map(fn ($job) => [
-                    'id' => (int) $job['company_id'],
-                    'name' => $job['company_name'],
-                ])
-                ->unique('id')
+         $masterCompanies = $eligibleJobOptions
+    ->map(fn ($job) => [
+        'id' => (int) $job['company_id'],
+        'name' => $job['company_name'],
+    ])
+    ->whereNotIn(
+        'id',
+        DB::table('ats_companies')
+            ->where('company_code', 'WTG-DEFAULT')
+            ->pluck('id')
+            ->all()
+    )
+    ->unique('id')
                 ->sort(fn ($a, $b) => strnatcasecmp(
                     (string) $a['name'],
                     (string) $b['name']
@@ -4859,7 +4866,7 @@ $this->normalizePipelineCompanyId($request);
             $boardCandidateRelations = [
                 'candidate:id,organization_id,created_by,full_name,email,mobile_country_code,mobile_number,current_location,status,created_at',
                 'candidate.professionalDetail:candidate_id,current_job_title,current_company,total_experience',
-                'job:id,job_title,slug',
+                'job:id,job_title,slug,recruiter_id',
             ];
             $mappingQuery = CandidatePipelineMapping::query()
                 ->whereIn('pipeline_id', $pipelineIdsForBoard)
@@ -5557,7 +5564,19 @@ $this->normalizePipelineCompanyId($request);
                 ->groupBy('candidate_pipeline_mapping_id');
             $markBoardTime('approvals_and_pipeline_master');
 
-            $boardEmailFlags = function ($mapping, $stage) use ($emailApprovalsByMapping) {
+       $boardEmailFlags = function ($mapping, $stage) use (
+    $emailApprovalsByMapping,
+    $user,
+    $isSuperAdmin
+) {
+
+    $canManageEmailApproval =
+        $isSuperAdmin
+        || (
+            $mapping->job !== null
+            && (int) $mapping->job->recruiter_id
+                === (int) $user->id
+        );
                 $isEmailApprovalStage =
                     $this->isEmailApprovalStage($stage)
                     && in_array(
@@ -5611,7 +5630,10 @@ $this->normalizePipelineCompanyId($request);
                 return [
                     'is_email_approval_stage' => $isEmailApprovalStage,
 
-                    'requires_email_approval' => $isEmailApprovalStage && ! $isFinalized,
+                  'requires_email_approval' =>
+    $isEmailApprovalStage
+    && ! $isFinalized
+    && $canManageEmailApproval,
 
                     'requires_email_approval_completion' => $isEmailApprovalStage && ! $isFinalized,
 
@@ -5625,11 +5647,21 @@ $this->normalizePipelineCompanyId($request);
             };
 
             $emailDetailsCache = [];
-            $formatEmailApproval = function ($mapping, $stage) use (
-                $emailApprovalsByMapping,
-                $pipelineRecordsById,
-                &$emailDetailsCache
-            ) {
+         $formatEmailApproval = function ($mapping, $stage) use (
+    $emailApprovalsByMapping,
+    $pipelineRecordsById,
+    &$emailDetailsCache,
+    $user,
+    $isSuperAdmin
+) {
+
+    $canManageEmailApproval =
+        $isSuperAdmin
+        || (
+            $mapping->job !== null
+            && (int) $mapping->job->recruiter_id
+                === (int) $user->id
+        );
 
                 if (
                     ! $stage ||
@@ -5668,7 +5700,8 @@ $this->normalizePipelineCompanyId($request);
 
                 $current = (int) $mapping->pipeline_stage_id === (int) $stage->id;
 
-                $editable = $current
+              $editable = $canManageEmailApproval
+    && $current
                     && ! $mapping->is_process_completed
                     && ! $finalized
                     && $mapping->status === 'active'
@@ -5726,7 +5759,9 @@ $this->normalizePipelineCompanyId($request);
                     'is_current_stage' => $current,
                     'is_email_approval_stage' => true,
 
-                    'requires_email_approval' => ! $finalized,
+                 'requires_email_approval' =>
+    ! $finalized
+    && $canManageEmailApproval,
 
                     'requires_email_approval_completion' => ! $finalized,
 
@@ -5822,9 +5857,11 @@ $this->normalizePipelineCompanyId($request);
                 $boardStagesByPipelineId,
                 $cvApprovalsByKey,
                 $formatEmailApproval,
-                $boardEmailFlags,
-                $boardProcessFlags
-            ) {
+               $boardEmailFlags,
+$boardProcessFlags,
+$user,
+$isSuperAdmin
+) {
                 $resume = $mapping->candidate?->resumes?->first();
 
                 $waCandidate = $mapping->external_candidate_id
@@ -5856,17 +5893,25 @@ $this->normalizePipelineCompanyId($request);
 
                 $cvApproval = $cvApprovalsByKey->get($cvApprovalKey);
 
+                $canMoveToEmailApproval =
+    $isSuperAdmin
+    || (
+        $mapping->job !== null
+        && (int) $mapping->job->recruiter_id
+            === (int) $user->id
+    );
                 $pipelineStages = collect();
 
                 if ($candidatePipeline) {
                     $pipelineStages = $boardStagesByPipelineId
                         ->get((int) $mapping->pipeline_id, collect())
-                        ->map(function ($stage) use (
-                            $mapping,
-                            $formatEmailApproval,
-                            $boardEmailFlags,
-                            $boardProcessFlags
-                        ) {
+                       ->map(function ($stage) use (
+    $mapping,
+    $formatEmailApproval,
+    $boardEmailFlags,
+    $boardProcessFlags,
+    $canMoveToEmailApproval
+) {
                             $emailApprovalDetails = $formatEmailApproval($mapping, $stage);
 
                             return [
@@ -5888,8 +5933,20 @@ $this->normalizePipelineCompanyId($request);
                                 'is_approval_condition_met' => (bool) ($emailApprovalDetails['is_approval_condition_met'] ?? false),
                                 ...((int) $stage->id !== (int) $mapping->pipeline_stage_id ? ['email_approval_details' => $emailApprovalDetails] : []),
                                 'is_current_stage' => (int) $stage->id === (int) $mapping->pipeline_stage_id,
-                                'can_move' => $mapping->recruitment_status !== 'rejected'
-                                    && (int) $stage->id !== (int) $mapping->pipeline_stage_id,
+                               'can_move' =>
+    $mapping->recruitment_status !== 'rejected'
+    && (int) $stage->id !== (int) $mapping->pipeline_stage_id
+    && (
+        ! $this->isEmailApprovalStage($stage)
+
+        || ! in_array(
+            $mapping->job_source,
+            ['ats_jobs_only', 'ats_posted_workassist_job'],
+            true
+        )
+
+        || $canMoveToEmailApproval
+    ),
                             ];
                         });
                 }
@@ -6855,8 +6912,15 @@ str_contains(
                         'name' => $companyName,
                     ];
                 })
-                ->filter(fn ($company) => $company['name'] !== '')
-                ->unique(function ($company) {
+             ->filter(fn ($company) => $company['name'] !== '')
+->whereNotIn(
+    'company_id',
+    DB::table('ats_companies')
+        ->where('company_code', 'WTG-DEFAULT')
+        ->pluck('id')
+        ->all()
+)
+->unique(function ($company) {
 
                     return $company['company_id'] !== null
 
@@ -9400,6 +9464,52 @@ str_contains(
                 );
             }
 
+            if (
+    $this->isEmailApprovalStage($targetStage)
+
+    && in_array(
+        $mapping->job_source,
+        ['ats_jobs_only', 'ats_posted_workassist_job'],
+        true
+    )
+
+    && (int) $mapping->pipeline_stage_id
+        !== (int) $targetStage->id
+
+    && ! $isSuperAdmin
+
+    && ! ($isJobCreator ?? false)
+) {
+
+    DB::rollBack();
+
+    return response()->json(
+        $moveResponse(
+            403,
+            'Only Super Admin or Job Creator can move candidates to the Email Approval stage.',
+            [
+                'candidate_pipeline_mapping_id' =>
+                    (int) $mapping->id,
+
+                'pipeline_stage_id' =>
+                    (int) $targetStage->id,
+
+                'requires_email_approval' => false,
+
+                'can_move' => false,
+
+                'can_move_candidate' => false,
+
+                'can_continue' => false,
+
+                'can_skip' => false,
+
+                'action_required' => 'movement_blocked',
+            ]
+        ),
+        403
+    );
+}
             if (
                 (int) $mapping->pipeline_stage_id ===
                 (int) $targetStage->id
