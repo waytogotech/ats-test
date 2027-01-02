@@ -431,6 +431,14 @@ class EmailApprovalController extends Controller
     {
         try {
 
+            // Bulk items are read first; unsent/legacy single records fall back below.
+            $bulkResponse = app(BulkEmailApprovalController::class)
+                ->pipelineCandidateContext($request);
+
+            if ($bulkResponse !== null) {
+                return $bulkResponse;
+            }
+
             /*
             |--------------------------------------------------------------------------
             | Existing Recipient and Access Validation
@@ -569,9 +577,41 @@ class EmailApprovalController extends Controller
                 && ! $mapping->is_process_completed
                 && ! $isFinalized;
 
+            // New preparations use the bulk workflow; preserve legacy actions
+            // only when an actual single-approval record already exists.
+            $isNewBulkContext = ! $isStarted;
+            $prefill = null;
+            $canManageNewBulk = (int) $user->id === 1
+                || $user->hasRole('super-admin')
+                || (int) ($mapping->job?->recruiter_id ?? 0) === (int) $user->id;
+
+            if ($isNewBulkContext) {
+                $isEditable = $isEditable && $canManageNewBulk;
+
+                $prefill = \App\Models\Approval\AtsEmailPrefillRequestItem::query()
+                    ->where('candidate_pipeline_mapping_id', $mapping->id)
+                    ->whereHas('request', function ($query) use ($user, $mapping, $stage) {
+                        $query->where('organization_id', $user->organization_id)
+                            ->where('job_id', $mapping->job_id)
+                            ->where('pipeline_id', $mapping->pipeline_id)
+                            ->where('pipeline_stage_id', $stage->id)
+                            ->where('status', 'open');
+                    })
+                    ->with('request')
+                    ->latest('id')
+                    ->first();
+            }
+
             $canSkip = $isEditable
                 && ! $isStarted
-                && $this->canSkipEmailApproval($mapping, $stage);
+                && $this->canSkipEmailApproval($mapping, $stage)
+                && (! $isNewBulkContext || ! $isRequired);
+
+            // Do not bypass a partially submitted preparation via Skip.
+            if ($canSkip && $prefill?->request?->email_approval_batch_id) {
+                $canSkip = ! app(\App\Services\Approval\BulkEmailApprovalDeliveryService::class)
+                    ->isPartialBatch((int) $prefill->request->email_approval_batch_id);
+            }
 
             $canContinue = $isEditable;
 
@@ -641,6 +681,27 @@ class EmailApprovalController extends Controller
                 )
             )->contains('can_select', true);
 
+            // Bulk approval requires at least one External HR. This is a
+            // preview/permission flag, not a guarantee that tracker data is ready.
+            if ($isNewBulkContext) {
+                $hasSelectableRecipients = collect($data['external_hr'])
+                    ->contains('can_select', true);
+            }
+
+            $data['approval_mode'] = $isNewBulkContext ? 'bulk' : 'single';
+            $data['batch_id'] = null;
+            $data['batch_item_id'] = null;
+            $data['prefill_request_id'] = $prefill?->request_id;
+            $data['prefill_status'] = $prefill?->request?->status;
+            $data['selected_fields'] = $prefill?->request?->selected_fields ?? [];
+            $data['can_open_tracker_preview'] = $isNewBulkContext && $isEditable;
+
+            if ($isNewBulkContext) {
+                $data['can_view_details'] = false;
+                $data['can_manual_respond'] = false;
+                $data['can_resend'] = false;
+            }
+
             /*
             |--------------------------------------------------------------------------
             | Candidate Information
@@ -669,6 +730,11 @@ class EmailApprovalController extends Controller
 
                 'email_approval_id' => $approval?->id,
 
+                'approval_mode' => $data['approval_mode'],
+                'batch_id' => null,
+                'batch_item_id' => null,
+                'prefill_request_id' => $data['prefill_request_id'],
+
                 'status' => $status,
 
                 'is_required' => $isRequired,
@@ -677,7 +743,8 @@ class EmailApprovalController extends Controller
 
                 'is_email_approval_stage' => true,
 
-                'requires_email_approval' => ! $isFinalized,
+                'requires_email_approval' => ! $isFinalized
+                    && (! $isNewBulkContext || $canManageNewBulk),
 
                 'requires_email_approval_completion' => ! $isFinalized,
 

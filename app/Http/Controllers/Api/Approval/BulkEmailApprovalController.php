@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Approval;
 
+use App\Http\Controllers\Api\Pipeline\PipelineController;
 use App\Http\Controllers\Controller;
 use App\Jobs\SendBulkEmailApprovalJob;
 use App\Models\Approval\AtsEmailApproval;
@@ -43,6 +44,7 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class BulkEmailApprovalController extends Controller
@@ -2681,6 +2683,297 @@ class BulkEmailApprovalController extends Controller
         })->filter()->values()->all();
     }
 
+    /**
+     * Internal adapter for the existing single-candidate pipeline context URL.
+     * No route is registered for this method.
+     */
+    public function pipelineCandidateContext(Request $request): ?JsonResponse
+    {
+        $user = $request->user();
+
+        $validator = Validator::make($request->all(), [
+            'candidate_pipeline_mapping_id' => 'required|integer|min:1',
+            'pipeline_stage_id' => 'required|integer|min:1',
+        ]);
+
+        if ($validator->fails()) {
+            return $this->responseData(422, 'Invalid data provided.', $validator->errors());
+        }
+
+        // Do not restrict to active mappings here: completed approvals remain
+        // readable after the candidate has moved to another stage.
+        $mapping = CandidatePipelineMapping::query()
+            ->whereHas('pipeline', fn ($query) => $query->where(
+                'organization_id', $user->organization_id
+            ))
+            ->whereIn('job_source', ['ats_jobs_only', 'ats_posted_workassist_job'])
+            ->with(['pipeline', 'pipelineStage', 'job'])
+            ->find((int) $request->input('candidate_pipeline_mapping_id'));
+
+        if (! $mapping) {
+            return null;
+        }
+
+        $stage = PipelineStage::query()
+            ->where('pipeline_id', $mapping->pipeline_id)
+            ->find((int) $request->input('pipeline_stage_id'));
+
+        if (! $stage || ! $this->isEmailApprovalStage($stage)) {
+            return null;
+        }
+
+        $itemQuery = AtsEmailApprovalBatchItem::query()
+            ->where('candidate_pipeline_mapping_id', $mapping->id)
+            ->whereHas('batch', function ($query) use ($user, $mapping, $stage) {
+                $query->where('organization_id', $user->organization_id)
+                    ->where('job_id', $mapping->job_id)
+                    ->where('job_source', $mapping->job_source)
+                    ->where('pipeline_id', $mapping->pipeline_id)
+                    ->where('pipeline_stage_id', $stage->id);
+            });
+
+        $item = $itemQuery->with(['batch.recipients', 'responses'])
+            ->latest('id')->first();
+
+        // A prefill preparation alone is not a submitted approval.
+        // Allow the legacy context to provide its initial/old-record UI.
+        if (! $item) {
+            return null;
+        }
+
+        $isSuperAdmin = $user->hasRole('super-admin');
+
+        $canView = $isSuperAdmin
+            || (int) ($mapping->job?->recruiter_id ?? 0) === (int) $user->id
+            || (int) $item->batch->created_by === (int) $user->id
+            || (int) $item->sourced_by === (int) $user->id;
+
+        if (! $canView) {
+            return $this->responseData(
+                403,
+                'You are not authorized to access this email approval.'
+            );
+        }
+
+        $batch = $item->batch;
+
+        $prefill = AtsEmailPrefillRequestItem::query()
+            ->where('candidate_pipeline_mapping_id', $mapping->id)
+            ->whereHas('request', function ($query) use ($user, $batch) {
+                $query->where('organization_id', $user->organization_id)
+                    ->where('email_approval_batch_id', $batch->id)
+                    ->where('pipeline_stage_id', $batch->pipeline_stage_id);
+            })
+            ->with('request')
+            ->latest('id')
+            ->first();
+
+        $row = $this->buildSummaryCandidateRows(collect([$item]), $user)[0] ?? null;
+
+        if (! $row) {
+            return $this->responseData(404, 'Bulk email approval not found.');
+        }
+
+        // Keep the temporary pipeline-board movement restriction independent
+        // from the existing manual-response and resend permissions.
+        $isBoardManager = (int) $user->id === 1
+            || $isSuperAdmin
+            || (int) ($mapping->job?->recruiter_id ?? 0) === (int) $user->id;
+
+        $status = $item->status;
+        $completed = $status === 'completed';
+        $skipped = $status === 'skipped';
+        $rejected = $status === 'rejected';
+        $pending = in_array($status, ['pending', 'in_progress'], true);
+        $current = (int) $mapping->pipeline_stage_id === (int) $stage->id;
+        $active = $mapping->status === 'active' && ! $mapping->is_process_completed;
+        $batchOpen = in_array($batch->status, ['pending', 'in_progress'], true);
+        $editable = $isBoardManager && $current && $active && $pending && $batchOpen;
+
+        $jobCreatorId = $mapping->job?->recruiter_id;
+        $canResend = $pending && $batchOpen && $current && $active
+            && BulkEmailApprovalManualResponseService::canAct(
+                $user,
+                $batch,
+                $jobCreatorId === null ? null : (int) $jobCreatorId
+            );
+
+        $recipientRows = collect($row['recipients'])->map(function ($recipient) use ($canResend) {
+            $external = $recipient['recipient_type'] === 'external_hr';
+
+            return array_merge($recipient, [
+                // id remains the company contact ID for the old context UI.
+                // Bulk actions must use batch_recipient_id, not id.
+                'id' => $recipient['recipient_id'],
+                'approval_recipient_id' => null,
+                'mandatory_approval' => 0,
+                'is_existing_recipient' => true,
+                'approval_status' => $external
+                    ? $recipient['response_status']
+                    : 'not_applicable',
+                'can_select' => false,
+                'can_resend' => $canResend && $external
+                    && $recipient['response_status'] === 'pending'
+                    && (int) $recipient['send_count'] > 0,
+            ]);
+        });
+
+        $internalOwners = $recipientRows->where('recipient_type', 'internal_owner')->values()->all();
+        $externalHr = $recipientRows->where('recipient_type', 'external_hr')->values()->all();
+
+        $requiredCount = (int) $batch->required_approval_count;
+        $approvedCount = (int) $item->approved_count;
+        $conditionMet = ! $skipped && ! $rejected
+            && ($completed || ($requiredCount > 0 && $approvedCount >= $requiredCount));
+
+        $canMoveNext = false;
+
+        if ($isBoardManager && ($completed || $skipped) && $current && $active) {
+            $nextStage = CandidateRecruitmentStatusService::getNextActiveStage($mapping, $stage);
+
+            $canMoveNext = $nextStage
+                && ! $nextStage->is_hired_stage
+                && ! $nextStage->is_rejection_stage
+                && CandidateRecruitmentStatusService::getStageRequirements($mapping, $stage)['is_allowed']
+                && CandidateRecruitmentStatusService::getStageRequirements($mapping, $nextStage, false)['is_allowed']
+                && app(PipelineController::class)
+                    ->getMissingRequiredStagesForMove($mapping, $nextStage)->isEmpty();
+        }
+
+        $details = [
+            'approval_mode' => 'bulk',
+            'email_approval_id' => null,
+            'batch_id' => (int) $batch->id,
+            'batch_item_id' => (int) $item->id,
+            'batch_status' => $batch->status,
+            'prefill_request_id' => $prefill?->request_id,
+            'pipeline_stage_id' => (int) $stage->id,
+            'status' => $status,
+            'email_approval_status' => $row['email_approval_status'],
+            'is_required' => (bool) $stage->is_required,
+            'is_current_stage' => $current,
+            'is_email_approval_stage' => true,
+            'requires_email_approval' => $pending && $isBoardManager,
+            'requires_email_approval_completion' => ! $completed && ! $skipped,
+            'is_email_approval_started' => ! $skipped,
+            'is_email_approval_completed' => $completed,
+            'is_email_approval_rejected' => $rejected,
+            'is_email_approval_skipped' => $skipped,
+            'show_popup' => false,
+            'show_manage_popup' => $editable,
+            'can_view_details' => true,
+            'can_skip' => false,
+            'can_continue' => $editable,
+            'can_send_email' => false,
+            'can_mark_completed' => false,
+            'can_move_to_next_stage' => $canMoveNext,
+            'can_manual_respond' => (bool) $row['can_manual_respond'],
+            'can_resend' => $recipientRows->contains('can_resend', true),
+            'resend_scope' => 'batch_pending_candidates',
+            'total_recipients' => $recipientRows->count(),
+            'required_approval_count' => $requiredCount,
+            'remaining_approvals_count' => $skipped ? 0 : max(0, $requiredCount - $approvedCount),
+            // Bulk uses a minimum approval count, not mandatory individual HRs.
+            'approval_condition_type' => 'minimum_approvals',
+            'mandatory_approval_count' => 0,
+            'mandatory_approved_count' => 0,
+            'mandatory_pending_count' => 0,
+            'mandatory_rejected_count' => 0,
+            'approved_count' => $approvedCount,
+            'rejected_count' => (int) $item->rejected_count,
+            'pending_count' => (int) $item->pending_count,
+            'is_approval_condition_met' => $conditionMet,
+            'validity_days' => (int) $batch->validity_days,
+            'approval_condition_note' => $row['approval_condition_note'],
+            'email_subject' => $row['email_subject'],
+            'email_message' => $row['email_message'],
+            'email_sent' => $row['email_sent'],
+            'email_status' => $row['email_status'],
+            'email_sent_at' => $row['email_sent_at'],
+            'email_sent_by' => $row['email_sent_by'],
+            'submitted_at' => $row['submitted_at'],
+            'batch_created_by' => $row['batch_created_by'],
+            'sourced_by' => $row['sourced_by'],
+            'completed_at' => $row['completed_at'],
+            'completed_by' => $row['completed_by'],
+            'remarks' => $row['remarks'],
+        ];
+
+        $data = [
+            'approval_mode' => 'bulk',
+            'batch_id' => (int) $batch->id,
+            'batch_item_id' => (int) $item->id,
+            'prefill_request_id' => $prefill?->request_id,
+            'prefill_status' => $prefill?->request?->status,
+            'can_open_tracker_preview' => false,
+            'visibility_scope' => $row['visibility_scope'],
+            'candidate_pipeline_mapping_id' => (int) $mapping->id,
+            'candidate_id' => $mapping->candidate_id,
+            'external_candidate_id' => $mapping->external_candidate_id,
+            'candidate_source' => $mapping->candidate_source,
+            'job_id' => $mapping->job_id,
+            'external_job_id' => $mapping->external_job_id,
+            'job_source' => $mapping->job_source,
+            'job_title' => $row['job_details']['job_title'],
+            'pipeline_id' => $mapping->pipeline_id,
+            'pipeline_stage' => [
+                'id' => $stage->id,
+                'name' => $stage->name,
+                'is_required' => (bool) $stage->is_required,
+                'is_email_approval_stage' => true,
+            ],
+            'company' => [
+                'id' => $batch->company_id,
+                'name' => $row['job_details']['company_name'],
+            ],
+            'candidate' => array_merge($row['candidate_details'], [
+                'id' => $mapping->candidate_id,
+                'name' => $row['candidate_details']['full_name'],
+            ]),
+            'selected_fields' => $batch->selected_fields ?? [],
+            'internal_owners' => $internalOwners,
+            'external_hr' => $externalHr,
+            'internal_owners_count' => count($internalOwners),
+            'external_hr_count' => count($externalHr),
+            'total_recipients' => $recipientRows->count(),
+            'email_approval_details' => $details,
+            'validity_days_master' => [
+                ['id' => 1, 'name' => '1 Day'],
+                ['id' => 3, 'name' => '3 Days'],
+                ['id' => 7, 'name' => '7 Days'],
+                ['id' => 15, 'name' => '15 Days'],
+                ['id' => 30, 'name' => '30 Days'],
+            ],
+            'can_view_details' => true,
+            'can_skip' => false,
+            'can_continue' => $editable,
+            'can_send_email' => false,
+            'can_manual_respond' => $details['can_manual_respond'],
+            'can_resend' => $details['can_resend'],
+        ];
+
+        $data['stage_action'] = CandidateRecruitmentStatusService::getStageAction(
+            $mapping,
+            $stage,
+            [
+                'can_move' => false,
+                'can_skip' => false,
+                'can_continue' => $editable,
+                'can_move_to_next_stage' => $canMoveNext,
+                'action_required' => $editable
+                    ? 'manage_email_approval'
+                    : ($canMoveNext ? 'none' : 'movement_blocked'),
+                'message' => $editable
+                    ? 'Manage the existing bulk email approval.'
+                    : ($canMoveNext
+                        ? 'The immediate next stage is eligible.'
+                        : 'Email approval details are available for review.'),
+            ]
+        );
+
+        return $this->responseData(200, 'Email approval context fetched successfully.', $data);
+    }
+
     public function summary(Request $request)
     {
         // Same location alias and sorting values as Work Manage.
@@ -3546,69 +3839,68 @@ class BulkEmailApprovalController extends Controller
 |--------------------------------------------------------------------------
 */
 
-$company = $first->job->companyDetail->company;
+            $company = $first->job->companyDetail->company;
 
-$unsupportedCompanyManualFields = [];
+            $unsupportedCompanyManualFields = [];
 
-if ($request->input('selected_fields') === null) {
+            if ($request->input('selected_fields') === null) {
 
-    $fieldMaster = collect($tracker->fieldMaster());
+                $fieldMaster = collect($tracker->fieldMaster());
 
-    // Company configured database tracker fields.
-    $companyTrackerFields = collect(
-        $company->tracker_fields ?? []
-    )
-        ->intersect(
-            $fieldMaster
-                ->where('source', 'database')
-                ->pluck('key')
-        )
-        ->values()
-        ->all();
-
-    // Company configured manual tracker fields.
-    $manualFieldMaster = $fieldMaster
-        ->where('source', 'manual');
-
-    $companyManualFields = [];
-
-    foreach ($company->manual_tracker_fields ?? [] as $manualField) {
-
-        $normalizedName = \Illuminate\Support\Str::slug(
-            $manualField,
-            '_'
-        );
-
-        $matchedField = $manualFieldMaster->first(
-            fn ($field) =>
-                $field['key'] === $normalizedName
-                || \Illuminate\Support\Str::slug(
-                    $field['label'],
-                    '_'
-                ) === $normalizedName
-        );
-
-        if ($matchedField) {
-
-            $companyManualFields[] = $matchedField['key'];
-
-        } else {
-
-            $unsupportedCompanyManualFields[] = $manualField;
-        }
-    }
-
-    $selectedFields = $tracker->normalizeSelectedFields(
-        array_values(
-            array_unique(
-                array_merge(
-                    $companyTrackerFields,
-                    $companyManualFields
+                // Company configured database tracker fields.
+                $companyTrackerFields = collect(
+                    $company->tracker_fields ?? []
                 )
-            )
-        )
-    );
-}
+                    ->intersect(
+                        $fieldMaster
+                            ->where('source', 'database')
+                            ->pluck('key')
+                    )
+                    ->values()
+                    ->all();
+
+                // Company configured manual tracker fields.
+                $manualFieldMaster = $fieldMaster
+                    ->where('source', 'manual');
+
+                $companyManualFields = [];
+
+                foreach ($company->manual_tracker_fields ?? [] as $manualField) {
+
+                    $normalizedName = Str::slug(
+                        $manualField,
+                        '_'
+                    );
+
+                    $matchedField = $manualFieldMaster->first(
+                        fn ($field) => $field['key'] === $normalizedName
+                            || Str::slug(
+                                $field['label'],
+                                '_'
+                            ) === $normalizedName
+                    );
+
+                    if ($matchedField) {
+
+                        $companyManualFields[] = $matchedField['key'];
+
+                    } else {
+
+                        $unsupportedCompanyManualFields[] = $manualField;
+                    }
+                }
+
+                $selectedFields = $tracker->normalizeSelectedFields(
+                    array_values(
+                        array_unique(
+                            array_merge(
+                                $companyTrackerFields,
+                                $companyManualFields
+                            )
+                        )
+                    )
+                );
+            }
 
             $canSendEmailApproval =
     AtsJobInternalRecruiterResponsibility::canSendEmailApproval(
@@ -3981,8 +4273,7 @@ if ($request->input('selected_fields') === null) {
     && filled($emailConfig['email_message']),
                     'fields' => $fields,
                     'selected_fields' => $selectedFields,
-                    'unsupported_company_manual_fields' =>
-    $previewPrefill
+                    'unsupported_company_manual_fields' => $previewPrefill
         ? []
         : $unsupportedCompanyManualFields,
                     'selected_recruiter_id' => $selectedRecruiterId,
