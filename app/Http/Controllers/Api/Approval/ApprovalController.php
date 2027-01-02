@@ -1479,19 +1479,19 @@ class ApprovalController extends Controller
 
             $dailyCvRows =
     $dailyCvQuery
-        ->selectRaw(
-            "DATE($approvalDateColumn) as report_date, status, COUNT(*) as total"
-        )
-        ->groupBy(
-            DB::raw(
-                "DATE($approvalDateColumn)"
-            ),
-            'status'
-        )
-        ->orderByDesc(
-            'report_date'
-        )
-        ->get();
+             ->selectRaw(
+                 "DATE($approvalDateColumn) as report_date, status, COUNT(*) as total"
+             )
+             ->groupBy(
+                 DB::raw(
+                     "DATE($approvalDateColumn)"
+                 ),
+                 'status'
+             )
+             ->orderByDesc(
+                 'report_date'
+             )
+             ->get();
 
             $dailyCounts =
                 $dailyCvRows
@@ -2354,7 +2354,14 @@ class ApprovalController extends Controller
                         || mb_stripos(
                             (string) data_get($candidate, 'email'),
                             $search
-                        ) !== false;
+                        ) !== false
+|| (
+    preg_match('/^[0-9]{10}$/D', $search) === 1
+    && trim((string) data_get(
+        $candidate,
+        'mobile_number'
+    )) === $search
+);
                     })
                     ->keys()
                     ->all();
@@ -2379,15 +2386,24 @@ class ApprovalController extends Controller
                         )->whereHas(
                             'candidate',
                             function ($candidate) use ($search) {
-                                $candidate->where(
-                                    'full_name',
-                                    'like',
-                                    '%'.$search.'%'
-                                )->orWhere(
-                                    'email',
-                                    'like',
-                                    '%'.$search.'%'
-                                );
+                              $candidate->where(
+    'full_name',
+    'like',
+    '%'.$search.'%'
+)->orWhere(
+    'email',
+    'like',
+    '%'.$search.'%'
+)->when(
+    preg_match('/^[0-9]{10}$/D', $search) === 1,
+    function ($mobileQuery) use ($search) {
+        $mobileQuery->orWhere(
+            'mobile_number',
+            '=',
+            $search
+        );
+    }
+);
                             }
                         );
                     })->orWhere(function ($remote) use (
@@ -2749,16 +2765,16 @@ class ApprovalController extends Controller
                                 ),
 
                                 'sourced_by' => [
-                                    'id' => (int) $approval->requested_by,
+                                'id' => (int) $approval->requested_by,
 
-                                    'name' => $requester
-                                        ? trim(
-                                            ($requester->first_name ?? '')
-                                            .' '
-                                            .($requester->last_name ?? '')
-                                        )
-                                        : null,
-                                ],
+                                'name' => $requester
+                                    ? trim(
+                                        ($requester->first_name ?? '')
+                                        .' '
+                                        .($requester->last_name ?? '')
+                                    )
+                                    : null,
+                            ],
 
                                 'cv_approval_status' => $approval->status,
 
@@ -3506,7 +3522,7 @@ $locationIds !== null
                     'status_id',
                     'recruiter_id',
                     'job_title',
-                ]);
+    ]);
 
             $masterAtsJobIds =
                 $masterAtsJobs
@@ -4613,20 +4629,20 @@ $locationIds !== null
                                     $job->slug,
 
                                 'company' => [
-                                    'id' => $company
-                                            ? $company->id
-                                            : null,
+                                'id' => $company
+                                        ? $company->id
+                                        : null,
 
-                                    'company_code' => $company
-                                            ? $company->company_code
-                                            : null,
+                                'company_code' => $company
+                                        ? $company->company_code
+                                        : null,
 
-                                    'name' => $companyName,
+                                'name' => $companyName,
 
-                                    'has_company_mapping' => $companyDetail
-                                            ? true
-                                            : false,
-                                ],
+                                'has_company_mapping' => $companyDetail
+                                        ? true
+                                        : false,
+                            ],
 
                                 'locations' => $locations,
 
@@ -4636,39 +4652,39 @@ $locationIds !== null
                                 'approval_type' => 'job_approval',
 
                                 'approval_card' => [
-                                    'requested_by' => $this->approvalCardPerson($requestedByUser),
-                                    'requested_at' => $job->job_post_date ?? $job->created_at,
-                                    'approved_by' => $cardApprovedBy,
-                                    'reviewed_at' => $reviewedAt,
-                                    'status' => $job->status?->name,
-                                ],
+                                'requested_by' => $this->approvalCardPerson($requestedByUser),
+                                'requested_at' => $job->job_post_date ?? $job->created_at,
+                                'approved_by' => $cardApprovedBy,
+                                'reviewed_at' => $reviewedAt,
+                                'status' => $job->status?->name,
+                            ],
 
                                 'requested_by' => $requestedByUser
                                         ? [
-                                            'id' => $requestedByUser->id,
+                                        'id' => $requestedByUser->id,
 
-                                            'name' => trim(
-                                                ($requestedByUser->first_name ?? '').
-                                                ' '.
-                                                ($requestedByUser->last_name ?? '')
-                                            ),
+                                        'name' => trim(
+                                            ($requestedByUser->first_name ?? '').
+                                            ' '.
+                                            ($requestedByUser->last_name ?? '')
+                                        ),
 
-                                            'email' => $requestedByUser->email,
+                                        'email' => $requestedByUser->email,
 
-                                            'avatar' => $requestedByUser->avatar_url,
-                                            'profile_image' => $requestedByUser->avatar_url,
-                                            'designation' => $this->approvalCardPerson($requestedByUser)['designation'] ?? null,
-                                            'initials' => $this->approvalCardPerson($requestedByUser)['initials'] ?? null,
-                                        ]
+                                        'avatar' => $requestedByUser->avatar_url,
+                                        'profile_image' => $requestedByUser->avatar_url,
+                                        'designation' => $this->approvalCardPerson($requestedByUser)['designation'] ?? null,
+                                        'initials' => $this->approvalCardPerson($requestedByUser)['initials'] ?? null,
+                                    ]
                                         : null,
 
                                 'requested_on' => [
-                                    'date' => ($job->job_post_date ?? $job->created_at)
-                                            ? Carbon::parse($job->job_post_date ?? $job->created_at)->format('Y-m-d h:i:s A')
-                                            : null,
+                                'date' => ($job->job_post_date ?? $job->created_at)
+                                        ? Carbon::parse($job->job_post_date ?? $job->created_at)->format('Y-m-d h:i:s A')
+                                        : null,
 
-                                    'time' => null,
-                                ],
+                                'time' => null,
+                            ],
 
                                 'approvers' => $approvers,
 
@@ -4679,10 +4695,10 @@ $locationIds !== null
                              * will be handled later.
                              */
                                 'approval_progress' => [
-                                    'approved' => 0,
+                                'approved' => 0,
 
-                                    'total' => $approvers->count(),
-                                ],
+                                'total' => $approvers->count(),
+                            ],
 
                                 /*
                             |--------------------------------------------------------------------------
@@ -4691,16 +4707,16 @@ $locationIds !== null
                             */
 
                                 'status' => [
-                                    'id' => $job->status_id,
+                                'id' => $job->status_id,
 
-                                    'name' => $job->status
-                                            ? $job->status->name
-                                            : null,
+                                'name' => $job->status
+                                        ? $job->status->name
+                                        : null,
 
-                                    'short_code' => $job->status
-                                            ? $job->status->short_code
-                                            : null,
-                                ],
+                                'short_code' => $job->status
+                                        ? $job->status->short_code
+                                        : null,
+                            ],
 
                                 /*
                             |--------------------------------------------------------------------------
@@ -5008,7 +5024,7 @@ $locationIds !== null
 
                         'name' => 'ATS Posted Workassist Jobs',
                     ],
-                ],
+            ],
 
                 /*
             |--------------------------------------------------------------------------
@@ -5216,7 +5232,7 @@ $locationIds !== null
 
                         'name' => 'Z to A',
                     ],
-                ],
+            ],
             ];
             // START: Job Approval Location Master
 
@@ -5482,7 +5498,7 @@ $locationIds !== null
                             ),
                             'nullable',
                             'string',
-                        ],
+                    ],
                     ]
                 );
 
@@ -6167,21 +6183,21 @@ $locationIds !== null
                         ),
 
                         'status' => [
-                            'id' => $job->status_id,
+                        'id' => $job->status_id,
 
-                            'name' => $job->status
-                                    ? $job
-                                        ->status
-                                        ->name
-                                    : $request
-                                        ->action,
+                        'name' => $job->status
+                                ? $job
+                                    ->status
+                                    ->name
+                                : $request
+                                    ->action,
 
-                            'short_code' => $job->status
-                                    ? $job
-                                        ->status
-                                        ->short_code
-                                    : null,
-                        ],
+                        'short_code' => $job->status
+                                ? $job
+                                    ->status
+                                    ->short_code
+                                : null,
+                    ],
 
                         'admin_status_id' => $job
                             ->admin_status_id,
@@ -6190,18 +6206,18 @@ $locationIds !== null
                             ->is_published,
 
                         'changed_by' => [
-                            'id' => $user->id,
+                        'id' => $user->id,
 
-                            'name' => trim(
-                                ($user->first_name ?? '').
-                                ' '.
-                                ($user->last_name ?? '')
-                            ),
+                        'name' => trim(
+                            ($user->first_name ?? '').
+                            ' '.
+                            ($user->last_name ?? '')
+                        ),
 
-                            'email' => $user->email,
+                        'email' => $user->email,
 
-                            'is_super_admin' => $isSuperAdmin,
-                        ],
+                        'is_super_admin' => $isSuperAdmin,
+                    ],
 
                         /*
                     |--------------------------------------------------------------------------

@@ -10,6 +10,7 @@ use App\Models\Interview\AtsInterview;
 use App\Models\Interview\AtsInterviewFeedback;
 use App\Models\Interview\AtsInterviewInterviewer;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
+use App\Services\UserAvatarService;
 use App\Services\CandidateApplicationService;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\JobPipelineMapping;
@@ -2141,8 +2142,20 @@ class InterviewController extends Controller
 
                         $searchValue = strtolower($search);
 
-                        return str_contains($candidateName, $searchValue)
-                            || str_contains($candidateEmail, $searchValue);
+                       $mobileNumber = trim(
+    (string) data_get($candidate, 'mobile_number')
+);
+
+$mobileParts = preg_split('/\s+/', $mobileNumber);
+$mobileNumber = end($mobileParts);
+
+$mobileMatch =
+    preg_match('/^[0-9]{10}$/D', $search) === 1
+    && $mobileNumber === $search;
+
+return str_contains($candidateName, $searchValue)
+    || str_contains($candidateEmail, $searchValue)
+    || $mobileMatch;
                     })
                     ->pluck('id')
                     ->filter()
@@ -2201,17 +2214,7 @@ class InterviewController extends Controller
                 );
             }
 
-            $organizationId = $user->organization_id ?? 1;
-
-            $query->whereHas(
-                'pipeline',
-                function ($pipelineQuery) use ($organizationId) {
-                    $pipelineQuery->where(
-                        'organization_id',
-                        $organizationId
-                    );
-                }
-            );
+          $this->applyInterviewVisibility($query, $user);
             /*
             |--------------------------------------------------------------------------
             | Direct filters
@@ -2334,22 +2337,24 @@ class InterviewController extends Controller
                     $matchedExternalCandidateIds,
                     $matchedExternalJobIds
                 ) {
-                    $q->whereHas(
-                        'candidate',
-                        function ($candidateQuery) use ($search) {
-                            $candidateQuery
-                                ->where(
-                                    'full_name',
-                                    'like',
-                                    "%{$search}%"
-                                )
-                                ->orWhere(
-                                    'email',
-                                    'like',
-                                    "%{$search}%"
-                                );
-                        }
-                    )
+                  $q->whereHas(
+    'candidate',
+    function ($candidateQuery) use ($search) {
+        $candidateQuery
+            ->where('full_name', 'like', "%{$search}%")
+            ->orWhere('email', 'like', "%{$search}%")
+            ->when(
+                preg_match('/^[0-9]{10}$/D', $search) === 1,
+                function ($mobileQuery) use ($search) {
+                    $mobileQuery->orWhere(
+                        'mobile_number',
+                        '=',
+                        $search
+                    );
+                }
+            );
+    }
+)
                         ->orWhereHas(
                             'job',
                             function ($jobQuery) use ($search) {
@@ -2708,8 +2713,9 @@ class InterviewController extends Controller
                                 'interviewer_type' => $assignedInterviewer->interviewer_type,
                                 'name' => $name,
                                 'email' => $email,
-                                'profile_image' => $internalUser?->avatar_url
-                                    ?? $internalUser?->avatar,
+                              'profile_image' => $internalUser
+    ? app(UserAvatarService::class)->cachedAvatarUrl($internalUser)
+    : null,
                                 'company' => $assignedInterviewer->company,
                                 'designation' => $assignedInterviewer->designation,
                                 'role_in_interview' => $assignedInterviewer->role_in_interview,
@@ -2985,19 +2991,35 @@ class InterviewController extends Controller
     public function show($id)
     {
         try {
-            $user = request()->user();
+           $user = request()->user();
 
-            if (! $user) {
-                return response()->json(data_res(401, 'Unauthenticated.', null), 401);
-            }
+if (! $user) {
+    return response()->json(
+        data_res(401, 'Unauthenticated.', null),
+        401
+    );
+}
 
-            $interview = $this->getInterviewDetails($id);
+$hasAccess = $this->applyInterviewVisibility(
+    AtsInterview::query(),
+    $user
+)->whereKey($id)->exists();
 
-            if (! $interview || ! $interview->pipeline
-                || (int) $interview->pipeline->organization_id !== (int) ($user->organization_id ?? 1)) {
-                return response()->json(data_res(404, 'Interview not found.', null), 404);
-            }
+if (! $hasAccess) {
+    return response()->json(
+        data_res(404, 'Interview not found.', null),
+        404
+    );
+}
 
+$interview = $this->getInterviewDetails($id);
+
+if (! $interview) {
+    return response()->json(
+        data_res(404, 'Interview not found.', null),
+        404
+    );
+}
             $interview->setAttribute(
                 'audit_log',
                 null
@@ -4787,10 +4809,65 @@ class InterviewController extends Controller
 
         return $validator;
     }
+private function applyInterviewVisibility($query, User $user)
+{
+    $organizationId = (int) ($user->organization_id ?? 1);
+    $userId = (int) $user->id;
 
+    $query->whereHas('pipeline', function ($pipelineQuery) use ($organizationId) {
+        $pipelineQuery->where('organization_id', $organizationId);
+    });
+
+    if (! $user->hasRole('super-admin')) {
+
+        $query->where(function ($visibilityQuery) use ($userId, $organizationId) {
+
+            // Interviews belonging to the user's own ATS jobs.
+            $visibilityQuery->where(function ($ownJobQuery) use ($userId) {
+
+                $ownJobQuery->whereIn('job_source', [
+                    'ats_jobs_only',
+                    'ats_posted_workassist_job',
+                ])->whereHas('job', function ($jobQuery) use ($userId) {
+                    $jobQuery->where('recruiter_id', $userId);
+                });
+
+            })
+
+            // CVs sourced by the user in their own or another user's job.
+            ->orWhereHas(
+                'pipelineMapping.atsApplication',
+                function ($applicationQuery) use ($userId, $organizationId) {
+
+                    $applicationQuery
+                        ->where('organization_id', $organizationId)
+                        ->where(function ($sourceQuery) use ($userId) {
+
+                            $sourceQuery->where('sourced_by', $userId)
+
+                                ->orWhere(function ($approvalQuery) use ($userId) {
+
+                                    $approvalQuery->whereNull('sourced_by')
+                                        ->whereHas('cvApproval', function ($cvQuery) use ($userId) {
+                                            $cvQuery->where('requested_by', $userId)
+                                                ->where('status', 'Approved');
+                                        });
+
+                                });
+
+                        });
+
+                }
+            );
+
+        });
+    }
+
+    return $query;
+}
     /**
      * Store interview preparation files outside public storage.
-     * The download endpoint enforces the interview organization scope.
+     * The download endpoint enforces existing interview visibility.
      */
     private function storePreparationAttachment(Request $request, int $organizationId): string
     {
@@ -4856,10 +4933,7 @@ class InterviewController extends Controller
             return response()->json(data_res(401, 'Unauthenticated.', null), 401);
         }
 
-        $interview = AtsInterview::query()
-            ->whereHas('pipeline', function ($query) use ($user) {
-                $query->where('organization_id', $user->organization_id ?? 1);
-            })
+        $interview = $this->applyInterviewVisibility(AtsInterview::query(), $user)
             ->find($id);
 
         $path = $interview?->preparation_attachment;
@@ -4874,19 +4948,32 @@ class InterviewController extends Controller
 
     private function getInterviewMasterData(Request $request): array
     {
-        $user = $request->user();
-        $organizationId = $user->organization_id ?? 1;
+       $user = $request->user();
 
-        $interviewJobs = AtsInterview::query()
-            ->whereHas('pipeline', function ($query) use ($organizationId) {
-                $query->where('organization_id', $organizationId);
-            })
+$interviewJobs = $this->applyInterviewVisibility(
+    AtsInterview::query(),
+    $user
+)
             ->when(
                 $request->filled('job_source'),
                 fn ($query) => $query->where(
                     'job_source',
                     $request->job_source
                 )
+                        )
+            ->when(
+                $request->filled('interviewer_id'),
+                function ($query) use ($request) {
+                    $query->whereHas(
+                        'interviewers',
+                        function ($interviewerQuery) use ($request) {
+                            $interviewerQuery->where(
+                                'interviewer_id',
+                                $request->interviewer_id
+                            );
+                        }
+                    );
+                }
             )
             ->select([
                 'job_id',

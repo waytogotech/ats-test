@@ -165,11 +165,51 @@ $hasExpiredTaskOwnership = false;
         ->lockForUpdate()
         ->get();
 
-    foreach ($approvals as $approval) {
+  foreach ($approvals as $approval) {
 
-        $approvalDays = (int) (
-            $approval->candidate_ownership_days ?? $days
-        );
+    /*
+    |--------------------------------------------------------------------------
+    | Block Approved and Pending CV for Other Users
+    |--------------------------------------------------------------------------
+    |
+    | Approved CV cannot be sourced again by another user.
+    | Pending CV remains locked until an approval decision.
+    | Both restrictions apply regardless of ownership expiry.
+    |
+    */
+
+    $approvalStatus = strtolower(
+        trim((string) $approval->status)
+    );
+
+    if ((int) $approval->requested_by !== $userId) {
+
+        if ($approvalStatus === 'approved') {
+
+            throw ValidationException::withMessages([
+                $field => [
+                    'Candidate CV is already approved for this job. '
+                    . 'Another user cannot source this candidate '
+                    . 'for the same job.'
+                ],
+            ]);
+        }
+
+        if ($approvalStatus === 'pending') {
+
+            throw ValidationException::withMessages([
+                $field => [
+                    'Candidate CV is pending for approval for this job. '
+                    . 'Another user cannot source this candidate '
+                    . 'until the approval decision is completed.'
+                ],
+            ]);
+        }
+    }
+
+    $approvalDays = (int) (
+        $approval->candidate_ownership_days ?? $days
+    );
 
         $expiry = $this->expiry(
             $approval->ownership_expires_at,

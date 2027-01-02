@@ -39,15 +39,15 @@ use Illuminate\Support\Str;
 
 class PipelineController extends Controller
 {
-    public function index(Request $request)
-    {
-        try {
-            $user = $request->user();
-            $organizationId = $user->organization_id ?? 1;
+ public function index(Request $request)
+{
+    try {
+        $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
 
-            $this->normalizePipelineCompanyId($request);
+        $this->normalizePipelineCompanyId($request);
 
-            $query = Pipeline::with([
+        $query = Pipeline::with([
                 'stages',
                 'company:id,company_name',
                 'company:id,company_name',
@@ -2051,27 +2051,26 @@ class PipelineController extends Controller
 
         return true;
     }
-
     private function normalizePipelineCompanyId(Request $request): void
-    {
-        if (! in_array(
-            $request->input('company_id'),
-            [0, '0'],
-            true
-        )) {
-            return;
-        }
-
-        $defaultCompanyId = AtsCompany::query()
-            ->where('company_code', 'WTG-DEFAULT')
-            ->value('id');
-
-        if ($defaultCompanyId !== null) {
-            $request->merge([
-                'company_id' => (int) $defaultCompanyId,
-            ]);
-        }
+{
+    if (! in_array(
+        $request->input('company_id'),
+        [0, '0'],
+        true
+    )) {
+        return;
     }
+
+    $defaultCompanyId = AtsCompany::query()
+        ->where('company_code', 'WTG-DEFAULT')
+        ->value('id');
+
+    if ($defaultCompanyId !== null) {
+        $request->merge([
+            'company_id' => (int) $defaultCompanyId,
+        ]);
+    }
+}
 
     private function companyPipelineQuery($organizationId, $companyId)
     {
@@ -2222,16 +2221,16 @@ class PipelineController extends Controller
             }
             $validator = Validator::make($request->all(), [
                 'name' => 'required|string|max:50|unique:ats_pipelines,name,NULL,id,organization_id,'.$organizationId,
-                'company_id' => [
-                    'required',
-                    'integer',
-                    'min:1',
-                    function ($attribute, $value, $fail) {
-                        if (! AtsCompany::where('id', $value)->exists()) {
-                            $fail('Selected company is invalid.');
-                        }
-                    },
-                ],
+               'company_id' => [
+    'required',
+    'integer',
+    'min:1',
+    function ($attribute, $value, $fail) {
+        if (! AtsCompany::where('id', $value)->exists()) {
+            $fail('Selected company is invalid.');
+        }
+    },
+],
                 'description' => 'nullable|string|max:150',
                 'is_default' => 'nullable|boolean',
                 'status' => 'nullable|in:active,inactive',
@@ -2699,7 +2698,7 @@ class PipelineController extends Controller
                     'stages' => $stages,
                 ]);
             }
-            $this->normalizePipelineCompanyId($request);
+$this->normalizePipelineCompanyId($request);
             $validator = Validator::make(
                 $request->all(),
                 [
@@ -2707,16 +2706,16 @@ class PipelineController extends Controller
                         $pipeline->id.
                         ',id,organization_id,'.
                         $organizationId,
-                    'company_id' => [
-                        'required',
-                        'integer',
-                        'min:1',
-                        function ($attribute, $value, $fail) {
-                            if (! AtsCompany::where('id', $value)->exists()) {
-                                $fail('Selected company is invalid.');
-                            }
-                        },
-                    ],
+                   'company_id' => [
+    'required',
+    'integer',
+    'min:1',
+    function ($attribute, $value, $fail) {
+        if (! AtsCompany::where('id', $value)->exists()) {
+            $fail('Selected company is invalid.');
+        }
+    },
+],
 
                     'description' => 'nullable|string|max:150',
 
@@ -3768,18 +3767,18 @@ class PipelineController extends Controller
             $selectedPipelineId = $request->pipeline_id;
             // START: DEFAULT WAY TO GO PIPELINE
 
-            $wayToGoPipelineId = (int) Pipeline::query()
-                ->where('organization_id', $organizationId)
-                ->whereIn(
-                    'company_id',
-                    AtsCompany::query()
-                        ->select('id')
-                        ->where('company_code', 'WTG-DEFAULT')
-                )
-                ->where('status', 'active')
-                ->orderByDesc('is_default')
-                ->orderBy('id')
-                ->value('id');
+           $wayToGoPipelineId = (int) Pipeline::query()
+    ->where('organization_id', $organizationId)
+    ->whereIn(
+        'company_id',
+        AtsCompany::query()
+            ->select('id')
+            ->where('company_code', 'WTG-DEFAULT')
+    )
+    ->where('status', 'active')
+    ->orderByDesc('is_default')
+    ->orderBy('id')
+    ->value('id');
 
             if (
                 $request->filled('pipeline_id')
@@ -4379,19 +4378,19 @@ class PipelineController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $masterCompanies = $eligibleJobOptions
-                ->map(fn ($job) => [
-                    'id' => (int) $job['company_id'],
-                    'name' => $job['company_name'],
-                ])
-                ->whereNotIn(
-                    'id',
-                    DB::table('ats_companies')
-                        ->where('company_code', 'WTG-DEFAULT')
-                        ->pluck('id')
-                        ->all()
-                )
-                ->unique('id')
+       $masterCompanies = $eligibleJobOptions
+    ->map(fn ($job) => [
+        'id' => (int) $job['company_id'],
+        'name' => $job['company_name'],
+    ])
+    ->whereNotIn(
+        'id',
+        DB::table('ats_companies')
+            ->where('company_code', 'WTG-DEFAULT')
+            ->pluck('id')
+            ->all()
+    )
+    ->unique('id')
                 ->sort(fn ($a, $b) => strnatcasecmp(
                     (string) $a['name'],
                     (string) $b['name']
@@ -5657,9 +5656,7 @@ class PipelineController extends Controller
                 return [
                     'is_email_approval_stage' => $isEmailApprovalStage,
 
-                    'requires_email_approval' => $isEmailApprovalStage
-    && ! $isFinalized
-    && $canManageEmailApproval,
+                    'requires_email_approval' => $isEmailApprovalStage && ! $isFinalized,
 
                     'requires_email_approval_completion' => $isEmailApprovalStage && ! $isFinalized,
 
@@ -5738,12 +5735,11 @@ class PipelineController extends Controller
 
                 $current = (int) $mapping->pipeline_stage_id === (int) $stage->id;
 
-                $editable = $canManageEmailApproval
-    && $current
-                      && ! $mapping->is_process_completed
-                      && ! $finalized
-                      && $mapping->status === 'active'
-                      && $stage->status === 'active';
+                $editable = $current
+                    && ! $mapping->is_process_completed
+                    && ! $finalized
+                    && $mapping->status === 'active'
+                    && $stage->status === 'active';
 
                 $recipients = $approval?->recipients ?? collect();
 
@@ -5797,8 +5793,7 @@ class PipelineController extends Controller
                     'is_current_stage' => $current,
                     'is_email_approval_stage' => true,
 
-                    'requires_email_approval' => ! $finalized
-    && $canManageEmailApproval,
+                    'requires_email_approval' => ! $finalized,
 
                     'requires_email_approval_completion' => ! $finalized,
 
@@ -5895,9 +5890,7 @@ class PipelineController extends Controller
                 $cvApprovalsByKey,
                 $formatEmailApproval,
                 $boardEmailFlags,
-                $boardProcessFlags,
-                $user,
-                $isSuperAdmin
+                $boardProcessFlags
             ) {
                 $resume = $mapping->candidate?->resumes?->first();
 
@@ -5930,13 +5923,6 @@ class PipelineController extends Controller
 
                 $cvApproval = $cvApprovalsByKey->get($cvApprovalKey);
 
-                $canMoveToEmailApproval =
-    $isSuperAdmin
-    || (
-        $mapping->job !== null
-        && (int) $mapping->job->recruiter_id
-            === (int) $user->id
-    );
                 $pipelineStages = collect();
 
                 if ($candidatePipeline) {
@@ -5946,8 +5932,7 @@ class PipelineController extends Controller
                             $mapping,
                             $formatEmailApproval,
                             $boardEmailFlags,
-                            $boardProcessFlags,
-                            $canMoveToEmailApproval
+                            $boardProcessFlags
                         ) {
                             $emailApprovalDetails = $formatEmailApproval($mapping, $stage);
 
@@ -5971,18 +5956,7 @@ class PipelineController extends Controller
                                 ...((int) $stage->id !== (int) $mapping->pipeline_stage_id ? ['email_approval_details' => $emailApprovalDetails] : []),
                                 'is_current_stage' => (int) $stage->id === (int) $mapping->pipeline_stage_id,
                                 'can_move' => $mapping->recruitment_status !== 'rejected'
-    && (int) $stage->id !== (int) $mapping->pipeline_stage_id
-    && (
-        ! $this->isEmailApprovalStage($stage)
-
-        || ! in_array(
-            $mapping->job_source,
-            ['ats_jobs_only', 'ats_posted_workassist_job'],
-            true
-        )
-
-        || $canMoveToEmailApproval
-    ),
+                                    && (int) $stage->id !== (int) $mapping->pipeline_stage_id,
                             ];
                         });
                 }
@@ -6949,13 +6923,6 @@ str_contains(
                     ];
                 })
                 ->filter(fn ($company) => $company['name'] !== '')
-                ->whereNotIn(
-                    'company_id',
-                    DB::table('ats_companies')
-                        ->where('company_code', 'WTG-DEFAULT')
-                        ->pluck('id')
-                        ->all()
-                )
                 ->unique(function ($company) {
 
                     return $company['company_id'] !== null
@@ -7260,6 +7227,7 @@ str_contains(
         try {
             $user = request()->user();
             $organizationId = $user->organization_id ?? 1;
+          
 
             $isSuperAdmin =
                 (int) $user->id === 1
@@ -9513,50 +9481,6 @@ str_contains(
                 );
             }
 
-            if (
-                $this->isEmailApprovalStage($targetStage)
-
-                && in_array(
-                    $mapping->job_source,
-                    ['ats_jobs_only', 'ats_posted_workassist_job'],
-                    true
-                )
-
-                && (int) $mapping->pipeline_stage_id
-                    !== (int) $targetStage->id
-
-                && ! $isSuperAdmin
-
-                && ! ($isJobCreator ?? false)
-            ) {
-
-                DB::rollBack();
-
-                return response()->json(
-                    $moveResponse(
-                        403,
-                        'Only Super Admin or Job Creator can move candidates to the Email Approval stage.',
-                        [
-                            'candidate_pipeline_mapping_id' => (int) $mapping->id,
-
-                            'pipeline_stage_id' => (int) $targetStage->id,
-
-                            'requires_email_approval' => false,
-
-                            'can_move' => false,
-
-                            'can_move_candidate' => false,
-
-                            'can_continue' => false,
-
-                            'can_skip' => false,
-
-                            'action_required' => 'movement_blocked',
-                        ]
-                    ),
-                    403
-                );
-            }
             if (
                 (int) $mapping->pipeline_stage_id ===
                 (int) $targetStage->id

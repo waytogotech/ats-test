@@ -2,8 +2,8 @@
 
 namespace App\Http\Middleware;
 
-use Closure;
 use Carbon\Carbon;
+use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
@@ -16,13 +16,13 @@ class ConvertResponseTimezone
     {
         $response = $next($request);
 
-        if (!$response instanceof JsonResponse || !$response->isSuccessful()) {
+        if (! $response instanceof JsonResponse || ! $response->isSuccessful()) {
             return $response;
         }
 
         $data = json_decode($response->getContent());
 
-        if (!is_object($data)) {
+        if (! is_object($data)) {
             return $response;
         }
 
@@ -71,7 +71,7 @@ class ConvertResponseTimezone
     // Only source-verified fields. Unknown or external payloads stay untouched.
     protected function convertModule($node, string $action): void
     {
-        if (!is_object($node) && !is_array($node)) {
+        if (! is_object($node) && ! is_array($node)) {
             return;
         }
         if (is_object($node)) {
@@ -116,45 +116,45 @@ class ConvertResponseTimezone
                     }
                     $this->convertFields($node, ['pipeline_tagged_at'], 'UTC');
                     break;
-                    case 'EmailApprovalController':
+                case 'EmailApprovalController':
 
-    // Email Approval Master Record
-    if (
-        property_exists($node, 'candidate_pipeline_mapping_id') &&
-        property_exists($node, 'required_approval_count')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'completed_at',
-            ],
-            'UTC'
-        );
-    }
+                    // Email Approval Master Record
+                    if (
+                        property_exists($node, 'candidate_pipeline_mapping_id') &&
+                        property_exists($node, 'required_approval_count')
+                    ) {
+                        $this->convertFields(
+                            $node,
+                            [
+                                'created_at',
+                                'updated_at',
+                                'completed_at',
+                            ],
+                            'UTC'
+                        );
+                    }
 
-    // Email Approval Recipient Record
-    if (
-        property_exists($node, 'recipient_type') &&
-        property_exists($node, 'recipient_id')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'email_sent_at',
-                'last_sent_at',
-                'reviewed_at',
-                'token_expires_at',
-                'token_used_at',
-            ],
-            'UTC'
-        );
-    }
+                    // Email Approval Recipient Record
+                    if (
+                        property_exists($node, 'recipient_type') &&
+                        property_exists($node, 'recipient_id')
+                    ) {
+                        $this->convertFields(
+                            $node,
+                            [
+                                'created_at',
+                                'updated_at',
+                                'email_sent_at',
+                                'last_sent_at',
+                                'reviewed_at',
+                                'token_expires_at',
+                                'token_used_at',
+                            ],
+                            'UTC'
+                        );
+                    }
 
-    break;
+                    break;
                 case 'InterviewController':
                     if (property_exists($node, 'interview_date') && property_exists($node, 'start_time')) {
                         $this->convertFields($node, ['created_at', 'updated_at', 'decision_at'], 'UTC');
@@ -169,36 +169,36 @@ class ConvertResponseTimezone
                         $this->convertFields($node, ['reminder_at'], $this->timezone);
                     }
                     break;
-                    case 'ApprovalQueryController':
-    if (
-        property_exists($node, 'query_number') &&
-        property_exists($node, 'approval_type')
-    ) {
-        $this->convertFields(
-            $node,
-            [
-                'created_at',
-                'updated_at',
-                'last_replied_at',
-                'closed_at',
-            ],
-            'UTC'
-        );
+                case 'ApprovalQueryController':
+                    if (
+                        property_exists($node, 'query_number') &&
+                        property_exists($node, 'approval_type')
+                    ) {
+                        $this->convertFields(
+                            $node,
+                            [
+                                'created_at',
+                                'updated_at',
+                                'last_replied_at',
+                                'closed_at',
+                            ],
+                            'UTC'
+                        );
 
-        foreach ($node->conversation ?? [] as $event) {
-            if (
-                is_object($event) &&
-                property_exists($event, 'event_id')
-            ) {
-                $this->convertFields(
-                    $event,
-                    ['datetime'],
-                    'UTC'
-                );
-            }
-        }
-    }
-    break;
+                        foreach ($node->conversation ?? [] as $event) {
+                            if (
+                                is_object($event) &&
+                                property_exists($event, 'event_id')
+                            ) {
+                                $this->convertFields(
+                                    $event,
+                                    ['datetime'],
+                                    'UTC'
+                                );
+                            }
+                        }
+                    }
+                    break;
                 case 'WorkManageController':
                     if (property_exists($node, 'work_manage_task_id') && property_exists($node, 'calling_status')) {
                         $this->convertFields($node, ['created_at', 'updated_at', 'date_time'], 'UTC');
@@ -224,7 +224,7 @@ class ConvertResponseTimezone
 
     protected function convertExplicitOffsets($node): void
     {
-        if (!is_object($node) && !is_array($node)) {
+        if (! is_object($node) && ! is_array($node)) {
             return;
         }
         foreach ($node as $key => $value) {
@@ -233,11 +233,12 @@ class ConvertResponseTimezone
             }
             if (is_object($value) || is_array($value)) {
                 $this->convertExplicitOffsets($value);
+
                 continue;
             }
-            if (!is_object($node) || !is_string($value) ||
-                !preg_match('/(?:_at|_on|_date|_time|_datetime)$|^datetime$/', (string) $key) ||
-                !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{2}:\d{2}$/', $value)) {
+            if (! is_object($node) || ! is_string($value) ||
+                ! preg_match('/(?:_at|_on|_date|_time|_datetime)$|^datetime$/', (string) $key) ||
+                ! preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{2}:\d{2}$/', $value)) {
                 continue;
             }
             // Do not change interview scheduling values without their paired timezone.
@@ -266,7 +267,7 @@ class ConvertResponseTimezone
 
     protected function refreshAgo(object $node, string $field, string $ago): void
     {
-        if (!empty($node->{$field}) && property_exists($node, $ago)) {
+        if (! empty($node->{$field}) && property_exists($node, $ago)) {
             try {
                 $node->{$ago} = Carbon::parse($node->{$field}, $this->timezone)->diffForHumans();
             } catch (\Throwable $e) {
@@ -277,19 +278,20 @@ class ConvertResponseTimezone
 
     protected function convertDates($data, string $path = ''): void
     {
-        if (!is_object($data) && !is_array($data)) {
+        if (! is_object($data) && ! is_array($data)) {
             return;
         }
 
         foreach ($data as $key => $value) {
-            $currentPath = $path === '' ? (string) $key : $path . '.' . $key;
+            $currentPath = $path === '' ? (string) $key : $path.'.'.$key;
 
             if (is_object($value) || is_array($value)) {
                 $this->convertDates($value, $currentPath);
+
                 continue;
             }
 
-            if (!is_string($value) || trim($value) === '') {
+            if (! is_string($value) || trim($value) === '') {
                 continue;
             }
 
@@ -378,9 +380,9 @@ class ConvertResponseTimezone
         }
 
         foreach ($data->audit_log->activity_logs ?? [] as $event) {
-            if (!is_object($event) || empty($event->datetime) ||
-                !is_string($event->datetime) ||
-                !preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $event->datetime)) {
+            if (! is_object($event) || empty($event->datetime) ||
+                ! is_string($event->datetime) ||
+                ! preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $event->datetime)) {
                 continue;
             }
 
@@ -403,24 +405,24 @@ class ConvertResponseTimezone
     protected function normalizeJobApprovalListDates(object $data): void
     {
         foreach ($data as $items) {
-            if (!is_array($items)) {
+            if (! is_array($items)) {
                 continue;
             }
 
             foreach ($items as $job) {
-                if (!is_object($job) ||
+                if (! is_object($job) ||
                     ($job->job_source ?? null) !== 'ats_jobs_only' ||
                     ($job->approval_type ?? null) !== 'job_approval' ||
-                    !isset($job->approval_card) ||
+                    ! isset($job->approval_card) ||
                     ($job->audit_log->module ?? null) !== 'job_approvals') {
                     continue;
                 }
 
                 foreach ($job->audit_log->activity_logs ?? [] as $event) {
-                    if (!is_object($event) ||
+                    if (! is_object($event) ||
                         empty($event->datetime) ||
-                        !is_string($event->datetime) ||
-                        !preg_match(
+                        ! is_string($event->datetime) ||
+                        ! preg_match(
                             '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
                             $event->datetime
                         )) {
@@ -454,20 +456,20 @@ class ConvertResponseTimezone
     protected function normalizeCvApprovalListDates(object $data): void
     {
         foreach ($data as $items) {
-            if (!is_array($items)) {
+            if (! is_array($items)) {
                 continue;
             }
 
             foreach ($items as $approval) {
-              if (!is_object($approval) ||
-    !isset($approval->cv_approval_id, $approval->approval_card)) {
-    continue;
-}
+                if (! is_object($approval) ||
+    ! isset($approval->cv_approval_id, $approval->approval_card)) {
+                    continue;
+                }
 
                 // Normalize reviewed_on from UTC to IST.
                 if (isset($approval->reviewed_on) &&
                     is_object($approval->reviewed_on) &&
-                    !empty($approval->reviewed_on->datetime) &&
+                    ! empty($approval->reviewed_on->datetime) &&
                     is_string($approval->reviewed_on->datetime) &&
                     preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $approval->reviewed_on->datetime)) {
                     try {
@@ -487,9 +489,9 @@ class ConvertResponseTimezone
 
                 // Normalize CV approval audit timestamps from UTC to IST.
                 foreach ($approval->audit_log->activity_logs ?? [] as $event) {
-                    if (!is_object($event) || empty($event->datetime) ||
-                        !is_string($event->datetime) ||
-                        !preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $event->datetime)) {
+                    if (! is_object($event) || empty($event->datetime) ||
+                        ! is_string($event->datetime) ||
+                        ! preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $event->datetime)) {
                         continue;
                     }
                     try {
@@ -513,7 +515,7 @@ class ConvertResponseTimezone
     // Approval cards are independent of audit-log visibility.
     protected function normalizeDirectApprovalDates($node, string $action): void
     {
-        if (!is_object($node) && !is_array($node)) {
+        if (! is_object($node) && ! is_array($node)) {
             return;
         }
 
@@ -525,40 +527,41 @@ class ConvertResponseTimezone
                 // CV/WorkManage module conversion may already have handled this card.
                 $alreadyHandled = ($controller === 'CvApprovalController' && property_exists($card, 'requested_at'))
                     || ($controller === 'WorkManageController' && property_exists($card, 'requested_at') && property_exists($card, 'reviewed_at'));
-                if (!$alreadyHandled) {
+                if (! $alreadyHandled) {
                     $this->convertFields($card, ['requested_at'], $this->timezone);
                     $this->convertFields($card, ['reviewed_at'], 'UTC');
                 }
-           } elseif (
-    ($node->approval_type ?? null) === 'job_approval'
-    && in_array(
-        $node->job_source ?? null,
-        [
-            'ats_jobs_only',
-            'ats_posted_workassist_job',
-        ],
-        true
-    )
-) {
-    // ATS job request time is already stored in IST.
-    $this->convertFields(
-        $card,
-        ['requested_at'],
-        $this->timezone
-    );
+            } elseif (
+                ($node->approval_type ?? null) === 'job_approval'
+                && in_array(
+                    $node->job_source ?? null,
+                    [
+                        'ats_jobs_only',
+                        'ats_posted_workassist_job',
+                    ],
+                    true
+                )
+            ) {
+                // ATS job request time is already stored in IST.
+                $this->convertFields(
+                    $card,
+                    ['requested_at'],
+                    $this->timezone
+                );
 
-    // ATS-only job review dates are stored in IST.
-    if (
-        ($node->job_source ?? null) === 'ats_jobs_only'
-    ) {
-        $this->convertFields(
-            $card,
-            ['reviewed_at'],
-            $this->timezone
-        );
-    }
+                // ATS-only job review dates are stored in IST.
+                if (
+                    ($node->job_source ?? null) === 'ats_jobs_only'
+                ) {
+                    $this->convertFields(
+                        $card,
+                        ['reviewed_at'],
+                        $this->timezone
+                    );
+                }
+                $this->convertFields($card, ['reviewed_at'], $this->timezone);
                 if (isset($node->requested_on) && is_object($node->requested_on) &&
-                    !empty($card->requested_at) && is_string($card->requested_at)) {
+                    ! empty($card->requested_at) && is_string($card->requested_at)) {
                     try {
                         $date = Carbon::parse($card->requested_at, $this->timezone)->setTimezone($this->timezone);
                         if (property_exists($node->requested_on, 'date')) {
@@ -584,7 +587,7 @@ class ConvertResponseTimezone
     protected function normalizeAdditionalDates(object $data): void
     {
         foreach ($data->activity_feed ?? [] as $activity) {
-            if (!empty($activity->occurred_at) && property_exists($activity, 'occurred_at_ago')) {
+            if (! empty($activity->occurred_at) && property_exists($activity, 'occurred_at_ago')) {
                 try {
                     $activity->occurred_at_ago = Carbon::parse($activity->occurred_at)->diffForHumans();
                 } catch (\Throwable $e) {

@@ -6,8 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\Company\AtsCompany;
 use App\Models\Company\AtsCompanyHrComment;
 use App\Models\Company\AtsCompanyHrLocation;
-use App\Models\User;
 use App\Services\Approval\BulkEmailApprovalTrackerService;
+use App\Models\User;
+use Illuminate\Support\Str;
 use App\Services\AtsNotificationService;
 use App\Services\AuditLogService;
 use App\Services\UserAvatarService;
@@ -16,7 +17,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class CompanyController extends Controller
@@ -40,24 +40,54 @@ class CompanyController extends Controller
     | industry_search
     |
     */
-    private function visibleCompanyQuery(?User $user)
-    {
-        $query = AtsCompany::query();
+private function defaultTrackerFields(): array
+{
+    return [
+        'full_name',
+        'email',
+        'mobile_number',
+        'gender',
+        'current_company',
+        'current_job_title',
+        'total_experience',
+        'current_ctc',
+        'current_location',
+        'preferred_location',
+        'notice_period',
+        'highest_education',
+        'skills',
+    ];
+}
 
-        $isSuperAdmin = $user && (
-            (int) $user->id === 1
-            || $user->hasRole('super-admin')
-        );
+private function resolveCompanyTrackerFields(
+    AtsCompany $company
+): array {
+    $fields = $company->tracker_fields;
 
-        if (! $isSuperAdmin) {
-            $query->where(function ($q) {
-                $q->whereNull('company_code')
-                    ->orWhere('company_code', '!=', 'WTG-DEFAULT');
-            });
-        }
-
-        return $query;
+    if (! is_array($fields) || empty($fields)) {
+        return $this->defaultTrackerFields();
     }
+
+    return array_values($fields);
+}
+    private function visibleCompanyQuery(?User $user)
+{
+  $query = AtsCompany::query();
+
+    $isSuperAdmin = $user && (
+        (int) $user->id === 1
+        || $user->hasRole('super-admin')
+    );
+
+    if (! $isSuperAdmin) {
+        $query->where(function ($q) {
+            $q->whereNull('company_code')
+                ->orWhere('company_code', '!=', 'WTG-DEFAULT');
+        });
+    }
+
+    return $query;
+}
 
     public function companyMaster(Request $request)
     {
@@ -66,7 +96,7 @@ class CompanyController extends Controller
                 (string) $request->get('search', '')
             );
 
-            $companies = $this->visibleCompanyQuery($request->user())
+        $companies = $this->visibleCompanyQuery($request->user())
                 ->where(function ($query) {
                     $query->whereNull('company_code')
                         ->orWhere('company_code', '!=', 'WTG-DEFAULT');
@@ -96,33 +126,32 @@ class CompanyController extends Controller
                 ->values();
 
             $trackerFields = collect(
-                app(BulkEmailApprovalTrackerService::class)
-                    ->fieldMaster()
-            )
-                ->where('source', 'database')
-                ->map(function ($field) {
+    app(BulkEmailApprovalTrackerService::class)
+        ->fieldMaster()
+)
+    ->where('source', 'database')
+    ->map(function ($field) {
+        return [
+            'key' => $field['key'],
+            'label' => $field['label'],
+            'source' => $field['source'],
+            'group' => $field['group'] ?? 'Other',
+        ];
+    })
+    ->values();
 
-                    return [
-                        'key' => $field['key'],
-                        'label' => $field['label'],
-                        'source' => $field['source'],
-                        'group' => $field['group'] ?? 'Other',
-                    ];
-                })
-                ->values();
+$response = data_res(
+    200,
+    'Companies fetched successfully.',
+    $companies
+);
 
-            $response = data_res(
-                200,
-                'Companies fetched successfully.',
-                $companies
-            );
+$response['tracker_fields'] = $trackerFields;
 
-            $response['tracker_fields'] = $trackerFields;
-
-            return response()->json(
-                $response,
-                200
-            );
+return response()->json(
+    $response,
+    200
+);
 
         } catch (\Throwable $e) {
             Log::error(
@@ -214,7 +243,7 @@ class CompanyController extends Controller
         DB::beginTransaction();
 
         try {
-            $company = $this->visibleCompanyQuery($request->user())
+           $company = $this->visibleCompanyQuery($request->user())
                 ->where(
                     'id',
                     $companyId
@@ -428,8 +457,8 @@ class CompanyController extends Controller
                 );
             }
 
-            $query = $this->visibleCompanyQuery($request->user())
-                ->with([
+      $query = $this->visibleCompanyQuery($request->user())
+    ->with([
                     'internalOwners:id,first_name,last_name,email,mobile_number,status,avatar',
 
                     'hrContacts.mobiles',
@@ -693,11 +722,12 @@ class CompanyController extends Controller
             |--------------------------------------------------------------------------
             */
             $summary = [
-                'total_companies' => $this->visibleCompanyQuery($request->user())
-                    ->count(),
-                'active_companies' => $this->visibleCompanyQuery($request->user())
-                    ->where('status', 'active')
-                    ->count(),
+               'total_companies' => $this->visibleCompanyQuery($request->user())
+    ->count(),
+
+               'active_companies' => $this->visibleCompanyQuery($request->user())
+    ->where('status', 'active')
+    ->count(),
 
                 'hr_contacts' => DB::table(
                     'ats_company_hr_contacts'
@@ -748,8 +778,9 @@ class CompanyController extends Controller
                     }
                 );
             }
+
             $industriesMaster =
-                $this->visibleCompanyQuery($request->user())
+    $this->visibleCompanyQuery($request->user())
                     ->whereNotNull(
                         'industry'
                     )
@@ -918,51 +949,49 @@ class CompanyController extends Controller
             'internal_owner_ids'
         );
         $this->normalizeJsonArray(
-            $request,
-            'tracker_fields'
-        );
+    $request,
+    'tracker_fields'
+);
 
-        $this->normalizeJsonArray(
-            $request,
-            'manual_tracker_fields'
-        );
+$this->normalizeJsonArray(
+    $request,
+    'manual_tracker_fields'
+);
 
-        if ($request->input('manual_tracker_fields') === 'null') {
-            $request->merge([
-                'manual_tracker_fields' => null,
-            ]);
-        }
+if ($request->input('manual_tracker_fields') === 'null') {
+    $request->merge([
+        'manual_tracker_fields' => null,
+    ]);
+}
 
-        if (is_array($request->input('manual_tracker_fields'))) {
-
-            $request->merge([
-                'manual_tracker_fields' => array_map(
-                    fn ($name) => is_string($name)
-                        ? Str::squish($name)
-                        : $name,
-                    $request->input('manual_tracker_fields')
-                ),
-            ]);
-        }
+if (is_array($request->input('manual_tracker_fields'))) {
+    $request->merge([
+        'manual_tracker_fields' => array_map(
+            fn ($name) => is_string($name)
+                ? Str::squish($name)
+                : $name,
+            $request->input('manual_tracker_fields')
+        ),
+    ]);
+}
 
         $this->normalizeBoolean(
             $request,
             'remove_company_logo'
         );
-        $isCompanyUpdate = $request->filled('company_id');
 
-        $databaseTrackerFields = collect();
 
-        if ($request->hasAny([
-            'tracker_fields',
-            'manual_tracker_fields',
-        ])) {
+$databaseTrackerFields = collect();
 
-            $databaseTrackerFields = collect(
-                app(BulkEmailApprovalTrackerService::class)
-                    ->fieldMaster()
-            )->where('source', 'database');
-        }
+if ($request->hasAny([
+    'tracker_fields',
+    'manual_tracker_fields',
+])) {
+    $databaseTrackerFields = collect(
+        app(BulkEmailApprovalTrackerService::class)
+            ->fieldMaster()
+    )->where('source', 'database');
+}
         $validator =
             Validator::make(
                 $request->all(),
@@ -998,52 +1027,50 @@ class CompanyController extends Controller
 
                     'internal_owner_ids' => 'nullable|array',
                     'internal_owner_ids.*' => 'integer|distinct|exists:users,id',
-                    'tracker_fields' => $isCompanyUpdate
-    ? 'sometimes|required|array|min:1'
-    : 'required|array|min:1',
+                  'tracker_fields' => 'sometimes|required|array|min:1',
 
-                    'tracker_fields.*' => [
-                        'required',
-                        'string',
-                        'distinct',
-                        Rule::in(
-                            $databaseTrackerFields
-                                ->pluck('key')
-                                ->all()
-                        ),
-                    ],
+'tracker_fields.*' => [
+    'required',
+    'string',
+    'distinct',
+    Rule::in(
+        $databaseTrackerFields
+            ->pluck('key')
+            ->all()
+    ),
+],
 
-                    'manual_tracker_fields' => 'sometimes|nullable|array',
+'manual_tracker_fields' => 'sometimes|nullable|array',
 
-                    'manual_tracker_fields.*' => [
-                        'bail',
-                        'required',
-                        'string',
-                        'max:150',
-                        'distinct:ignore_case',
+'manual_tracker_fields.*' => [
+    'bail',
+    'required',
+    'string',
+    'max:150',
+    'distinct:ignore_case',
 
-                        function ($attribute, $value, $fail) use ($databaseTrackerFields) {
+    function ($attribute, $value, $fail) use ($databaseTrackerFields) {
 
-                            $name = Str::lower(
-                                Str::squish($value)
-                            );
+        $name = Str::lower(
+            Str::squish($value)
+        );
 
-                            $slug = Str::slug($value, '_');
+        $slug = Str::slug($value, '_');
 
-                            $exists = $databaseTrackerFields->contains(
-                                fn ($field) => Str::lower(
-                                    Str::squish($field['label'])
-                                ) === $name
-                                    || $field['key'] === $slug
-                            );
+        $exists = $databaseTrackerFields->contains(
+            fn ($field) => Str::lower(
+                Str::squish($field['label'])
+            ) === $name
+                || $field['key'] === $slug
+        );
 
-                            if ($exists) {
-                                $fail(
-                                    'This field is already available as a system tracker field.'
-                                );
-                            }
-                        },
-                    ],
+        if ($exists) {
+            $fail(
+                'This field is already available as a system tracker field.'
+            );
+        }
+    },
+],
                 ]
             );
 
@@ -1061,9 +1088,9 @@ class CompanyController extends Controller
         DB::beginTransaction();
 
         try {
-            $company =
-                $request->filled('company_id')
-                    ? $this->visibleCompanyQuery($request->user())
+           $company =
+    $request->filled('company_id')
+        ? $this->visibleCompanyQuery($request->user())
                         ->where(
                             'id',
                             $request->company_id
@@ -1137,70 +1164,87 @@ class CompanyController extends Controller
                 $company->candidate_ownership_days = 7;
             }
 
-            /*
-|--------------------------------------------------------------------------
-| Remove Company Logo
-|--------------------------------------------------------------------------
-*/
-
-            if (
-                $request->boolean('remove_company_logo')
-                && $company->company_logo_path
-            ) {
-
-                $this->deleteCompanyLogoFile($company);
-
-                $company->company_logo_path = null;
-            }
+          
 
             /*
             |--------------------------------------------------------------------------
-            | Upload / Replace Company Logo
+            | Remove Company Logo
             |--------------------------------------------------------------------------
             */
+            if (
+                $request->boolean(
+                    'remove_company_logo'
+                )
+                &&
+                $company->company_logo_path
+            ) {
+                if (
+                    Storage::disk('public')
+                        ->exists(
+                            $company->company_logo_path
+                        )
+                ) {
+                    Storage::disk('public')
+                        ->delete(
+                            $company->company_logo_path
+                        );
+                }
 
+                $company->company_logo_path =
+                    null;
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Upload / Replace Logo
+            |--------------------------------------------------------------------------
+            */
             if ($request->hasFile('company_logo')) {
-
-                $logoPath = $request
-                    ->file('company_logo')
-                    ->store(
-                        'companies/logos',
-                        'public'
-                    );
-
-                if (! $logoPath) {
-                    throw new \RuntimeException(
-                        'Unable to upload company logo.'
-                    );
+                if (
+                    $company->company_logo_path
+                    &&
+                    Storage::disk('public')
+                        ->exists(
+                            $company->company_logo_path
+                        )
+                ) {
+                    Storage::disk('public')
+                        ->delete(
+                            $company->company_logo_path
+                        );
                 }
 
-                if ($company->company_logo_path) {
-                    $this->deleteCompanyLogoFile($company);
-                }
-
-                $company->company_logo_path = asset(
-                    'storage/'.$logoPath
-                );
+                $company->company_logo_path =
+                    $request
+                        ->file('company_logo')
+                        ->store(
+                            'companies/logos',
+                            'public'
+                        );
             }
+          if ($request->has('tracker_fields')) {
 
-            if ($request->has('tracker_fields')) {
+    $company->tracker_fields = array_values(
+        $request->input('tracker_fields')
+    );
 
-                $company->tracker_fields = array_values(
-                    $request->input('tracker_fields')
-                );
-            }
+} else {
 
-            if ($request->has('manual_tracker_fields')) {
+    $company->tracker_fields =
+        $this->resolveCompanyTrackerFields($company);
+}
 
-                $manualTrackerFields = $request->input(
-                    'manual_tracker_fields'
-                );
+if ($request->has('manual_tracker_fields')) {
 
-                $company->manual_tracker_fields =
-                    $manualTrackerFields === null
-                        ? null
-                        : array_values($manualTrackerFields);
-            }
+    $manualTrackerFields = $request->input(
+        'manual_tracker_fields'
+    );
+
+    $company->manual_tracker_fields =
+        $manualTrackerFields === null
+            ? null
+            : array_values($manualTrackerFields);
+}
 
             $company->save();
 
@@ -1415,14 +1459,13 @@ class CompanyController extends Controller
     public function show($id)
     {
 
-        $company =
+       $company =
     $this->visibleCompanyQuery(request()->user())
         ->where(
             'id',
             $id
         )
         ->first();
-
         if (! $company) {
             return response()->json(
                 data_res(
@@ -1479,14 +1522,14 @@ class CompanyController extends Controller
 
         try {
             $company =
-               $this->visibleCompanyQuery(request()->user())
-                   ->with('hrContacts')
-                   ->where(
-                       'id',
-                       $id
-                   )
-                   ->lockForUpdate()
-                   ->first();
+    $this->visibleCompanyQuery(request()->user())
+        ->with('hrContacts')
+                    ->where(
+                        'id',
+                        $id
+                    )
+                    ->lockForUpdate()
+                    ->first();
 
             if (! $company) {
                 DB::rollBack();
@@ -1505,7 +1548,21 @@ class CompanyController extends Controller
                 $this->buildCompanyAuditSnapshot(
                     $company->id
                 );
-            $this->deleteCompanyLogoFile($company);
+
+            if (
+                $company->company_logo_path
+                &&
+                Storage::disk('public')
+                    ->exists(
+                        $company->company_logo_path
+                    )
+            ) {
+                Storage::disk('public')
+                    ->delete(
+                        $company->company_logo_path
+                    );
+            }
+
             foreach (
                 $company->hrContacts as $hr
             ) {
@@ -1679,11 +1736,18 @@ class CompanyController extends Controller
             'address' => $company->address,
             'candidate_ownership_days' => $company->candidate_ownership_days,
 
-            'tracker_fields' => $company->tracker_fields,
+            'task_edit_days' => $company->task_edit_days,
+           'tracker_fields' =>
+    $this->resolveCompanyTrackerFields($company),
 
-            'manual_tracker_fields' => $company->manual_tracker_fields,
+'manual_tracker_fields' => $company->manual_tracker_fields,
 
-            'company_logo_url' => $company->company_logo_url,
+            'company_logo_url' => $company->company_logo_path
+                    ? asset(
+                        'storage/'.
+                        $company->company_logo_path
+                    )
+                    : null,
 
             'status' => $company->status,
 
@@ -1894,9 +1958,22 @@ class CompanyController extends Controller
 
             'candidate_ownership_days' => $company->candidate_ownership_days,
 
+            'task_edit_days' => $company->task_edit_days,
+            'tracker_fields' =>
+    $this->resolveCompanyTrackerFields($company),
+
+'manual_tracker_fields' =>
+    $company->manual_tracker_fields,
+
             'status' => $company->status,
 
-            'company_logo_url' => $company->company_logo_url,
+            'company_logo_url' => $company->company_logo_path
+                    ? asset(
+                        'storage/'.
+                        $company
+                            ->company_logo_path
+                    )
+                    : null,
 
             'headquarters' => $primaryLocation
                     ? (
@@ -2179,10 +2256,11 @@ class CompanyController extends Controller
             'address' => $company->address,
             'candidate_ownership_days' => $company->candidate_ownership_days,
 
-            'tracker_fields' => $company->tracker_fields,
+            'task_edit_days' => $company->task_edit_days,
 
-            'manual_tracker_fields' => $company->manual_tracker_fields,
+'tracker_fields' => $company->tracker_fields,
 
+'manual_tracker_fields' => $company->manual_tracker_fields,
             'status' => $company->status,
 
             'company_logo_path' => $company->company_logo_path,
@@ -2219,11 +2297,12 @@ class CompanyController extends Controller
             'website',
             'address',
             'candidate_ownership_days',
+            'task_edit_days',
             'status',
             'company_logo_path',
             'internal_owner_ids',
             'tracker_fields',
-            'manual_tracker_fields',
+'manual_tracker_fields',
         ];
 
         foreach ($fields as $field) {
@@ -2251,20 +2330,6 @@ class CompanyController extends Controller
     | Multipart JSON normalizer
     |--------------------------------------------------------------------------
     */
-    private function deleteCompanyLogoFile(
-        AtsCompany $company
-    ): void {
-
-        $path = $company->companyLogoStoragePath();
-
-        if (
-            $path
-            && Storage::disk('public')->exists($path)
-        ) {
-            Storage::disk('public')->delete($path);
-        }
-    }
-
     private function normalizeJsonArray(
         Request $request,
         string $key

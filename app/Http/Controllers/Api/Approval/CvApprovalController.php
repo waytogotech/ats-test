@@ -29,7 +29,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
-class CvApprovalController extends Controller
+class OldCvApprovalController extends Controller
 {
     private function approvalCardPerson($person): ?array
     {
@@ -2205,8 +2205,8 @@ class CvApprovalController extends Controller
                                     'approvals.cv_approval'
                                 );
 
-                            $canReview = ! $isTracking
-    && $job
+                            $canReview = $job
+    && ! $isTracking
     && (int) $approval->requested_by !== (int) $user->id
     && (
         $isSuperAdmin
@@ -3093,19 +3093,23 @@ class CvApprovalController extends Controller
                 ->exists();
             $isJobCreator =
     (int) $job->recruiter_id === (int) $user->id;
-            // No user, including Super Admin, can review their own CV request.
-            if ((int) $cvApproval->requested_by === (int) $user->id) {
+            // Prevent self CV approval for all users,
+            // including Super Admin.
 
+            if (
+                (int) $cvApproval->requested_by === (int) $user->id
+            ) {
                 DB::rollBack();
 
                 return response()->json(
                     data_res(
                         403,
-                        'You cannot approve or reject a CV approval request submitted by you.',
+                        'You cannot approve or reject your own CV approval request.',
                         [
                             'cv_approval_id' => $cvApproval->id,
                             'job_id' => $job->id,
                             'job_title' => $job->job_title,
+                            'can_review' => false,
                         ]
                     ),
                     403
@@ -3576,11 +3580,6 @@ class CvApprovalController extends Controller
         }
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Candidate Job Tracker Preview
-    |--------------------------------------------------------------------------
-    */
     public function previewTracker(Request $request)
     {
         return $this->handleCandidateTracker($request, false);
@@ -3600,12 +3599,6 @@ class CvApprovalController extends Controller
             $user = $request->user();
 
             $organizationId = (int) ($user->organization_id ?? 1);
-
-            /*
-            |--------------------------------------------------------------------------
-            | Payload Validation
-            |--------------------------------------------------------------------------
-            */
 
             $data = Validator::make(
                 $request->all(),
@@ -3672,7 +3665,7 @@ class CvApprovalController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Existing Job Sourcing Permission
+            | Job Sourcing Permission
             |--------------------------------------------------------------------------
             */
 
@@ -3721,7 +3714,7 @@ class CvApprovalController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Resolve Existing Workassist Job Mapping
+            | Job Source Validation
             |--------------------------------------------------------------------------
             */
 
@@ -3843,6 +3836,7 @@ class CvApprovalController extends Controller
                     );
 
                 if (! $candidateCheckResponse->successful()) {
+
                     $status = in_array(
                         $candidateCheckResponse->status(),
                         [401, 403],
@@ -3876,7 +3870,7 @@ class CvApprovalController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Candidate And Job Identity
+            | Candidate Identity
             |--------------------------------------------------------------------------
             */
 
@@ -3895,7 +3889,7 @@ class CvApprovalController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Preview Or Save Candidate Tracker
+            | Ownership Validation And Tracker Processing
             |--------------------------------------------------------------------------
             */
 
@@ -4409,7 +4403,6 @@ class CvApprovalController extends Controller
                         404
                     );
                 }
-
             }
 
             /*
@@ -4862,7 +4855,6 @@ class CvApprovalController extends Controller
                     422
                 );
             }
-
             /*
             |--------------------------------------------------------------------------
             | Current India Time
@@ -4875,8 +4867,9 @@ class CvApprovalController extends Controller
             | Example:
             | Actual request = 11:52 AM
             | DB requested_at = 2026-08-29 11:52:xx
-            |----------------------------------------------------------------------
+            |--------------------------------------------------------------------------
             */
+
             $requestedAt =
                 Carbon::now(
                     'Asia/Kolkata'
@@ -5200,18 +5193,18 @@ class CvApprovalController extends Controller
                         'status' => $cvApproval->status,
 
                         /*
-                                    |--------------------------------------------------------------------------
-                                    | Candidate cannot be assigned until Approved
-                                    |--------------------------------------------------------------------------
-                                    */
+                        |--------------------------------------------------------------------------
+                        | Candidate cannot be assigned until Approved
+                        |--------------------------------------------------------------------------
+                        */
 
                         'can_assign_to_pipeline' => false,
 
                         /*
-                                    |--------------------------------------------------------------------------
-                                    | Candidate
-                                    |--------------------------------------------------------------------------
-                                    */
+                        |--------------------------------------------------------------------------
+                        | Candidate
+                        |--------------------------------------------------------------------------
+                        */
 
                         'candidate' => [
                             'candidate_source' => $cvApproval
@@ -5229,10 +5222,10 @@ class CvApprovalController extends Controller
                         ],
 
                         /*
-                                    |--------------------------------------------------------------------------
-                                    | Job
-                                    |--------------------------------------------------------------------------
-                                    */
+                        |--------------------------------------------------------------------------
+                        | Job
+                        |--------------------------------------------------------------------------
+                        */
 
                         'job' => [
                             'job_id' => $cvApproval
@@ -5250,10 +5243,10 @@ class CvApprovalController extends Controller
                         ],
 
                         /*
-                                    |--------------------------------------------------------------------------
-                                    | Requested By
-                                    |--------------------------------------------------------------------------
-                                    */
+                        |--------------------------------------------------------------------------
+                        | Requested By
+                        |--------------------------------------------------------------------------
+                        */
 
                         'requested_by' => $cvApproval->requester
                                 ? [

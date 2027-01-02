@@ -6,7 +6,6 @@ use App\Http\Controllers\Api\Approval\CvApprovalController;
 use App\Http\Controllers\Controller;
 use App\Models\Approval\AtsCandidateCvApproval;
 use App\Models\AtsCommon\AtsJobMapping;
-use App\Models\AtsCommon\AtsUserRecruiterMapping;
 use App\Models\Candidates\Candidate;
 use App\Models\Job\JobBasicDetail;
 use App\Models\User;
@@ -29,18 +28,24 @@ use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Throwable;
 
-class WorkManageController extends Controller
+class OldWorkManageController extends Controller
 {
     private function reply(int $code, string $message, $data = null)
     {
         return response()->json(data_res($code, $message, $data), $code);
     }
 
-    private function invalid(array $errors, bool $showActualMessage = true)
-    {
+    private function invalid(
+        array $errors,
+        bool $showActualMessage = true,
+        int $statusCode = 422
+    ) {
         if (
-            isset($errors['date_of_birth'])
-            || isset($errors['tracker_fields'])
+            $statusCode !== 201 &&
+            (
+                isset($errors['date_of_birth']) ||
+                isset($errors['tracker_fields'])
+            )
         ) {
             $showActualMessage = true;
         }
@@ -51,7 +56,7 @@ class WorkManageController extends Controller
         );
 
         return $this->reply(
-            201,
+            $statusCode,
             $showActualMessage
                 ? (collect($errors)->flatten()->first() ?? $defaultMessage)
                 : $defaultMessage,
@@ -71,21 +76,23 @@ class WorkManageController extends Controller
 
     private function run(
         callable $callback,
-        bool $showActualMessage = true
+        bool $showActualMessage = true,
+        int $validationStatusCode = 422
     ) {
         try {
             return $callback();
         } catch (ValidationException $e) {
             return $this->invalid(
                 $e->errors(),
-                $showActualMessage
+                $showActualMessage,
+                $validationStatusCode
             );
         } catch (UniqueConstraintViolationException $e) {
             return $this->invalid([
                 'candidate_id' => [
                     'Candidate is already added to this job. Update the existing entry.',
                 ],
-            ], $showActualMessage);
+            ], $showActualMessage, $validationStatusCode);
         } catch (HttpExceptionInterface $e) {
             return $this->reply(
                 $e->getStatusCode(),
@@ -138,91 +145,6 @@ class WorkManageController extends Controller
         ];
     }
 
-    // private function jobForOwner(User $owner, string $source, int $jobId): array
-    // {
-    //     if ($source === 'workassist_job') {
-    //         throw ValidationException::withMessages(['job_source' => ['Workassist-only jobs require the existing Workassist API ownership and status verification integration.']]);
-    //     }
-    //     $job = JobBasicDetail::query()
-    //         ->with(['companyDetail.company', 'companyDetail.primaryHr', 'jobLocation', 'industry'])
-    //         /* ->where('organization_id', $owner->organization_id) // Future organization scope */
-    //         ->where(function ($query) use ($owner) {
-    //             $query->where('recruiter_id', $owner->id)
-    //                 ->orWhereHas('internalRecruiterResponsibilities', function ($responsibility) use ($owner) {
-    //                     $responsibility->where('user_id', $owner->id)
-    //                         ->where('sourcing', 1);
-    //                 });
-    //         })
-    //         ->find($jobId);
-    //     if (! $job) {
-    //         throw ValidationException::withMessages(['job_id' => ['Job not found for selected user.']]);
-    //     }
-    //     $mapping = AtsJobMapping::query()/* ->where('organization_id', $owner->organization_id) // Future organization scope */
-    //         ->whereIn(DB::raw('LOWER(TRIM(external_platform))'), ['workassist', 'workasssit'])
-    //         ->where('ats_job_id', $job->id)
-    //         ->where('sync_status', 'published')->whereNotNull('external_job_id')->first();
-    //     if ($source === 'ats_jobs_only' && $mapping) {
-    //         throw ValidationException::withMessages(['job_source' => ['This is an ATS-posted Workassist job.']]);
-    //     }
-    //     if ($source === 'ats_posted_workassist_job') {
-    //         if (! $mapping) {
-    //             throw ValidationException::withMessages(['job_source' => ['ATS-posted Workassist mapping not found.']]);
-    //         }
-    //         $externalJobId = (int) $mapping->external_job_id;
-    //         $externalRecruiterIds = AtsUserRecruiterMapping::query()
-    //             ->where('ats_user_id', $owner->id)
-    //             ->where('external_platform', 'workassist')
-    //             ->where('is_active', true)
-    //             ->pluck('external_recruiter_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
-    //         if (! $externalRecruiterIds) {
-    //             throw ValidationException::withMessages(['job_id' => ['Active Workassist recruiter mapping not found.']]);
-    //         }
-    //         $url = rtrim((string) env('WORKASSIST_API_URL'), '/') . '/api/v1/ats/recruiter/jobs';
-    //         if (! filter_var($url, FILTER_VALIDATE_URL)) {
-    //             throw new \RuntimeException('WORKASSIST_API_URL is not configured correctly.');
-    //         }
-    //         $page = 1;
-    //         do {
-    //             $response = Http::connectTimeout(3)->timeout(20)
-    //                 ->withHeaders(['authkey' => env('WORKASSIST_ATS_AUTH_KEY'), 'Accept' => 'application/json'])
-    //                 ->post($url, [
-    //                     'external_recruiter_ids' => $externalRecruiterIds,
-    //                     'shared_external_job_ids' => [$externalJobId],
-    //                     'external_job_ids' => [$externalJobId],
-    //                     'summary_login_external_recruiter_ids' => $externalRecruiterIds,
-    //                     'per_page' => 100,
-    //                     'page' => $page,
-    //                     'sort_by' => 'new_to_old',
-    //                     'status_id' => 26,
-    //                 ]);
-    //             if (! $response->successful()) {
-    //                 throw new \RuntimeException('Workassist job API failed with HTTP ' . $response->status());
-    //             }
-    //             $body = $response->json();
-    //             $items = data_get($body, 'data.jobs.data');
-    //             if (! is_array($items)) {
-    //                 throw new \RuntimeException('Unexpected Workassist jobs response format.');
-    //             }
-    //             foreach ($items as $remote) {
-    //                 $remoteId = (int) (data_get($remote, 'workassist_job_id') ?: data_get($remote, 'external_job_id') ?: data_get($remote, 'id'));
-    //                 $remoteStatus = data_get($remote, 'status_id', data_get($remote, 'status.id'));
-    //                 if ($remoteId === $externalJobId && $remoteStatus !== null && (int) $remoteStatus === 26) {
-    //                     return ['job' => $job, 'external_job_id' => $externalJobId];
-    //                 }
-    //             }
-    //             $lastPage = (int) data_get($body, 'data.jobs.last_page', 1);
-    //             $page++;
-    //             if ($page > 1000 && $page <= $lastPage) {
-    //                 throw new \RuntimeException('Workassist job pagination exceeded the safety limit.');
-    //             }
-    //         } while ($page <= $lastPage);
-    //         throw ValidationException::withMessages(['job_id' => ['Selected ATS-posted Workassist job is not active or is not accessible to this recruiter.']]);
-    //     }
-    //     if ((int) $job->status_id !== 26) {
-    //         throw ValidationException::withMessages(['job_id' => ['Only active jobs can be selected.']]);
-    //     }
-    //     return ['job' => $job, 'external_job_id' => null];
-    // }
     private function jobForOwner(
         User $owner,
         string $source,
@@ -548,6 +470,30 @@ class WorkManageController extends Controller
                 ],
             ]);
         }
+        /*
+    |--------------------------------------------------------------------------
+    | ATS Candidate DOB Validation Before CV Approval
+    |--------------------------------------------------------------------------
+    */
+
+        if ($source === 'ats_candidate') {
+
+            $candidateDob = Candidate::query()
+                ->where('id', $candidateId)
+                ->where('organization_id', $task->organization_id)
+                ->value('date_of_birth');
+
+            if (blank($candidateDob)) {
+                throw ValidationException::withMessages([
+                    'date_of_birth' => [
+                        'DOB is required before sending approval.',
+                    ],
+                ]);
+            }
+        }
+
+        // Delegate all authorization, auditing and notifications
+        // to the existing CV approval endpoint.
 
         $approvalRequest = Request::create(
             '/api/cv-approval/request',
@@ -592,19 +538,12 @@ class WorkManageController extends Controller
                 $body['message']
                     ?? 'CV approval request failed.'
             );
-
-            /*
-            |--------------------------------------------------------------------------
-            | Forward Candidate Tracker Validation Errors
-            |--------------------------------------------------------------------------
-            */
-
             if (
-                $response->getStatusCode() === 422
-                && is_array($body['data'] ?? null)
-                && (
-                    isset($body['data']['tracker_fields'])
-                    || isset($body['data']['date_of_birth'])
+                $response->getStatusCode() === 422 &&
+                is_array($body['data'] ?? null) &&
+                (
+                    isset($body['data']['tracker_fields']) ||
+                    isset($body['data']['date_of_birth'])
                 )
             ) {
                 throw ValidationException::withMessages(
@@ -612,7 +551,6 @@ class WorkManageController extends Controller
                 );
             }
 
-            // Preserve all other existing CV approval errors.
             throw ValidationException::withMessages([
                 'cv_approval_id' => [$message],
             ]);
@@ -632,24 +570,23 @@ class WorkManageController extends Controller
         return $task;
     }
 
-    private function companyWorkPeriods(
-        WorkManageTask $task
-    ): array {
-
+    private function companyWorkPeriods(WorkManageTask $task): array
+    {
         $task->loadMissing('job.companyDetail.company');
 
         $company = $task->job?->companyDetail?->company;
 
-        $ownershipDays = max(
-            1,
-            (int) ($company?->candidate_ownership_days ?? 7)
+        $ownershipDays = min(
+            max(
+                1,
+                (int) ($company?->candidate_ownership_days ?? 7)
+            ),
+            65535
         );
 
         return [
-            'candidate_ownership_days' => min(
-                $ownershipDays,
-                65535
-            ),
+            'candidate_ownership_days' => $ownershipDays,
+            'task_edit_days' => $ownershipDays,
         ];
     }
 
@@ -657,7 +594,6 @@ class WorkManageController extends Controller
         WorkManageTask $task,
         WorkManageTaskCandidate $entry
     ): array {
-
         $defaults = $this->companyWorkPeriods($task);
 
         $ownershipDays = (int) (
@@ -667,19 +603,18 @@ class WorkManageController extends Controller
 
         $createdAt = Carbon::parse(
             $entry->created_at ?? $task->task_date
-        )
-            ->timezone('Asia/Kolkata')
-            ->startOfDay();
+        )->timezone('Asia/Kolkata')->startOfDay();
 
         $ownershipExpiresAt = $entry->ownership_expires_at
-            ? Carbon::parse(
-                $entry->ownership_expires_at
-            )->timezone('Asia/Kolkata')
+            ? Carbon::parse($entry->ownership_expires_at)
+                ->timezone('Asia/Kolkata')
             : $createdAt->copy()->addDays($ownershipDays);
 
         return [
             'candidate_ownership_days' => $ownershipDays,
+            'task_edit_days' => $ownershipDays,
             'ownership_expires_at' => $ownershipExpiresAt,
+            'edit_expires_at' => $ownershipExpiresAt->copy(),
         ];
     }
 
@@ -753,17 +688,11 @@ class WorkManageController extends Controller
         WorkManageTask $task,
         WorkManageTaskCandidate $entry
     ): void {
-
-        $periods = $this->candidateWorkPeriods(
-            $task,
-            $entry
-        );
+        $periods = $this->candidateWorkPeriods($task, $entry);
 
         if (
             Carbon::now('Asia/Kolkata')
-                ->greaterThanOrEqualTo(
-                    $periods['ownership_expires_at']
-                )
+                ->greaterThanOrEqualTo($periods['ownership_expires_at'])
         ) {
             throw ValidationException::withMessages([
                 'task_date' => [
@@ -885,7 +814,6 @@ class WorkManageController extends Controller
         $isFrozen = $now->greaterThanOrEqualTo(
             $periods['ownership_expires_at']
         );
-
         $canEdit = ! $isFrozen && (
             $this->superAdmin($actor)
             || (
@@ -900,6 +828,7 @@ class WorkManageController extends Controller
                 ($periods['ownership_expires_at']->timestamp - $now->timestamp) / 86400
             )
         );
+        $remainingEditDays = $remainingOwnershipDays;
 
         $latestCvStatus = $this->latestTaskCandidateCvStatus(
             $task,
@@ -952,24 +881,17 @@ class WorkManageController extends Controller
 
         return [
             'cv_approval_status' => $latestCvStatus,
-
             'candidate_ownership_days' => $periods['candidate_ownership_days'],
-
+            'task_edit_days' => $periods['task_edit_days'],
             'remaining_ownership_days' => $remainingOwnershipDays,
-
-            'ownership_expires_at' => $periods['ownership_expires_at']
-                ->toIso8601String(),
-
+            'remaining_edit_days' => $remainingEditDays,
+            'ownership_expires_at' => $periods['ownership_expires_at']->toIso8601String(),
+            'edit_expires_at' => $periods['edit_expires_at']->toIso8601String(),
             'is_frozen' => $isFrozen,
-
             'can_update' => $canEdit,
-
             'can_delete' => false,
-
             'can_show_interested' => $canEdit && $latestCvStatus === null,
-
             'can_show_send_again_for_approval' => $canEdit && $latestCvStatus === 'Rejected',
-
             'calling_statuses' => $callingStatuses,
         ];
     }
@@ -1043,6 +965,7 @@ class WorkManageController extends Controller
         $ownershipExpiresAt = $startDate->copy()
             ->addDays($periods['candidate_ownership_days']);
 
+        $editExpiresAt = $ownershipExpiresAt->copy();
         $owner = User::query()/* ->where('organization_id', $task->organization_id) // Future organization scope */ ->findOrFail($task->user_id);
         $this->candidateForOwner($owner, $source, $candidateId, $externalCandidateId, $data['email'] ?? null, $data['mobile_number'] ?? null);
         $reminder = $this->reminder($data['calling_status'], $data['reminder_at'] ?? null);
@@ -1055,7 +978,12 @@ class WorkManageController extends Controller
             'job_key' => $jobKey,
             'candidate_ownership_days' => $periods['candidate_ownership_days'],
 
+            'task_edit_days' => $periods['task_edit_days'],
+
             'ownership_expires_at' => $ownershipExpiresAt
+                ->copy()->timezone(config('app.timezone')),
+
+            'edit_expires_at' => $editExpiresAt
                 ->copy()->timezone(config('app.timezone')),
             'candidate_key' => $candidateKey,
             'candidate_source' => $source,
@@ -1242,23 +1170,15 @@ class WorkManageController extends Controller
                 $source = data_get($candidate, 'candidate_source');
                 $isWorkassist = $source === 'workassist_candidate';
                 $id = (int) data_get($candidate, 'id', 0);
-
-                /*
-                |--------------------------------------------------------------------------
-                | Company Wise Candidate Tracker Completion
-                |--------------------------------------------------------------------------
-                */
-
                 $canSubmit = false;
 
                 if (
-                    $candidateStatusOwner
-                    && $trackerJob
-                    && empty($searchErrors)
-                    && $id > 0
+                    $candidateStatusOwner &&
+                    $trackerJob &&
+                    empty($searchErrors) &&
+                    $id > 0
                 ) {
                     try {
-
                         $tracker = app(
                             CandidateJobTrackerService::class
                         )->preview(
@@ -1271,20 +1191,17 @@ class WorkManageController extends Controller
 
                                 'candidate_source' => $source,
 
-                                'candidate_id' => $isWorkassist
-                                    ? null
-                                    : $id,
+                                'candidate_id' => $isWorkassist ? null : $id,
 
-                                'external_candidate_id' => $isWorkassist
-                                    ? $id
-                                    : null,
+                                'external_candidate_id' => $isWorkassist ? $id : null,
                             ]
                         );
 
-                        $canSubmit = ($tracker['can_submit'] ?? false) === true;
+                        $canSubmit = (
+                            $tracker['can_submit'] ?? false
+                        ) === true;
 
                     } catch (Throwable $e) {
-
                         Log::warning(
                             'WorkManage candidate tracker preview failed.',
                             [
@@ -1323,41 +1240,36 @@ class WorkManageController extends Controller
                     'mobile_number' => data_get($candidate, 'mobile_number'),
                     'current_organization' => $organization ?: null,
                     'ctc' => $ctc,
-
                     'can_submit' => $canSubmit,
-
                     'calling_statuses' => $candidateStatusOwner
-                                            ? $this->newCandidateCallingStatuses(
-                                                (int) $candidateStatusOwner->organization_id,
-                                                (int) $data['job_id'],
-                                                $data['job_source'],
-                                                $source,
-                                                $id
-                                            )
-                                            : [],
+                        ? $this->newCandidateCallingStatuses(
+                            (int) $candidateStatusOwner->organization_id,
+                            (int) $data['job_id'],
+                            $data['job_source'],
+                            $source,
+                            $id
+                        )
+                        : [],
                 ];
             })->values();
             if (! empty($searchErrors)) {
                 return $this->invalid(array_merge($searchErrors, [
                     'found' => true,
                     'candidates' => $candidates,
-                ]));
+                ]), false, 201);
             }
 
             return $this->reply(200, 'Candidate search completed.', [
                 'found' => true,
                 'candidates' => $candidates,
             ]);
-        });
+        }, false, 201);
     }
 
     private function taskCandidateResponse(WorkManageTaskCandidate $entry, array $input = []): array
     {
         $entry->load(['candidate', 'cvApproval']);
-        $result = $entry->makeHidden([
-            'task_edit_days',
-            'edit_expires_at',
-        ])->toArray();
+        $result = $entry->toArray();
 
         if ($entry->candidate_source !== 'workassist_candidate') {
             return $result;
@@ -1464,10 +1376,7 @@ class WorkManageController extends Controller
                 'candidate_id' => $entry->candidate_id,
                 'external_candidate_id' => $entry->external_candidate_id,
                 'changed_fields' => $changes,
-                'task_candidate' => $entry->makeHidden([
-                    'task_edit_days',
-                    'edit_expires_at',
-                ])->toArray(),
+                'task_candidate' => $entry->toArray(),
             ],
             organizationId: (int) $task->organization_id
         );
@@ -1918,10 +1827,7 @@ class WorkManageController extends Controller
                 return $entry;
             });
             $updatedEntry = $entry->fresh()->load(['candidate', 'cvApproval']);
-            $updatedResponse = $updatedEntry->makeHidden([
-                'task_edit_days',
-                'edit_expires_at',
-            ])->toArray();
+            $updatedResponse = $updatedEntry->toArray();
             $updatedResponse = array_merge(
                 $updatedResponse,
                 $this->candidateEditFlags(
@@ -2454,7 +2360,7 @@ class WorkManageController extends Controller
                                 'industry' => $company?->industry,
                                 'website' => $company?->website,
                                 'address' => $company?->address,
-                                'logo' => $company?->company_logo_url ?? $remoteCompanyLogo,
+                                'logo' => $company?->company_logo_path ? asset('storage/'.ltrim($company->company_logo_path, '/')) : $remoteCompanyLogo,
                             ],
                             'hr_details' => [
                                 'name' => $hr?->full_name,
@@ -2718,8 +2624,11 @@ class WorkManageController extends Controller
     : [
         'cv_approval_status' => null,
         'candidate_ownership_days' => null,
+        'task_edit_days' => null,
         'remaining_ownership_days' => 0,
+        'remaining_edit_days' => 0,
         'ownership_expires_at' => null,
+        'edit_expires_at' => null,
         'is_frozen' => true,
         'can_update' => false,
         'can_delete' => false,

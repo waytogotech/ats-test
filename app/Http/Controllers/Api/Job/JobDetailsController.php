@@ -13,8 +13,8 @@ use App\Models\Job\JobScreeningOption;
 use App\Models\Job\JobScreeningQuestion;
 use App\Models\Job\JobWorkLevel;
 use App\Models\Pipeline\JobPipelineMapping;
-use App\Models\Pipeline\Pipeline;
 use App\Models\Approval\AtsEmailApprovalBatch;
+use App\Models\Pipeline\Pipeline;
 use App\Models\Recruiter\Recruiter;
 use App\Models\Approval\AtsCandidateCvApproval;
 use App\Models\WorkManage\WorkManageTask;
@@ -112,7 +112,12 @@ class JobDetailsController extends Controller
             )
         )
     );
-    $emailApprovalUserIds = AtsEmailApprovalBatch::query()
+
+    $responsibilities =
+        AtsJobInternalRecruiterResponsibility::query()
+            ->where('job_basic_detail_id', $jobId)
+            ->get();
+            $emailApprovalUserIds = AtsEmailApprovalBatch::query()
     ->where('job_id', $jobId)
     ->whereIn('job_source', [
         'ats_jobs_only',
@@ -124,11 +129,6 @@ class JobDetailsController extends Controller
     ->pluck('created_by')
     ->map(fn ($id) => (int) $id)
     ->all();
-
-    $responsibilities =
-        AtsJobInternalRecruiterResponsibility::query()
-            ->where('job_basic_detail_id', $jobId)
-            ->get();
 
     $permissionFlags = [];
 
@@ -155,19 +155,22 @@ class JobDetailsController extends Controller
                     $cvApprovedUserIds,
                     true
                 ),
-                'can_uncheck_email_approval' =>
-    ! in_array(
-        $userId,
-        $emailApprovalUserIds,
-        true
+              'can_uncheck_email_approval' =>
+    ! (
+        (bool) $responsibility->email_approval
+        && in_array(
+            $userId,
+            $emailApprovalUserIds,
+            true
+        )
     ),
         ];
 
-      $permissionFlags[$userId]['can_remove'] =
-    $permissionFlags[$userId]['can_uncheck_job_approval']
-    && $permissionFlags[$userId]['can_uncheck_sourcing']
-    && $permissionFlags[$userId]['can_uncheck_cv_approval']
-    && $permissionFlags[$userId]['can_uncheck_email_approval'];
+        $permissionFlags[$userId]['can_remove'] =
+            $permissionFlags[$userId]['can_uncheck_job_approval']
+            && $permissionFlags[$userId]['can_uncheck_sourcing']
+           && $permissionFlags[$userId]['can_uncheck_cv_approval']
+&& $permissionFlags[$userId]['can_uncheck_email_approval'];
     }
 // Job creator permission locking
 $jobCreatorId = (int) $job->recruiter_id;
@@ -623,7 +626,7 @@ if (
     && ! (bool) $responsibility['job_approval']
     && ! (bool) $responsibility['sourcing']
     && ! (bool) $responsibility['cv_approval']
-    && ! (bool) ($responsibility['email_approval'] ?? false)
+      && ! (bool) ($responsibility['email_approval'] ?? false)
 ) {
     $permissionErrors[$errorKey . '.permissions'][] =
         $recruiterName .
@@ -1320,7 +1323,7 @@ $mappedJobs = collect($mappedJobs)
                                 ->where(function ($permissions) {
                                     $permissions->where('sourcing', 1)
                                         ->orWhere('job_approval', 1)
-                                      ->orWhere('cv_approval', 1)
+                                        ->orWhere('cv_approval', 1)
 ->orWhere('email_approval', 1);
                                 });
                         });
@@ -1473,7 +1476,7 @@ if ($isSuperAdmin && $request->filled('recruiter_id')) {
 
                             $permissions->where('sourcing', 1)
                                 ->orWhere('job_approval', 1)
-                               ->orWhere('cv_approval', 1)
+                                ->orWhere('cv_approval', 1)
 ->orWhere('email_approval', 1);
                         });
                     }
@@ -1783,6 +1786,7 @@ if ($request->filled('company_search')) {
             $types = $job->primaryResponsibilityDetail?->jobType;
             return $types instanceof \Illuminate\Support\Collection ? $types : ($types ? [$types] : []);
         }));
+        $companyMaster = $companyLocationMasterJobs
     ->whereNotIn(
         'companyDetail.company_id',
         DB::table('ats_companies')
@@ -2153,7 +2157,7 @@ if ($request->filled('company_search')) {
                             ->where(function ($permissions) {
                                 $permissions->where('sourcing', 1)
                                     ->orWhere('job_approval', 1)
-                                    ->orWhere('cv_approval', 1)
+                                   ->orWhere('cv_approval', 1)
 ->orWhere('email_approval', 1);
                             });
                     });
@@ -2317,7 +2321,7 @@ if ($request->filled('company_search')) {
                     'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
                     'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
                     'visibilityUsers:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
-                  'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
+                   'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
                     'internalRecruiterResponsibilities.user:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
                 ])
                 ->get()
@@ -2591,7 +2595,7 @@ if ($jobsNeedingCompanyModule->isNotEmpty()) {
         'companyDetail.primaryHr:id,company_id,full_name,work_email,designation,status,is_primary',
         'companyDetail.externalHr:id,company_id,full_name,work_email,designation,status,is_primary',
         'visibilityUsers:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
-       'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
+      'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
         'internalRecruiterResponsibilities.user:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
     ]);
 }
@@ -3135,9 +3139,9 @@ public function job_preview(Request $request, $id)
                                     $responsibility->where('user_id', $user->id)
                                         ->where(function ($permissions) {
                                             $permissions->where('job_approval', 1)
-                                               ->orWhere('sourcing', 1)
-->orWhere('cv_approval', 1)
-->orWhere('email_approval', 1);
+    ->orWhere('sourcing', 1)
+    ->orWhere('cv_approval', 1)
+    ->orWhere('email_approval', 1);
                                         });
                                 });
                         });
@@ -3220,7 +3224,7 @@ public function job_preview(Request $request, $id)
 
                 'visibilityUsers:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
 
-               'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
+              'internalRecruiterResponsibilities:id,job_basic_detail_id,user_id,job_approval,sourcing,cv_approval,email_approval',
 
                 'internalRecruiterResponsibilities.user:id,first_name,last_name,email,mobile_country_code,mobile_number,status',
             ])
@@ -3724,7 +3728,8 @@ public function job_preview(Request $request, $id)
                                     'cv_approval' =>
                                         (bool)
                                         $responsibility->cv_approval,
-                                        'email_approval' => (bool) $responsibility->email_approval,
+                                        'email_approval' =>
+    (bool) $responsibility->email_approval,
                                 ];
                             })
                             ->values(),
@@ -4135,7 +4140,8 @@ $jobData['can_raise_new_query'] = app(
                                             'cv_approval' =>
                                                 (bool)
                                                 $responsibility->cv_approval,
-                                                'email_approval' => (bool) $responsibility->email_approval,
+                                                'email_approval' =>
+    (bool) $responsibility->email_approval,
                                         ];
                                     })
                                     ->values(),
@@ -4464,7 +4470,7 @@ private function resolveJobCompanyPipelineId(
     |--------------------------------------------------------------------------
     */
 
-  $waytogoDefaultPipeline = Pipeline::query()
+   $waytogoDefaultPipeline = Pipeline::query()
     ->where('id', 19)
     ->where('organization_id', $organizationId)
     ->whereIn(
@@ -4522,123 +4528,6 @@ public function job_create(Request $request)
 | Validate And Resolve Job Pipeline
 |--------------------------------------------------------------------------
 */
-/*
-|--------------------------------------------------------------------------
-| Default Waytogo Company For Job Creation
-|--------------------------------------------------------------------------
-| Apply only when company_id is not provided.
-| Preserve the existing flow when a company is selected.
-*/
-
-if (! $request->filled('company_id')) {
-
-    $defaultCompany = AtsCompany::query()
-        ->where('company_code', 'WTG-DEFAULT')
-        ->where('status', 'active')
-        ->first();
-
-    if (! $defaultCompany) {
-        DB::rollBack();
-
-        return response()->json(
-            data_res(
-                422,
-                'Default Waytogo company is not configured or inactive.',
-                null
-            ),
-            422
-        );
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Resolve Default Company Primary HR
-    |--------------------------------------------------------------------------
-    */
-
-    $primaryHrContacts = AtsCompanyHrContact::query()
-        ->where('company_id', $defaultCompany->id)
-        ->where('is_primary', true)
-        ->where('status', 'active')
-        ->get();
-
-    if ($primaryHrContacts->count() !== 1) {
-        DB::rollBack();
-
-        return response()->json(
-            data_res(
-                422,
-                'Please configure one active primary HR for Waytogo company.',
-                null
-            ),
-            422
-        );
-    }
-
-    $primaryHr = $primaryHrContacts->first();
-
-    /*
-    |--------------------------------------------------------------------------
-    | Resolve Primary HR Mapped ATS Recruiter
-    |--------------------------------------------------------------------------
-    */
-
-    $primaryRecruiterIds = DB::table(
-        'ats_company_hr_internal_recruiters as hr_map'
-    )
-        ->join('users as u', 'u.id', '=', 'hr_map.user_id')
-        ->where('hr_map.hr_contact_id', $primaryHr->id)
-        ->where(
-            'u.organization_id',
-            $request->user()->organization_id
-        )
-        ->where('u.status', 'active')
-        ->distinct()
-        ->pluck('u.id');
-
-    if ($primaryRecruiterIds->count() !== 1) {
-        DB::rollBack();
-
-        return response()->json(
-            data_res(
-                422,
-                'Please map one active ATS internal recruiter to Waytogo primary HR.',
-                null
-            ),
-            422
-        );
-    }
-
-    $primaryRecruiterId = (int) $primaryRecruiterIds->first();
-
-    /*
-    |--------------------------------------------------------------------------
-    | Merge Default Company Configuration
-    |--------------------------------------------------------------------------
-    */
-
-    $request->merge([
-        'company_id' => (int) $defaultCompany->id,
-
-        'primary_hr_contact_id' => (int) $primaryHr->id,
-
-        'external_hr_contact_id' => (int) $primaryHr->id,
-
-        'visibility_type' => 'all',
-
-        'visibility_user_ids' => [],
-
-        'internal_recruiter_responsibilities' => [
-            [
-                'user_id' => $primaryRecruiterId,
-                'job_approval' => true,
-                'sourcing' => true,
-                'cv_approval' => true,
-                'email_approval' => true,
-            ],
-        ],
-    ]);
-}
 
 $pipelineError = null;
 
@@ -9152,7 +9041,8 @@ $job->internalRecruiterResponsibilities->each(
                                     'cv_approval' =>
                                         (bool)
                                         $responsibility->cv_approval,
-                                        'email_approval' => (bool) $responsibility->email_approval,
+                                        'email_approval' =>
+    (bool) $responsibility->email_approval,
                                         'can_uncheck_job_approval' =>
     (bool) ($flags['can_uncheck_job_approval'] ?? true),
 
@@ -9921,7 +9811,8 @@ private function buildJobAuditSnapshot(JobBasicDetail $job): array
 
                                     'cv_approval' =>
                                         (bool) $responsibility->cv_approval,
-                                        'email_approval' => (bool) $responsibility->email_approval,
+                                        'email_approval' =>
+    (bool) $responsibility->email_approval,
                                 ];
                             })
                             ->sortBy('user_id')
