@@ -10,7 +10,6 @@ use App\Models\Interview\AtsInterview;
 use App\Models\Interview\AtsInterviewFeedback;
 use App\Models\Interview\AtsInterviewInterviewer;
 use App\Models\Job\AtsJobInternalRecruiterResponsibility;
-use App\Services\UserAvatarService;
 use App\Services\CandidateApplicationService;
 use App\Models\Job\JobBasicDetail;
 use App\Models\Pipeline\JobPipelineMapping;
@@ -29,6 +28,8 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -100,6 +101,10 @@ class InterviewController extends Controller
         Request $request,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -620,6 +625,11 @@ class InterviewController extends Controller
                 }
             }
 
+            $newPreparationPath = $this->storePreparationAttachment(
+                $request,
+                (int) ($user->organization_id ?? 1)
+            );
+
             $interview = AtsInterview::create([
                 'candidate_id' => $mapping->candidate_id,
 
@@ -693,6 +703,9 @@ class InterviewController extends Controller
                 ),
 
                 'candidate_note' => $request->candidate_note,
+
+                'preparation_instructions' => $request->input('preparation_instructions'),
+                'preparation_attachment' => $newPreparationPath,
 
                 /*
             |--------------------------------------------------------------------------
@@ -858,6 +871,7 @@ class InterviewController extends Controller
             );
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -979,6 +993,12 @@ class InterviewController extends Controller
                 ),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -1040,6 +1060,10 @@ class InterviewController extends Controller
         $id,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -1537,6 +1561,19 @@ class InterviewController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            $oldPreparationPath = $interview->preparation_attachment;
+
+            if ($request->hasFile('preparation_attachment')) {
+                $newPreparationPath = $this->storePreparationAttachment(
+                    $request,
+                    (int) ($user->organization_id ?? 1)
+                );
+            } elseif (empty($oldPreparationPath) || ! Storage::disk('local')->exists($oldPreparationPath)) {
+                throw ValidationException::withMessages([
+                    'preparation_attachment' => 'An interview preparation attachment is required.',
+                ]);
+            }
+
             $interview->update([
                 'pipeline_stage_id' => $stage->id,
 
@@ -1589,6 +1626,9 @@ class InterviewController extends Controller
                 ),
 
                 'candidate_note' => $request->candidate_note,
+
+                'preparation_instructions' => $request->input('preparation_instructions'),
+                'preparation_attachment' => $newPreparationPath ?? $oldPreparationPath,
 
                 'updated_by' => $userId,
             ]);
@@ -1817,6 +1857,7 @@ class InterviewController extends Controller
             }
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -1933,6 +1974,12 @@ class InterviewController extends Controller
                 ),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -2094,20 +2141,8 @@ class InterviewController extends Controller
 
                         $searchValue = strtolower($search);
 
-                       $mobileNumber = trim(
-    (string) data_get($candidate, 'mobile_number')
-);
-
-$mobileParts = preg_split('/\s+/', $mobileNumber);
-$mobileNumber = end($mobileParts);
-
-$mobileMatch =
-    preg_match('/^[0-9]{10}$/D', $search) === 1
-    && $mobileNumber === $search;
-
-return str_contains($candidateName, $searchValue)
-    || str_contains($candidateEmail, $searchValue)
-    || $mobileMatch;
+                        return str_contains($candidateName, $searchValue)
+                            || str_contains($candidateEmail, $searchValue);
                     })
                     ->pluck('id')
                     ->filter()
@@ -2166,7 +2201,17 @@ return str_contains($candidateName, $searchValue)
                 );
             }
 
-          $this->applyInterviewVisibility($query, $user);
+            $organizationId = $user->organization_id ?? 1;
+
+            $query->whereHas(
+                'pipeline',
+                function ($pipelineQuery) use ($organizationId) {
+                    $pipelineQuery->where(
+                        'organization_id',
+                        $organizationId
+                    );
+                }
+            );
             /*
             |--------------------------------------------------------------------------
             | Direct filters
@@ -2289,24 +2334,22 @@ return str_contains($candidateName, $searchValue)
                     $matchedExternalCandidateIds,
                     $matchedExternalJobIds
                 ) {
-                  $q->whereHas(
-    'candidate',
-    function ($candidateQuery) use ($search) {
-        $candidateQuery
-            ->where('full_name', 'like', "%{$search}%")
-            ->orWhere('email', 'like', "%{$search}%")
-            ->when(
-                preg_match('/^[0-9]{10}$/D', $search) === 1,
-                function ($mobileQuery) use ($search) {
-                    $mobileQuery->orWhere(
-                        'mobile_number',
-                        '=',
-                        $search
-                    );
-                }
-            );
-    }
-)
+                    $q->whereHas(
+                        'candidate',
+                        function ($candidateQuery) use ($search) {
+                            $candidateQuery
+                                ->where(
+                                    'full_name',
+                                    'like',
+                                    "%{$search}%"
+                                )
+                                ->orWhere(
+                                    'email',
+                                    'like',
+                                    "%{$search}%"
+                                );
+                        }
+                    )
                         ->orWhereHas(
                             'job',
                             function ($jobQuery) use ($search) {
@@ -2665,9 +2708,8 @@ return str_contains($candidateName, $searchValue)
                                 'interviewer_type' => $assignedInterviewer->interviewer_type,
                                 'name' => $name,
                                 'email' => $email,
-                              'profile_image' => $internalUser
-    ? app(UserAvatarService::class)->cachedAvatarUrl($internalUser)
-    : null,
+                                'profile_image' => $internalUser?->avatar_url
+                                    ?? $internalUser?->avatar,
                                 'company' => $assignedInterviewer->company,
                                 'designation' => $assignedInterviewer->designation,
                                 'role_in_interview' => $assignedInterviewer->role_in_interview,
@@ -2793,6 +2835,11 @@ return str_contains($candidateName, $searchValue)
                         'location' => $interview->location,
 
                         'candidate_note' => $interview->candidate_note,
+
+                        'preparation_instructions' => $interview->preparation_instructions,
+                        'preparation_attachment' => $interview->preparation_attachment,
+                        'preparation_attachment_name' => $interview->preparation_attachment_name,
+                        'preparation_attachment_url' => $interview->preparation_attachment_url,
 
                         'candidate_pipeline_mapping_id' => $interview->candidate_pipeline_mapping_id,
 
@@ -2938,35 +2985,19 @@ return str_contains($candidateName, $searchValue)
     public function show($id)
     {
         try {
-           $user = request()->user();
+            $user = request()->user();
 
-if (! $user) {
-    return response()->json(
-        data_res(401, 'Unauthenticated.', null),
-        401
-    );
-}
+            if (! $user) {
+                return response()->json(data_res(401, 'Unauthenticated.', null), 401);
+            }
 
-$hasAccess = $this->applyInterviewVisibility(
-    AtsInterview::query(),
-    $user
-)->whereKey($id)->exists();
+            $interview = $this->getInterviewDetails($id);
 
-if (! $hasAccess) {
-    return response()->json(
-        data_res(404, 'Interview not found.', null),
-        404
-    );
-}
+            if (! $interview || ! $interview->pipeline
+                || (int) $interview->pipeline->organization_id !== (int) ($user->organization_id ?? 1)) {
+                return response()->json(data_res(404, 'Interview not found.', null), 404);
+            }
 
-$interview = $this->getInterviewDetails($id);
-
-if (! $interview) {
-    return response()->json(
-        data_res(404, 'Interview not found.', null),
-        404
-    );
-}
             $interview->setAttribute(
                 'audit_log',
                 null
@@ -3580,6 +3611,10 @@ if (! $interview) {
         $id,
         GoogleMeetService $googleMeetService
     ) {
+        $newPreparationPath = null;
+        $oldPreparationPath = null;
+        $preparationCommitted = false;
+
         DB::beginTransaction();
 
         try {
@@ -3671,6 +3706,8 @@ if (! $interview) {
                 'location_added' => 'nullable|boolean',
                 'location' => 'nullable|string|max:1000',
                 'candidate_note' => 'nullable|string|max:2000',
+                'preparation_instructions' => 'sometimes|required|string|max:5000',
+                'preparation_attachment' => 'sometimes|required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120',
                 'candidate_calendar_invite' => 'nullable|boolean',
                 'interviewer_calendar_invite' => 'nullable|boolean',
                 'candidate_email' => 'nullable|email|max:255',
@@ -3847,6 +3884,19 @@ if (! $interview) {
                 $payload['location'] = null;
             }
 
+            if ($request->has('preparation_instructions')) {
+                $payload['preparation_instructions'] = $request->input('preparation_instructions');
+            }
+
+            if ($request->hasFile('preparation_attachment')) {
+                $oldPreparationPath = $interview->preparation_attachment;
+                $newPreparationPath = $this->storePreparationAttachment(
+                    $request,
+                    (int) ($user->organization_id ?? 1)
+                );
+                $payload['preparation_attachment'] = $newPreparationPath;
+            }
+
             $interview->update($payload);
             $interview->refresh();
 
@@ -4014,6 +4064,7 @@ if (! $interview) {
             );
 
             DB::commit();
+            $preparationCommitted = true;
 
             $interviewNotificationUserIds =
                 $this->jobFlowNotificationUserIds(
@@ -4106,6 +4157,12 @@ if (! $interview) {
                 data_res(500, Config::get('api_messages.went_wrong'), null),
                 500
             );
+        } finally {
+            if ($newPreparationPath !== null) {
+                $this->deletePreparationAttachment(
+                    $preparationCommitted ? $oldPreparationPath : $newPreparationPath
+                );
+            }
         }
     }
 
@@ -4502,6 +4559,9 @@ if (! $interview) {
 
             'candidate_note' => $interview->candidate_note,
 
+            'preparation_instructions' => $interview->preparation_instructions,
+            'preparation_attachment' => $interview->preparation_attachment,
+
             'status' => $interview->status,
 
             'result' => $interview->result,
@@ -4657,6 +4717,10 @@ if (! $interview) {
             'candidate_calendar_invite' => 'nullable|boolean',
             'interviewer_calendar_invite' => 'nullable|boolean',
             'candidate_note' => 'nullable|string|max:2000',
+            'preparation_instructions' => 'required|string|max:5000',
+            'preparation_attachment' => $isStore
+                ? 'required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120'
+                : 'sometimes|required|file|mimes:pdf,doc,docx,ppt,pptx|min:1|max:5120',
         ];
 
         $validator = Validator::make($request->all(), $rules);
@@ -4723,90 +4787,106 @@ if (! $interview) {
 
         return $validator;
     }
-private function applyInterviewVisibility($query, User $user)
-{
-    $organizationId = (int) ($user->organization_id ?? 1);
-    $userId = (int) $user->id;
 
-    $query->whereHas('pipeline', function ($pipelineQuery) use ($organizationId) {
-        $pipelineQuery->where('organization_id', $organizationId);
-    });
+    /**
+     * Store interview preparation files outside public storage.
+     * The download endpoint enforces the interview organization scope.
+     */
+    private function storePreparationAttachment(Request $request, int $organizationId): string
+    {
+        $file = $request->file('preparation_attachment');
 
-    if (! $user->hasRole('super-admin')) {
+        if (! $file || ! $file->isValid()) {
+            throw ValidationException::withMessages([
+                'preparation_attachment' => 'A valid interview preparation attachment is required.',
+            ]);
+        }
 
-        $query->where(function ($visibilityQuery) use ($userId, $organizationId) {
+        $baseName = substr(
+            Str::slug(pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)),
+            0,
+            120
+        ) ?: 'preparation';
 
-            // Interviews belonging to the user's own ATS jobs.
-            $visibilityQuery->where(function ($ownJobQuery) use ($userId) {
+        $extension = strtolower($file->extension() ?: '');
 
-                $ownJobQuery->whereIn('job_source', [
-                    'ats_jobs_only',
-                    'ats_posted_workassist_job',
-                ])->whereHas('job', function ($jobQuery) use ($userId) {
-                    $jobQuery->where('recruiter_id', $userId);
-                });
+        // The shared validator checks MIME content. Only a supported suffix is stored.
+        if (! in_array($extension, ['pdf', 'doc', 'docx', 'ppt', 'pptx'], true)) {
+            throw ValidationException::withMessages([
+                'preparation_attachment' => 'Please upload a PDF, DOC, DOCX, PPT or PPTX file.',
+            ]);
+        }
 
-            })
+        $path = $file->storeAs(
+            'interview-preparation/'.$organizationId.'/'.Str::uuid(),
+            $baseName.'.'.$extension,
+            'local'
+        );
 
-            // CVs sourced by the user in their own or another user's job.
-            ->orWhereHas(
-                'pipelineMapping.atsApplication',
-                function ($applicationQuery) use ($userId, $organizationId) {
+        if (! $path) {
+            throw new RuntimeException('Unable to save the interview preparation attachment.');
+        }
 
-                    $applicationQuery
-                        ->where('organization_id', $organizationId)
-                        ->where(function ($sourceQuery) use ($userId) {
-
-                            $sourceQuery->where('sourced_by', $userId)
-
-                                ->orWhere(function ($approvalQuery) use ($userId) {
-
-                                    $approvalQuery->whereNull('sourced_by')
-                                        ->whereHas('cvApproval', function ($cvQuery) use ($userId) {
-                                            $cvQuery->where('requested_by', $userId)
-                                                ->where('status', 'Approved');
-                                        });
-
-                                });
-
-                        });
-
-                }
-            );
-
-        });
+        return $path;
     }
 
-    return $query;
-}
+    private function deletePreparationAttachment(?string $path): void
+    {
+        if (! $path || ! str_starts_with($path, 'interview-preparation/')) {
+            return;
+        }
+
+        try {
+            if (! Storage::disk('local')->delete($path)) {
+                Log::warning('Interview preparation attachment cleanup failed.', ['path' => $path]);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Interview preparation attachment cleanup failed.', [
+                'path' => $path,
+                'message' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    public function downloadPreparationAttachment(Request $request, $id)
+    {
+        $user = $request->user();
+
+        if (! $user) {
+            return response()->json(data_res(401, 'Unauthenticated.', null), 401);
+        }
+
+        $interview = AtsInterview::query()
+            ->whereHas('pipeline', function ($query) use ($user) {
+                $query->where('organization_id', $user->organization_id ?? 1);
+            })
+            ->find($id);
+
+        $path = $interview?->preparation_attachment;
+
+        if (! $path || ! str_starts_with($path, 'interview-preparation/'.($user->organization_id ?? 1).'/')
+            || ! Storage::disk('local')->exists($path)) {
+            return response()->json(data_res(404, 'Interview preparation attachment not found.', null), 404);
+        }
+
+        return Storage::disk('local')->download($path, basename($path));
+    }
+
     private function getInterviewMasterData(Request $request): array
     {
-       $user = $request->user();
+        $user = $request->user();
+        $organizationId = $user->organization_id ?? 1;
 
-$interviewJobs = $this->applyInterviewVisibility(
-    AtsInterview::query(),
-    $user
-)
+        $interviewJobs = AtsInterview::query()
+            ->whereHas('pipeline', function ($query) use ($organizationId) {
+                $query->where('organization_id', $organizationId);
+            })
             ->when(
                 $request->filled('job_source'),
                 fn ($query) => $query->where(
                     'job_source',
                     $request->job_source
                 )
-                        )
-            ->when(
-                $request->filled('interviewer_id'),
-                function ($query) use ($request) {
-                    $query->whereHas(
-                        'interviewers',
-                        function ($interviewerQuery) use ($request) {
-                            $interviewerQuery->where(
-                                'interviewer_id',
-                                $request->interviewer_id
-                            );
-                        }
-                    );
-                }
             )
             ->select([
                 'job_id',

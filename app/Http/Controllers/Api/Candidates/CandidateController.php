@@ -3781,7 +3781,7 @@ class CandidateController extends Controller
             'current_ctc_unit' => 'nullable|string|max:20',
 
             'gender' => 'required|string|max:50',
-          'date_of_birth' => 'nullable|date|before:today',
+            'date_of_birth' => 'nullable|date|before:today',
 
             'linkedin_profile' => 'nullable|string|max:500',
 
@@ -4899,34 +4899,34 @@ class CandidateController extends Controller
                 return response()->json(data_res(404, 'Candidate not found', null), 404);
             }
 
-          $before = $this->candidateOwnershipAuditSnapshot($candidate);
+            $before = $this->candidateOwnershipAuditSnapshot($candidate);
 
-// Normalize extension candidate payload.
-if ($request->boolean('extension_source')) {
+            // Normalize extension candidate payload.
+            if ($request->boolean('extension_source')) {
 
-    try {
+                try {
 
-        app(ExtensionCandidatePayloadService::class)
-            ->normalize($request);
+                    app(ExtensionCandidatePayloadService::class)
+                        ->normalize($request);
 
-    } catch (ValidationException $e) {
+                } catch (ValidationException $e) {
 
-        DB::rollBack();
+                    DB::rollBack();
 
-        return response()->json(
-            data_res(
-                422,
-                $e->errors()
-                    ? collect($e->errors())->flatten()->first()
-                    : 'Invalid extension candidate payload.',
-                $e->errors()
-            ),
-            422
-        );
-    }
-}
+                    return response()->json(
+                        data_res(
+                            422,
+                            $e->errors()
+                                ? collect($e->errors())->flatten()->first()
+                                : 'Invalid extension candidate payload.',
+                            $e->errors()
+                        ),
+                        422
+                    );
+                }
+            }
 
-$this->normalizeCandidateExperience($request);
+            $this->normalizeCandidateExperience($request);
             $validator = Validator::make(
                 $request->all(),
                 $this->validationRules($request),
@@ -4981,7 +4981,7 @@ $this->normalizeCandidateExperience($request);
                 'current_location' => $request->current_location,
                 'notice_period' => $request->notice_period,
                 'gender' => $request->gender,
-               'date_of_birth' => $request->has('date_of_birth')
+                'date_of_birth' => $request->has('date_of_birth')
     ? $request->date_of_birth
     : $candidate->date_of_birth,
                 'linkedin_profile' => $request->linkedin_profile,

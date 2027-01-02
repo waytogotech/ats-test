@@ -529,12 +529,34 @@ class ConvertResponseTimezone
                     $this->convertFields($card, ['requested_at'], $this->timezone);
                     $this->convertFields($card, ['reviewed_at'], 'UTC');
                 }
-            } elseif (($node->approval_type ?? null) === 'job_approval' &&
-                ($node->job_source ?? null) === 'ats_jobs_only') {
-                // Local job posting/creation uses the application clock (UTC).
-                // Review dates are explicitly written as IST by the approval controller.
-                $this->convertFields($card, ['requested_at'], 'UTC');
-                $this->convertFields($card, ['reviewed_at'], $this->timezone);
+           } elseif (
+    ($node->approval_type ?? null) === 'job_approval'
+    && in_array(
+        $node->job_source ?? null,
+        [
+            'ats_jobs_only',
+            'ats_posted_workassist_job',
+        ],
+        true
+    )
+) {
+    // ATS job request time is already stored in IST.
+    $this->convertFields(
+        $card,
+        ['requested_at'],
+        $this->timezone
+    );
+
+    // ATS-only job review dates are stored in IST.
+    if (
+        ($node->job_source ?? null) === 'ats_jobs_only'
+    ) {
+        $this->convertFields(
+            $card,
+            ['reviewed_at'],
+            $this->timezone
+        );
+    }
                 if (isset($node->requested_on) && is_object($node->requested_on) &&
                     !empty($card->requested_at) && is_string($card->requested_at)) {
                     try {

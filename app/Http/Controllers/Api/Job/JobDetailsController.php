@@ -1783,15 +1783,22 @@ if ($request->filled('company_search')) {
             $types = $job->primaryResponsibilityDetail?->jobType;
             return $types instanceof \Illuminate\Support\Collection ? $types : ($types ? [$types] : []);
         }));
-        $companyMaster = $companyLocationMasterJobs->map(
-    fn ($job) => data_get(
-        $job,
-        'companyDetail.company.company_name'
+    ->whereNotIn(
+        'companyDetail.company_id',
+        DB::table('ats_companies')
+            ->where('company_code', 'WTG-DEFAULT')
+            ->pluck('id')
+            ->all()
     )
-)
-->filter()
-->unique(fn ($name) => mb_strtolower(trim((string) $name)))
-->values();
+    ->map(
+        fn ($job) => data_get(
+            $job,
+            'companyDetail.company.company_name'
+        )
+    )
+    ->filter()
+    ->unique(fn ($name) => mb_strtolower(trim((string) $name)))
+    ->values();
         $masterOwnerIds = $masterJobs->pluck('recruiter_id')->filter()->unique()->all();
         if ($request->filled('location_search')) {
             $locationSearch = trim((string) $request->location_search);
@@ -4515,6 +4522,123 @@ public function job_create(Request $request)
 | Validate And Resolve Job Pipeline
 |--------------------------------------------------------------------------
 */
+/*
+|--------------------------------------------------------------------------
+| Default Waytogo Company For Job Creation
+|--------------------------------------------------------------------------
+| Apply only when company_id is not provided.
+| Preserve the existing flow when a company is selected.
+*/
+
+if (! $request->filled('company_id')) {
+
+    $defaultCompany = AtsCompany::query()
+        ->where('company_code', 'WTG-DEFAULT')
+        ->where('status', 'active')
+        ->first();
+
+    if (! $defaultCompany) {
+        DB::rollBack();
+
+        return response()->json(
+            data_res(
+                422,
+                'Default Waytogo company is not configured or inactive.',
+                null
+            ),
+            422
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve Default Company Primary HR
+    |--------------------------------------------------------------------------
+    */
+
+    $primaryHrContacts = AtsCompanyHrContact::query()
+        ->where('company_id', $defaultCompany->id)
+        ->where('is_primary', true)
+        ->where('status', 'active')
+        ->get();
+
+    if ($primaryHrContacts->count() !== 1) {
+        DB::rollBack();
+
+        return response()->json(
+            data_res(
+                422,
+                'Please configure one active primary HR for Waytogo company.',
+                null
+            ),
+            422
+        );
+    }
+
+    $primaryHr = $primaryHrContacts->first();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve Primary HR Mapped ATS Recruiter
+    |--------------------------------------------------------------------------
+    */
+
+    $primaryRecruiterIds = DB::table(
+        'ats_company_hr_internal_recruiters as hr_map'
+    )
+        ->join('users as u', 'u.id', '=', 'hr_map.user_id')
+        ->where('hr_map.hr_contact_id', $primaryHr->id)
+        ->where(
+            'u.organization_id',
+            $request->user()->organization_id
+        )
+        ->where('u.status', 'active')
+        ->distinct()
+        ->pluck('u.id');
+
+    if ($primaryRecruiterIds->count() !== 1) {
+        DB::rollBack();
+
+        return response()->json(
+            data_res(
+                422,
+                'Please map one active ATS internal recruiter to Waytogo primary HR.',
+                null
+            ),
+            422
+        );
+    }
+
+    $primaryRecruiterId = (int) $primaryRecruiterIds->first();
+
+    /*
+    |--------------------------------------------------------------------------
+    | Merge Default Company Configuration
+    |--------------------------------------------------------------------------
+    */
+
+    $request->merge([
+        'company_id' => (int) $defaultCompany->id,
+
+        'primary_hr_contact_id' => (int) $primaryHr->id,
+
+        'external_hr_contact_id' => (int) $primaryHr->id,
+
+        'visibility_type' => 'all',
+
+        'visibility_user_ids' => [],
+
+        'internal_recruiter_responsibilities' => [
+            [
+                'user_id' => $primaryRecruiterId,
+                'job_approval' => true,
+                'sourcing' => true,
+                'cv_approval' => true,
+                'email_approval' => true,
+            ],
+        ],
+    ]);
+}
 
 $pipelineError = null;
 

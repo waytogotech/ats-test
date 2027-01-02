@@ -19,10 +19,9 @@ class CandidateResumeParserController extends Controller
 
  public function parse(Request $request): JsonResponse
 {
-   
 
     try {
-        
+
             $validator = Validator::make($request->all(), [
                 'resume' => [
     'required',
@@ -99,6 +98,10 @@ class CandidateResumeParserController extends Controller
             $parsedData = $this->resumeParserService->parse(
                 $request->file('resume')
             );
+
+            // Additional candidate form values (single-resume API only).
+            $parsedData = (new \App\Services\ResumeCapture\CandidateResumeFormMapper())
+                ->map($parsedData);
 
             return response()->json([
                 'status' => 200,

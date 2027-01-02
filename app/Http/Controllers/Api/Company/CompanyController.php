@@ -67,6 +67,10 @@ class CompanyController extends Controller
             );
 
             $companies = $this->visibleCompanyQuery($request->user())
+                ->where(function ($query) {
+                    $query->whereNull('company_code')
+                        ->orWhere('company_code', '!=', 'WTG-DEFAULT');
+                })
                 ->select([
                     'id',
                     'company_name',
@@ -1413,11 +1417,11 @@ class CompanyController extends Controller
 
         $company =
     $this->visibleCompanyQuery(request()->user())
-         ->where(
-             'id',
-             $id
-         )
-         ->first();
+        ->where(
+            'id',
+            $id
+        )
+        ->first();
 
         if (! $company) {
             return response()->json(
